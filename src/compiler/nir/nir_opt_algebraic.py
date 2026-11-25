@@ -1001,6 +1001,7 @@ optimizations.extend([
    (('bcsel', a, b, a), ('iand', a, b)),
    (('bcsel', a, b, True), ('ior', ('inot', a), b)),
    (('bcsel', a, False, b), ('iand', ('inot', a), b)),
+   (('bcsel', a, ('inot', 'b@1'), b), ('ixor', a, b)),
    (('fmin', a, a), ('fcanonicalize', a)),
    (('fmax', a, a), ('fcanonicalize', a)),
    (('imin', a, a), a),
