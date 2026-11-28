@@ -20,6 +20,9 @@
 #include "tools/radv_debug_hang.h"
 #include "radv_entrypoints.h"
 #include "radv_instance.h"
+#if defined(VK_USE_PLATFORM_METAL_EXT) && !defined(RADV_USE_WSI_PLATFORM)
+#define RADV_USE_WSI_PLATFORM
+#endif
 #include "radv_wsi.h"
 
 #include "util/bitset.h"
@@ -237,6 +240,9 @@ static const struct vk_instance_extension_table radv_instance_extensions_support
    .EXT_direct_mode_display = true,
    .EXT_display_surface_counter = true,
    .EXT_acquire_drm_display = true,
+#endif
+#ifdef VK_USE_PLATFORM_METAL_EXT
+   .EXT_metal_surface = true,
 #endif
 #ifndef VK_USE_PLATFORM_WIN32_KHR
    .EXT_headless_surface = true,

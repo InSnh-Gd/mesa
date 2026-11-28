@@ -40,6 +40,9 @@
 #include "vk_sync.h"
 #include "vk_sync_dummy.h"
 #include "vk_util.h"
+#if defined(VK_USE_PLATFORM_METAL_EXT)
+#include "wsi_common_metal_layer.h"
+#endif
 
 #include <assert.h>
 #include <time.h>
@@ -388,6 +391,14 @@ wsi_DestroySurfaceKHR(VkInstance _instance,
 #ifdef VK_USE_PLATFORM_WIN32_KHR
    if (surface->platform == VK_ICD_WSI_PLATFORM_WIN32) {
       wsi_win32_surface_destroy(surface, _instance, pAllocator);
+      return;
+   }
+#endif
+#if defined(VK_USE_PLATFORM_METAL_EXT)
+   if (surface->platform == VK_ICD_WSI_PLATFORM_METAL) {
+      VkIcdSurfaceMetal *metal_surface = (VkIcdSurfaceMetal *)surface;
+      wsi_metal_layer_release(metal_surface->pLayer);
+      vk_free2(&instance->alloc, pAllocator, surface);
       return;
    }
 #endif
@@ -2912,8 +2923,13 @@ wsi_common_queue_present(const struct wsi_device *wsi,
       }
 
       if (wsi->sw) {
-         wsi->WaitForFences(vk_device_to_handle(dev),
-                            1, &swapchain->fences[image_index], true, ~0ull);
+         results[i] = wsi->WaitForFences(vk_device_to_handle(dev),
+                                          1, &swapchain->fences[image_index], true, ~0ull);
+         if (results[i] != VK_SUCCESS) {
+            if (swapchain->release_images)
+               (void)swapchain->release_images(swapchain, 1, &image_index);
+            continue;
+         }
       }
 
       const VkPresentRegionKHR *region = NULL;
