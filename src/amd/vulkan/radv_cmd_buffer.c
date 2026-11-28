@@ -7185,7 +7185,7 @@ radv_get_vbo_info(const struct radv_cmd_buffer *cmd_buffer, uint32_t idx, struct
 
    vbo_info->binding = binding;
    vbo_info->va = vertex_buffer->bindings[binding].addr;
-   vbo_info->size = vertex_buffer->bindings[binding].size;
+   vbo_info->size = MIN2(vertex_buffer->bindings[binding].size, UINT32_MAX);
 
    vbo_info->stride = d->vk.vi_binding_strides[binding];
 
@@ -8707,7 +8707,7 @@ radv_CmdBindIndexBuffer3KHR(VkCommandBuffer commandBuffer, const VkBindIndexBuff
       index_buffer->va = pInfo->addressRange.address;
 
       int index_size = radv_get_vgt_index_size(vk_to_index_type(pInfo->indexType));
-      index_buffer->max_index_count = pInfo->addressRange.size / index_size;
+      index_buffer->max_index_count = MIN2(pInfo->addressRange.size / index_size, UINT32_MAX);
    } else {
       index_buffer->va = 0;
       index_buffer->max_index_count = 0;
