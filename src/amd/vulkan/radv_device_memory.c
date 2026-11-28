@@ -73,6 +73,12 @@ radv_alloc_memory(struct radv_device *device, const VkMemoryAllocateInfo *pAlloc
       return VK_SUCCESS;
    }
 
+#ifdef HAVE_AMDGPU_DARWIN
+   if (pAllocateInfo->allocationSize > radv_device_physical(device)->vk.properties.maxMemoryAllocationSize ||
+       pAllocateInfo->allocationSize > UINT64_MAX - 4095)
+      return vk_error(device, VK_ERROR_OUT_OF_DEVICE_MEMORY);
+#endif
+
    mem = vk_device_memory_create(&device->vk, pAllocateInfo, pAllocator, sizeof(*mem));
    if (mem == NULL)
       return vk_error(device, VK_ERROR_OUT_OF_HOST_MEMORY);

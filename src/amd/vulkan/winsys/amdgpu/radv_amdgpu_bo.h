@@ -35,6 +35,9 @@ struct radv_amdgpu_winsys_bo {
    uint32_t bo_handle;
 
    void *cpu_map;
+   struct radv_amdgpu_winsys_bo **children;
+   uint32_t child_count;
+   bool composite_pad;
 };
 
 static inline struct radv_amdgpu_winsys_bo *

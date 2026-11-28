@@ -179,8 +179,11 @@ buffer_handle(VkDevice _dev, VkDeviceMemory _mem, uint64_t offset, uint64_t size
 {
    VK_FROM_HANDLE(radv_device, device, _dev);
    VK_FROM_HANDLE(radv_device_memory, mem, _mem);
-   if (!device || !mem || mem->base.device != &device->vk || !mem->bo || mem->bo->is_virtual ||
-       mem->user_ptr || mem->import_handle_type || !size || size > RDNA4N_BUFFER_MAX_BYTES ||
+   if (device && mem && mem->vk.base.device == &device->vk && mem->bo &&
+       radv_amdgpu_winsys_bo(mem->bo)->children)
+      return -ENOSYS;
+   if (!device || !mem || mem->vk.base.device != &device->vk || !mem->bo || mem->bo->is_virtual ||
+       mem->vk.host_ptr || mem->vk.import_handle_type || !size || size > RDNA4N_BUFFER_MAX_BYTES ||
        ((offset | size) & 3) || offset > mem->alloc_size || size > mem->alloc_size - offset ||
        offset > mem->bo->size || size > mem->bo->size - offset)
       return -EINVAL;

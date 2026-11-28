@@ -1515,10 +1515,10 @@ radv_graphics_pipeline_compile(struct radv_device *device, struct vk_pipeline_ca
    if (retained_shaders)
       radv_pipeline_retain_shaders(retained_shaders, stages);
 
-   radv_graphics_shaders_create(device, cache, stages, &gfx_state->key.gfx_state, skip_shaders_cache, noop_fs,
-                                pipeline->base.shaders, &pipeline->base.gs_copy_shader);
+   result = radv_graphics_shaders_create(device, cache, stages, &gfx_state->key.gfx_state, skip_shaders_cache, noop_fs,
+                                         pipeline->base.shaders, &pipeline->base.gs_copy_shader);
 
-   if (!skip_shaders_cache) {
+   if (result == VK_SUCCESS && !skip_shaders_cache) {
       radv_pipeline_cache_insert(device, cache, &pipeline->base);
    }
 
