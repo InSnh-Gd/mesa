@@ -1,0 +1,1041 @@
+/*
+ * SPDX-License-Identifier: MIT
+ *
+ * Darwin backend of the ac_drm_* layer.  See ac_darwin_drm.h.
+ */
+
+#include "ac_darwin_drm.h"
+#include "ac_darwin_kext.h"
+#include "ac_darwin_budget.h"
+
+#include <errno.h>
+#include <pthread.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+
+#include "common/amd_family.h"
+#include "common/amdgpu_devices.h"
+#include "util/macros.h"
+#include "util/u_math.h"
+#include "util/u_sync_provider.h"
+#include "drm-uapi/drm.h"
+
+/* Kernel-facing DRM version reported to RADV: the minimum the amdgpu winsys
+ * accepts (ac_query_gpu_info refuses anything older). */
+#define ACD_DRM_MAJOR AC_AMDGPU_DRM_MAJOR
+#define ACD_DRM_MINOR AC_AMDGPU_DRM_MINOR
+
+static const struct acd_chip {
+   const char *name;
+   uint32_t gc_version;
+   const char *marketing;
+} acd_chips[] = {
+   {"gfx1201", 0x0c0001, "AMD Radeon RX 9070 XT"},
+   {"gfx1200", 0x0c0000, "AMD Radeon RX 9060 XT"},
+};
+
+#define ACD_METADATA_MAX 256
+/* How long a submit blocks on a dependency that was never submitted (WAIT_FOR_SUBMIT). */
+#define ACD_CS_DEP_TIMEOUT_NS (60ull * 1000000000ull)
+
+/* A BO is a kext handle plus what only Mesa keeps: the create args, a cached CPU map
+ * and the metadata blob (GEM_METADATA never reaches the kernel).  In the HOST_BO
+ * stand-in the memory is anonymous host memory and there is no kext. */
+struct amdgpu_bo {
+   uint64_t size;
+   uint32_t handle;
+   uint32_t placed_domain;
+   uint32_t placed_bits;
+   struct rdna4n_gem_create_in create;
+   void *cpu;
+   size_t cpu_size;
+   uint32_t cpu_refs;
+   bool host; /* HOST_BO stand-in memory */
+   bool userptr; /* ABI 1.9 import of the caller's own memory: cpu is the caller's pointer (never unmapped through the kext) */
+   uint64_t meta_flags, meta_tiling;
+   uint32_t meta_size;
+   uint8_t meta[ACD_METADATA_MAX];
+};
+
+/* Everything that belongs to the ONE native kext client of this process: the connection, the VA space
+ * (the kernel has one page-table tree per client), the BO table and the syncobj handle space.  Several
+ * acd_devices (RADV's throw-away device for the physical-device query, vulkaninfo's second VkDevice, ...)
+ * share one core, so the kext's one-client rule (contract D4) never trips inside a process.  The last
+ * device to go closes the connection. */
+struct acd_core {
+   int refcount;
+   const struct acd_chip *chip;
+   const struct amdgpu_device *canned;
+   uint32_t minor; /* ABI minor the kernel reported */
+   bool has_vm_prt; /* ABI 1.13+: rdna4n_info.flags & RDNA4N_CAP_VM_PRT */
+   bool has_gfx12_dcc; /* rdna4n_info.flags & RDNA4N_CAP_GFX12_DCC */
+   bool has_async_compute; /* rdna4n_info.flags & RDNA4N_CAP_ASYNC_COMPUTE */
+   uint64_t last_compute_seq; /* highest compute-tagged seqno submitted on this core (atomic) */
+   bool shared; /* the process-wide core (false: the private HOST_BO stand-in core) */
+   struct acd_kext *kext; /* NULL in the HOST_BO stand-in */
+   struct amdgpu_va_manager *va_mgr;
+   struct util_sync_provider *sync; /* master; every device holds a clone */
+   pthread_mutex_t bo_lock;
+   struct amdgpu_bo *bos[RDNA4N_MAX_BOS]; /* by kext handle */
+};
+
+struct acd_device {
+   bool host_bo; /* S1a stand-in */
+   uint32_t next_bo_handle;
+   const struct amdgpu_device *canned;
+   struct acd_core *core;
+   struct util_sync_provider *sync; /* this device's clone of core->sync */
+   uint32_t next_ctx_id;
+};
+
+static pthread_mutex_t g_core_lock = PTHREAD_MUTEX_INITIALIZER;
+static struct acd_core *g_core;
+
+#define ACD_KERNEL_STUB(what)                                                                     \
+   do {                                                                                           \
+      fprintf(stderr, "radv-darwin: kernel stub '%s' -> -ENODEV (no kernel driver, S1a)\n", what); \
+      return -ENODEV;                                                                             \
+   } while (0)
+
+static const struct amdgpu_device *
+find_canned(const char *name)
+{
+   for (uint32_t i = 0; i < num_amdgpu_devices; i++) {
+      if (!strcmp(amdgpu_devices[i].name, name))
+         return &amdgpu_devices[i];
+   }
+   return NULL;
+}
+
+static int
+acd_select_chip(struct acd_core *c, uint32_t gc_version, bool native)
+{
+   const char *forced = getenv("RADV_DARWIN_CHIP");
+   for (uint32_t i = 0; i < ARRAY_SIZE(acd_chips); i++) {
+      if (forced ? !strcmp(forced, acd_chips[i].name)
+                 : acd_chips[i].gc_version == (gc_version ? gc_version : 0x0c0001)) {
+         c->chip = &acd_chips[i];
+         break;
+      }
+   }
+   if (!c->chip) {
+      if (forced)
+         fprintf(stderr, "radv-darwin: invalid RADV_DARWIN_CHIP '%s'\n", forced);
+      else
+         fprintf(stderr, "radv-darwin: unsupported GC version 0x%06x\n", gc_version);
+      return -ENODEV;
+   }
+   if (native && !gc_version)
+      fprintf(stderr, "radv-darwin: pre-Navi44 kext reports GC version 0; assuming gfx1201 unless overridden\n");
+   if (native && forced && gc_version != c->chip->gc_version)
+      fprintf(stderr, "radv-darwin: warning: RADV_DARWIN_CHIP=%s overrides GC version 0x%06x\n",
+              forced, gc_version);
+   c->canned = find_canned(c->chip->name);
+   return c->canned ? 0 : -ENODEV;
+}
+
+/* kext wait callback for the sync provider: -ETIME from the kernel means "hung". */
+static int
+acd_backend_wait_seq(void *ctx, uint64_t seq, uint64_t rel_ns, bool *busy, uint64_t *retired)
+{
+   struct acd_wait_status st = {0};
+   int r = acd_kext_wait_seq(ctx, seq, rel_ns, busy, &st);
+   if (!r)
+      *retired = st.retired;
+   return r;
+}
+
+static bool
+env_is_1(const char *name)
+{
+   const char *v = getenv(name);
+   return v && v[0] == '1';
+}
+
+/* Hello, live checks and the info snapshot; every failure is one clear stderr line. */
+static int
+acd_native_handshake(struct acd_core *c)
+{
+   struct acd_kext *kext = c->kext;
+   struct acd_hello h;
+   int r = acd_kext_hello(kext, &h);
+   if (r) {
+      fprintf(stderr, "radv-darwin: native kext Hello failed (%d %s): the kext refused native mode "
+                      "(ABI mismatch, S1b gate not passed, device lost earlier, or not root)\n",
+              r, strerror(-r));
+      return r < 0 ? r : -ENODEV;
+   }
+   c->minor = h.minor;
+   if (h.abi != RDNA4N_ABI_VERSION) {
+      fprintf(stderr, "radv-darwin: kext ABI %u != Mesa ABI %u\n", h.abi, RDNA4N_ABI_VERSION);
+      return -ENODEV;
+   }
+   if (h.max_ibs != RDNA4N_MAX_IBS || h.vmid != 8)
+      fprintf(stderr, "radv-darwin: note: kext reports max_ibs %u vmid %u (contract: %u / 8)\n", h.max_ibs, h.vmid,
+              RDNA4N_MAX_IBS);
+
+   struct rdna4n_info info;
+   r = acd_kext_query_info(kext, &info);
+   if (r) {
+      fprintf(stderr, "radv-darwin: QueryInfo failed: %d\n", r);
+      return r;
+   }
+   c->has_vm_prt = (info.flags & RDNA4N_CAP_VM_PRT) != 0;
+   c->has_gfx12_dcc = (info.flags & RDNA4N_CAP_GFX12_DCC) != 0;
+   c->has_async_compute = (info.flags & RDNA4N_CAP_ASYNC_COMPUTE) != 0;
+
+   r = acd_select_chip(c, info.gc_version, true);
+   if (r)
+      return r;
+
+   uint32_t canned_gb = 0;
+   for (uint32_t i = 0; i < c->canned->mmr_reg_count; i++) {
+      const uint32_t *triple = &c->canned->mmr_regs[i * 3];
+      if (triple[0] == ACD_GB_ADDR_CONFIG_REG) {
+         canned_gb = triple[2];
+         break;
+      }
+   }
+
+   /* GB_ADDR_CONFIG: the tiling layout the canned info and S1d's image assume. QueryInfo carries the live value
+    * (rdna4n_info.gb_addr_config); ReadRegs is root-only and refused for a user-application (G4 APP) session, so it is
+    * only the fallback for a kernel that left the field 0. */
+   uint32_t gb = info.gb_addr_config;
+   if (!gb) {
+      r = acd_kext_read_regs(kext, ACD_GB_ADDR_CONFIG_REG, 1, &gb);
+      if (r) {
+         fprintf(stderr, "radv-darwin: ReadRegs(GB_ADDR_CONFIG) failed: %d\n", r);
+         return r;
+      }
+   }
+   if (gb != canned_gb && !env_is_1("RADV_DARWIN_ALLOW_ADDRCFG")) {
+      fprintf(stderr, "radv-darwin: live GB_ADDR_CONFIG 0x%08x != canned %s 0x%08x (set "
+                      "RADV_DARWIN_ALLOW_ADDRCFG=1 to override)\n",
+              gb, c->canned->name, canned_gb);
+      return -ENODEV;
+   }
+
+   /* The canned VA ranges must lie inside the kernel's. */
+   const struct drm_amdgpu_info_device *di = &c->canned->dev;
+   if (di->virtual_address_offset < info.va_low_first || di->virtual_address_max - 1 > info.va_low_last ||
+       (di->high_va_offset &&
+        (di->high_va_offset < info.va_high_first || di->high_va_max - 1 > info.va_high_last))) {
+      fprintf(stderr, "radv-darwin: canned VA ranges [0x%llx,0x%llx) [0x%llx,0x%llx) are not inside the kernel's "
+                      "[0x%llx,0x%llx] [0x%llx,0x%llx]\n",
+              (unsigned long long)di->virtual_address_offset, (unsigned long long)di->virtual_address_max,
+              (unsigned long long)di->high_va_offset, (unsigned long long)di->high_va_max,
+              (unsigned long long)info.va_low_first, (unsigned long long)info.va_low_last,
+              (unsigned long long)info.va_high_first, (unsigned long long)info.va_high_last);
+      return -ENODEV;
+   }
+
+   static bool logged;
+   if (!logged) {
+      logged = true;
+      fprintf(stderr, "radv-darwin: native kext: ABI %u.%u, build %u, VMID %u, max %u IBs/submit, GB_ADDR_CONFIG "
+                      "0x%08x, chip %s, GC 0x%06x, VRAM %llu MiB visible + %llu MiB hi, GTT cap %llu MiB\n",
+              h.abi, h.minor, h.build, h.vmid, h.max_ibs, gb, c->chip->name, info.gc_version,
+              (unsigned long long)(info.vram_vis_total >> 20),
+              (unsigned long long)(info.vram_hi_total >> 20), (unsigned long long)(info.gtt_cap >> 20));
+   }
+   return 0;
+}
+
+struct acd_kext *
+acd_device_kext(acd_device_handle dev, uint32_t *abi_minor)
+{
+   if (abi_minor)
+      *abi_minor = dev->core->minor;
+   return dev->core->kext;
+}
+
+/* Builds the core: connection (unless the HOST_BO stand-in), handshake, VA manager, master provider. */
+static int
+acd_core_create(bool host_bo, struct acd_core **out)
+{
+   struct acd_core *c = calloc(1, sizeof(*c));
+   if (!c)
+      return -ENOMEM;
+   pthread_mutex_init(&c->bo_lock, NULL);
+   c->refcount = 1;
+
+   int r;
+   if (host_bo) {
+      r = acd_select_chip(c, 0, false);
+   } else {
+      r = acd_kext_open(&c->kext);
+      if (r == 0)
+         r = acd_native_handshake(c);
+   }
+   if (r) {
+      acd_kext_destroy(c->kext);
+      pthread_mutex_destroy(&c->bo_lock);
+      free(c);
+      return r;
+   }
+
+   const struct acd_sync_backend be = {.wait_seq = acd_backend_wait_seq, .ctx = c->kext};
+   c->sync = acd_sync_provider_create(c->kext ? &be : NULL);
+   c->va_mgr = amdgpu_va_manager_alloc();
+   if (!c->sync || !c->va_mgr) {
+      free(c->va_mgr);
+      if (c->sync)
+         c->sync->finalize(c->sync);
+      acd_kext_destroy(c->kext);
+      pthread_mutex_destroy(&c->bo_lock);
+      free(c);
+      return -ENOMEM;
+   }
+
+   const struct drm_amdgpu_info_device *di = &c->canned->dev;
+   /* gfx12: RADV needs half of the VA range reserved for PRT, as on Linux. */
+   amdgpu_va_manager_init2(c->va_mgr, di->virtual_address_offset, di->virtual_address_max, di->high_va_offset,
+                           di->high_va_max, di->virtual_address_alignment, AMDGPU_VA_MGR_RESERVE_HALF_VA_FOR_PRT);
+   *out = c;
+   return 0;
+}
+
+static void
+acd_core_destroy(struct acd_core *c)
+{
+   amdgpu_va_manager_deinit(c->va_mgr);
+   free(c->va_mgr);
+   /* BOs RADV leaked: the kext frees them at close; only the Mesa side is released here. */
+   for (uint32_t i = 0; i < RDNA4N_MAX_BOS; i++)
+      free(c->bos[i]);
+   acd_kext_destroy(c->kext); /* IOServiceClose */
+   c->sync->finalize(c->sync); /* clones keep the syncobj state alive as long as they need it */
+   pthread_mutex_destroy(&c->bo_lock);
+   free(c);
+}
+
+int
+acd_device_initialize(uint32_t *drm_major, uint32_t *drm_minor, acd_device_handle *out)
+{
+   struct acd_device *dev = calloc(1, sizeof(*dev));
+   if (!dev)
+      return -ENOMEM;
+
+   const bool mock = env_is_1("RADV_DARWIN_MOCK");
+   dev->host_bo = env_is_1("RADV_DARWIN_HOST_BO") && !mock;
+
+   int r = 0;
+   if (dev->host_bo) {
+      r = acd_core_create(true, &dev->core); /* private, no kext */
+   } else {
+      pthread_mutex_lock(&g_core_lock);
+      if (g_core) {
+         g_core->refcount++;
+         dev->core = g_core;
+      } else {
+         r = acd_core_create(false, &g_core);
+         if (r == 0) {
+            g_core->shared = true;
+            dev->core = g_core;
+         }
+      }
+      pthread_mutex_unlock(&g_core_lock);
+   }
+   if (r) {
+      free(dev);
+      return r;
+   }
+
+   dev->canned = dev->core->canned;
+   dev->sync = dev->core->sync->clone(dev->core->sync);
+   if (!dev->sync) {
+      acd_device_deinitialize(dev);
+      return -ENOMEM;
+   }
+
+   dev->next_bo_handle = 1;
+   dev->next_ctx_id = 1;
+   *drm_major = ACD_DRM_MAJOR;
+   *drm_minor = (!dev->host_bo && dev->core->has_gfx12_dcc) ? 60 : ACD_DRM_MINOR;
+   *out = dev;
+   return 0;
+}
+
+void
+acd_device_deinitialize(acd_device_handle dev)
+{
+   /* dev->sync is finalized by ac_drm_device_deinitialize() (only reached here directly on the failure path) */
+   struct acd_core *c = dev->core;
+   bool last;
+   if (c->shared) {
+      pthread_mutex_lock(&g_core_lock);
+      last = --c->refcount == 0;
+      if (last)
+         g_core = NULL;
+      pthread_mutex_unlock(&g_core_lock);
+   } else {
+      last = true;
+   }
+   if (last)
+      acd_core_destroy(c);
+   free(dev);
+}
+
+struct util_sync_provider *
+acd_device_get_sync_provider(acd_device_handle dev)
+{
+   return dev->sync;
+}
+
+const char *
+acd_get_marketing_name(acd_device_handle dev)
+{
+   return dev->core->chip->marketing;
+}
+
+int
+acd_query_sw_info(acd_device_handle dev, enum amdgpu_sw_info info, void *value)
+{
+   switch (info) {
+   case amdgpu_sw_info_address32_hi:
+      *(uint32_t *)value = (dev->canned->dev.high_va_offset ? dev->canned->dev.high_va_offset
+                                                             : dev->canned->dev.virtual_address_offset) >> 32;
+      return 0;
+   case amdgpu_sw_info_address_prt_wa_control_bit:
+      return amdgpu_va_manager_query_sw_info(dev->core->va_mgr, amdgpu_va_manager_sw_info_address_prt_wa_control_bit,
+                                             value);
+   }
+   return -EINVAL;
+}
+
+int
+acd_va_range_alloc(acd_device_handle dev, enum amdgpu_gpu_va_range va_range_type, uint64_t size,
+                   uint64_t va_base_alignment, uint64_t va_base_required, uint64_t *va_base_allocated,
+                   amdgpu_va_handle *va_range_handle, uint64_t flags)
+{
+   return amdgpu_va_range_alloc2(dev->core->va_mgr, va_range_type, size, va_base_alignment, va_base_required,
+                                 va_base_allocated, va_range_handle, flags);
+}
+
+int
+acd_va_range_query(acd_device_handle dev, enum amdgpu_gpu_va_range type, uint64_t *start, uint64_t *end)
+{
+   if (type != amdgpu_gpu_va_range_general)
+      return -EINVAL;
+   *start = dev->canned->dev.virtual_address_offset;
+   *end = dev->canned->dev.virtual_address_max;
+   return 0;
+}
+
+/* ---- AMDGPU_INFO: canned, the same nine ids the Linux drm-shim answers ---- */
+
+static void
+info_read_mmr_reg(const struct amdgpu_device *d, uint32_t reg, uint32_t count, uint32_t instance,
+                  uint32_t *vals)
+{
+   for (uint32_t i = 0; i < count; i++) {
+      bool found = false;
+      uint32_t val = 0;
+      for (uint32_t j = 0; j < d->mmr_reg_count; j++) {
+         const uint32_t *triple = &d->mmr_regs[j * 3];
+         if (triple[0] == reg + i && triple[1] == instance) {
+            val = triple[2];
+            found = true;
+            break;
+         }
+      }
+      if (!found)
+         fprintf(stderr, "radv-darwin: canned mmr reg 0x%04x instance 0x%x unknown, returning 0\n", reg + i,
+                 instance);
+      vals[i] = val;
+   }
+}
+
+/* AMDGPU_INFO_MEMORY and the usage queries come from the kernel (contract section 7). */
+static int
+acd_info_memory(struct acd_device *dev, const struct drm_amdgpu_info *info, void *out)
+{
+   struct rdna4n_info k;
+   int r = acd_kext_query_info(dev->core->kext, &k);
+   if (r)
+      return r;
+
+   const uint64_t vram_total = k.vram_vis_total + k.vram_hi_total;
+   const uint64_t vram_free = k.vram_vis_free + k.vram_hi_free;
+   switch (info->query) {
+   case AMDGPU_INFO_VRAM_USAGE:
+      *(uint64_t *)out = vram_total - vram_free;
+      return 0;
+   case AMDGPU_INFO_VIS_VRAM_USAGE:
+      *(uint64_t *)out = k.vram_vis_total - k.vram_vis_free;
+      return 0;
+   case AMDGPU_INFO_GTT_USAGE:
+      *(uint64_t *)out = k.gtt_used;
+      return 0;
+   default:
+      break;
+   }
+
+   struct drm_amdgpu_memory_info *m = out;
+   memset(m, 0, sizeof(*m));
+   m->vram.total_heap_size = vram_total;
+   m->vram.usable_heap_size = vram_total;
+   m->vram.heap_usage = vram_total - vram_free;
+   m->vram.max_allocation = vram_free;
+   m->cpu_accessible_vram.total_heap_size = k.vram_vis_total;
+   m->cpu_accessible_vram.usable_heap_size = k.vram_vis_total;
+   m->cpu_accessible_vram.heap_usage = k.vram_vis_total - k.vram_vis_free;
+   m->cpu_accessible_vram.max_allocation = k.vram_vis_total * 3 / 4;
+   /* ABI 1.10: the per-session VRAM budget only bounds Private max_allocation headroom.
+    * Totals (vram_total, vis_total) and usages stay physical; no second shrink to the shared
+    * cap and no cap-avail fake usage. Without a budget max is the real free bytes. */
+   acd_apply_budget(m, &k, vram_total, vram_free);
+   m->gtt.total_heap_size = k.gtt_cap;
+   m->gtt.usable_heap_size = k.gtt_cap;
+   m->gtt.heap_usage = k.gtt_used;
+   m->gtt.max_allocation = k.gtt_max_bo;
+   return 0;
+}
+
+static int
+acd_info(struct acd_device *dev, const struct drm_amdgpu_info *info)
+{
+   const struct amdgpu_device *d = dev->canned;
+   void *out = (void *)(uintptr_t)info->return_pointer;
+
+   switch (info->query) {
+   case AMDGPU_INFO_ACCEL_WORKING:
+      *(uint32_t *)out = 1;
+      return 0;
+   case AMDGPU_INFO_HW_IP_INFO:
+      if (info->query_hw_ip.type == AMDGPU_HW_IP_GFX)
+         *(struct drm_amdgpu_info_hw_ip *)out = d->hw_ip_gfx;
+      else if (info->query_hw_ip.type == AMDGPU_HW_IP_COMPUTE) {
+         *(struct drm_amdgpu_info_hw_ip *)out = d->hw_ip_compute;
+         /* Expose compute ring 0 only when the kernel advertises RDNA4N_CAP_ASYNC_COMPUTE. */
+         if (dev->core->kext)
+            ((struct drm_amdgpu_info_hw_ip *)out)->available_rings = dev->core->has_async_compute ? 1u : 0u;
+      }
+      return 0;
+   case AMDGPU_INFO_HW_IP_COUNT:
+      *(uint32_t *)out = 1;
+      return 0;
+   case AMDGPU_INFO_FW_VERSION:
+      if (info->query_fw.fw_type == AMDGPU_INFO_FW_GFX_ME)
+         *(struct drm_amdgpu_info_firmware *)out = d->fw_gfx_me;
+      else if (info->query_fw.fw_type == AMDGPU_INFO_FW_GFX_PFP)
+         *(struct drm_amdgpu_info_firmware *)out = d->fw_gfx_pfp;
+      else if (info->query_fw.fw_type == AMDGPU_INFO_FW_GFX_MEC)
+         *(struct drm_amdgpu_info_firmware *)out = d->fw_gfx_mec;
+      return 0;
+   case AMDGPU_INFO_READ_MMR_REG:
+      info_read_mmr_reg(d, info->read_mmr_reg.dword_offset, info->read_mmr_reg.count,
+                        info->read_mmr_reg.instance, out);
+      return 0;
+   case AMDGPU_INFO_DEV_INFO:
+      *(struct drm_amdgpu_info_device *)out = d->dev;
+      return 0;
+   case AMDGPU_INFO_MEMORY:
+      if (dev->core->kext)
+         return acd_info_memory(dev, info, out);
+      {
+         struct drm_amdgpu_memory_info *m = out;
+         *m = d->mem;
+         /* as drm-shim: keep only total_heap_size, no usage */
+         m->vram.usable_heap_size = m->vram.total_heap_size;
+         m->vram.heap_usage = 0;
+         m->vram.max_allocation = m->vram.total_heap_size * 3 / 4;
+         m->cpu_accessible_vram.usable_heap_size = m->cpu_accessible_vram.total_heap_size;
+         m->cpu_accessible_vram.heap_usage = 0;
+         m->cpu_accessible_vram.max_allocation = m->cpu_accessible_vram.total_heap_size * 3 / 4;
+         m->gtt.usable_heap_size = m->gtt.total_heap_size;
+         m->gtt.heap_usage = 0;
+         m->gtt.max_allocation = m->gtt.total_heap_size * 3 / 4;
+         return 0;
+      }
+   case AMDGPU_INFO_VRAM_USAGE:
+   case AMDGPU_INFO_VIS_VRAM_USAGE:
+   case AMDGPU_INFO_GTT_USAGE:
+      if (dev->core->kext)
+         return acd_info_memory(dev, info, out);
+      return -EINVAL;
+   case AMDGPU_INFO_VIDEO_CAPS:
+      return 0;
+   default:
+      /* the drm-shim also answers -EINVAL here */
+      return -EINVAL;
+   }
+}
+
+/* ---- BO table (handle -> Mesa-side state) ---- */
+
+static struct amdgpu_bo *
+bo_lookup(struct acd_device *dev, uint32_t handle)
+{
+   struct amdgpu_bo *b = NULL;
+   if (handle && handle < RDNA4N_MAX_BOS) {
+      pthread_mutex_lock(&dev->core->bo_lock);
+      b = dev->core->bos[handle];
+      pthread_mutex_unlock(&dev->core->bo_lock);
+   }
+   return b;
+}
+
+/* ---- DRM_AMDGPU_* command emulation ---- */
+
+static int
+acd_cmd_gem_va(struct acd_device *dev, struct drm_amdgpu_gem_va *va)
+{
+   /* Validate and capability-gate before waiting on input fences so unsupported
+    * CLEAR/REPLACE/PRT requests on older kernels fail fast instead of blocking. */
+   struct rdna4n_gem_va checked;
+   int r = acd_kext_translate_gem_va(va, dev->core->has_vm_prt, &checked);
+   if (r)
+      return r;
+   if (va->num_syncobj_handles && !va->input_fence_syncobj_handles)
+      return -EINVAL;
+
+   /* Mesa consumes the syncobj fields (contract 7): the wait first, the signal after. */
+   if (va->num_syncobj_handles && va->input_fence_syncobj_handles) {
+      r = dev->sync->wait(dev->sync, (uint32_t *)(uintptr_t)va->input_fence_syncobj_handles,
+                          va->num_syncobj_handles, INT64_MAX,
+                          DRM_SYNCOBJ_WAIT_FLAGS_WAIT_ALL | DRM_SYNCOBJ_WAIT_FLAGS_WAIT_FOR_SUBMIT, NULL);
+      if (r)
+         return -errno; /* provider ops return -1 with errno set */
+   }
+   const uint32_t out_handle = va->vm_timeline_syncobj_out;
+   uint64_t point = va->vm_timeline_point;
+
+   r = acd_kext_gem_va(dev->core->kext, va);
+   if (r)
+      return r;
+   /* MAP/UNMAP/CLEAR/REPLACE are synchronous in the kernel: signal binary (point == 0) or timeline point. */
+   if (out_handle) {
+      int sr = point ? dev->sync->timeline_signal(dev->sync, &out_handle, &point, 1)
+                     : dev->sync->signal(dev->sync, &out_handle, 1);
+      if (sr)
+         return -errno;
+   }
+   return 0;
+}
+
+static int
+acd_cmd_cs(struct acd_device *dev, union drm_amdgpu_cs *cs)
+{
+   const uint32_t ctx_id = cs->in.ctx_id, bo_list = cs->in.bo_list_handle, num_chunks = cs->in.num_chunks;
+   const uint64_t *chunks = (const uint64_t *)(uintptr_t)cs->in.chunks;
+
+   struct acd_cs_plan plan;
+   int r = acd_cs_plan_init(&plan, ctx_id, bo_list, num_chunks, chunks);
+   if (r)
+      return r;
+
+   uint32_t target_ring_mask = 0;
+   for (uint32_t i = 0; i < plan.n_ibs; i++)
+      target_ring_mask |= (plan.ibs[i].ip_type == AMDGPU_HW_IP_COMPUTE) ? (1u << 1) : (1u << 0);
+
+   /* SYNCOBJ_IN / TIMELINE_WAIT: same-ring dependencies are FIFO-ordered in hardware; cross-ring
+    * (or gang) dependencies wait for the producer ring's seqno to retire before kicking the consumer. */
+   for (uint32_t i = 0; i < plan.n_waits && !r; i++)
+      r = acd_sync_cs_wait_ready(dev->sync, target_ring_mask, plan.waits[i].handle, plan.waits[i].point, ACD_CS_DEP_TIMEOUT_NS);
+
+   uint64_t seq = 0, aux_seq = 0;
+   if (!r)
+      r = acd_kext_submit_ex(dev->core->kext, &plan, &seq, &aux_seq);
+   if (!r) {
+      const uint64_t cseq =
+         (aux_seq != 0ull && aux_seq != RDNA4N_SEQ_LAST && (aux_seq & RDNA4N_SEQ_RING_COMPUTE) != 0ull) ? aux_seq
+         : (seq != 0ull && seq != RDNA4N_SEQ_LAST && (seq & RDNA4N_SEQ_RING_COMPUTE) != 0ull) ? seq : 0ull;
+      if (cseq) {
+         uint64_t cur = __atomic_load_n(&dev->core->last_compute_seq, __ATOMIC_RELAXED);
+         while ((cseq & ~RDNA4N_SEQ_RING_COMPUTE) > (cur & ~RDNA4N_SEQ_RING_COMPUTE) &&
+                !__atomic_compare_exchange_n(&dev->core->last_compute_seq, &cur, cseq, false,
+                                             __ATOMIC_RELEASE, __ATOMIC_RELAXED))
+            ;
+      }
+   }
+   /* SYNCOBJ_OUT / TIMELINE_SIGNAL: attach both ring seqnos (for gang submits) to each (handle, point). */
+   for (uint32_t i = 0; i < plan.n_signals && !r; i++)
+      r = acd_sync_cs_attach_pair(dev->sync, plan.signals[i].handle, plan.signals[i].point, seq, aux_seq);
+
+   acd_cs_plan_fini(&plan);
+   if (r && (seq || aux_seq)) {
+      acd_kext_abort_submissions(dev->core->kext);
+      return -ECANCELED;
+   }
+   if (r)
+      return r;
+   memset(&cs->out, 0, sizeof(cs->out));
+   cs->out.handle = seq;
+   return 0;
+}
+
+static int
+acd_cmd_ctx(struct acd_device *dev, union drm_amdgpu_ctx *args)
+{
+   switch (args->in.op) {
+   case AMDGPU_CTX_OP_GET_STABLE_PSTATE:
+   case AMDGPU_CTX_OP_SET_STABLE_PSTATE:
+      /* Mesa-only no-ops (contract 4.1): never reach the kernel. */
+      memset(&args->out, 0, sizeof(args->out));
+      return 0;
+   case AMDGPU_CTX_OP_ALLOC_CTX:
+   case AMDGPU_CTX_OP_FREE_CTX:
+   case AMDGPU_CTX_OP_QUERY_STATE2: {
+      struct rdna4n_ctx in, out;
+      memcpy(&in, &args->in, sizeof(in));
+      int r = acd_kext_ctx(dev->core->kext, &in, &out);
+      if (r)
+         return r;
+      memcpy(&args->out, &out, sizeof(out)); /* out overlays in, layouts identical (contract 2.1) */
+      return 0;
+   }
+   default:
+      return -EINVAL;
+   }
+}
+
+static int
+acd_cmd_wait_cs(struct acd_device *dev, union drm_amdgpu_wait_cs *args)
+{
+   /* in.handle: a seqno, 0 = nothing to wait for, ~0 = the newest; ip/ring/ctx are ignored. */
+   const uint64_t seq = args->in.handle, deadline = args->in.timeout;
+   bool busy = false;
+   int r = acd_kext_wait_deadline(dev->core->kext, seq, deadline, &busy);
+   if (r)
+      return r;
+   memset(&args->out, 0, sizeof(args->out));
+   args->out.status = busy;
+   return 0;
+}
+
+static int
+acd_cmd_gem_wait_idle(struct acd_device *dev, union drm_amdgpu_gem_wait_idle *args)
+{
+   /* has_vm_always_valid is always true: BO idle = whole ring idle. */
+   const uint32_t handle = args->in.handle;
+   const uint64_t deadline = args->in.timeout;
+   bool busy = false;
+   int r = acd_kext_wait_deadline(dev->core->kext, RDNA4N_SEQ_LAST, deadline, &busy);
+   if (r)
+      return r;
+   if (!busy && dev->core->has_async_compute) {
+      const uint64_t cseq = __atomic_load_n(&dev->core->last_compute_seq, __ATOMIC_ACQUIRE);
+      if (cseq)
+         r = acd_kext_wait_deadline(dev->core->kext, cseq, deadline, &busy);
+      if (r)
+         return r;
+   }
+   struct amdgpu_bo *bo = bo_lookup(dev, handle);
+   memset(&args->out, 0, sizeof(args->out));
+   args->out.status = busy;
+   args->out.domain = bo ? bo->placed_domain : 0;
+   return 0;
+}
+
+static int
+acd_cmd_gem_metadata(struct acd_device *dev, struct drm_amdgpu_gem_metadata *m)
+{
+   /* Mesa-only (contract 7): SET stores <= 256 B per BO, GET returns it; always succeeds. */
+   struct amdgpu_bo *bo = bo_lookup(dev, m->handle);
+   if (!bo)
+      return -ENOENT;
+   if (m->op == AMDGPU_GEM_METADATA_OP_SET_METADATA) {
+      if (m->data.data_size_bytes > ACD_METADATA_MAX)
+         return -EINVAL;
+      bo->meta_flags = m->data.flags;
+      bo->meta_tiling = m->data.tiling_info;
+      bo->meta_size = m->data.data_size_bytes;
+      memcpy(bo->meta, m->data.data, bo->meta_size);
+      return 0;
+   }
+   if (m->op == AMDGPU_GEM_METADATA_OP_GET_METADATA) {
+      m->data.flags = bo->meta_flags;
+      m->data.tiling_info = bo->meta_tiling;
+      m->data.data_size_bytes = bo->meta_size;
+      memset(m->data.data, 0, sizeof(m->data.data));
+      memcpy(m->data.data, bo->meta, bo->meta_size);
+      return 0;
+   }
+   return -EINVAL;
+}
+
+static int
+acd_cmd_gem_op(struct acd_device *dev, struct drm_amdgpu_gem_op *op)
+{
+   struct amdgpu_bo *bo = bo_lookup(dev, op->handle);
+   if (!bo)
+      return -ENOENT;
+   switch (op->op) {
+   case AMDGPU_GEM_OP_GET_GEM_CREATE_INFO: {
+      /* from the stored create args and the placed size */
+      struct drm_amdgpu_gem_create_in *ci = (struct drm_amdgpu_gem_create_in *)(uintptr_t)op->value;
+      ci->bo_size = bo->size;
+      ci->alignment = bo->create.alignment;
+      ci->domains = bo->create.domains;
+      ci->domain_flags = bo->create.domain_flags;
+      return 0;
+   }
+   case AMDGPU_GEM_OP_SET_PLACEMENT:
+      return 0;
+   default:
+      return -EINVAL;
+   }
+}
+
+int
+acd_ioctl(acd_device_handle dev, unsigned cmd_index, void *data, unsigned size)
+{
+   switch (cmd_index) {
+   case DRM_AMDGPU_INFO:
+      return acd_info(dev, data);
+
+   case DRM_AMDGPU_CTX:
+      if (!dev->core->kext) {
+         /* HOST_BO stand-in: RADV's context is an id for the seqno space. */
+         union drm_amdgpu_ctx *args = data;
+         switch (args->in.op) {
+         case AMDGPU_CTX_OP_ALLOC_CTX:
+            memset(&args->out, 0, sizeof(args->out));
+            args->out.alloc.ctx_id = dev->next_ctx_id++;
+            return 0;
+         case AMDGPU_CTX_OP_FREE_CTX:
+            return 0;
+         case AMDGPU_CTX_OP_QUERY_STATE2:
+         case AMDGPU_CTX_OP_GET_STABLE_PSTATE:
+         case AMDGPU_CTX_OP_SET_STABLE_PSTATE:
+            memset(&args->out, 0, sizeof(args->out));
+            return 0;
+         default:
+            return -EINVAL;
+         }
+      }
+      return acd_cmd_ctx(dev, data);
+
+   case DRM_AMDGPU_VM:
+      /* RESERVE/UNRESERVE_VMID: the VMID is static per client (contract 7). */
+      return 0;
+
+   case DRM_AMDGPU_GEM_VA:
+      if (dev->host_bo) {
+         struct drm_amdgpu_gem_va *va = data;
+         if (va->operation == AMDGPU_VA_OP_CLEAR || va->operation == AMDGPU_VA_OP_REPLACE ||
+             (va->flags & AMDGPU_VM_PAGE_PRT))
+            return -EOPNOTSUPP;
+         return 0;
+      }
+      return acd_cmd_gem_va(dev, data);
+   case DRM_AMDGPU_GEM_METADATA:
+      if (dev->host_bo)
+         ACD_KERNEL_STUB("GEM_METADATA");
+      return acd_cmd_gem_metadata(dev, data);
+   case DRM_AMDGPU_GEM_OP:
+      if (dev->host_bo)
+         ACD_KERNEL_STUB("GEM_OP");
+      return acd_cmd_gem_op(dev, data);
+   case DRM_AMDGPU_GEM_WAIT_IDLE:
+      if (dev->host_bo)
+         return 0; /* out.status stays 0: idle */
+      return acd_cmd_gem_wait_idle(dev, data);
+   case DRM_AMDGPU_CS:
+      if (dev->host_bo)
+         ACD_KERNEL_STUB("CS submit");
+      return acd_cmd_cs(dev, data);
+   case DRM_AMDGPU_WAIT_CS:
+      if (dev->host_bo)
+         ACD_KERNEL_STUB("WAIT_CS (fence wait)");
+      return acd_cmd_wait_cs(dev, data);
+   case DRM_AMDGPU_USERQ:
+   case DRM_AMDGPU_USERQ_SIGNAL:
+   case DRM_AMDGPU_USERQ_WAIT:
+      return -ENODEV; /* contract 7: USERQ* -ENODEV */
+   default:
+      fprintf(stderr, "radv-darwin: unhandled DRM_AMDGPU command %u -> -ENOSYS\n", cmd_index);
+      return -ENOSYS;
+   }
+}
+
+int
+acd_bo_alloc(acd_device_handle dev, struct amdgpu_bo_alloc_request *req, amdgpu_bo_handle *bo)
+{
+   struct amdgpu_bo *b = calloc(1, sizeof(*b));
+   if (!b)
+      return -ENOMEM;
+   b->create = (struct rdna4n_gem_create_in){.bo_size = req->alloc_size,
+                                           .alignment = req->phys_alignment,
+                                           .domains = req->preferred_heap,
+                                           .domain_flags = req->flags};
+
+   if (dev->host_bo) {
+      uint64_t align = req->phys_alignment > 4096 ? req->phys_alignment : 4096;
+      uint64_t size = align64(req->alloc_size, 4096);
+      if (posix_memalign(&b->cpu, align, size)) {
+         free(b);
+         return -ENOMEM;
+      }
+      memset(b->cpu, 0, size);
+      b->size = size;
+      b->handle = dev->next_bo_handle++;
+      b->host = true;
+      *bo = b;
+      return 0;
+   }
+
+   struct acd_bo_created c;
+   int r = acd_kext_bo_create(dev->core->kext, &b->create, &c);
+   if (r) {
+      free(b);
+      return r;
+   }
+   b->handle = c.handle;
+   b->size = c.size;
+   b->placed_domain = c.domain;
+   b->placed_bits = c.bits;
+
+   pthread_mutex_lock(&dev->core->bo_lock);
+   const bool dup = dev->core->bos[c.handle] != NULL;
+   if (!dup)
+      dev->core->bos[c.handle] = b;
+   pthread_mutex_unlock(&dev->core->bo_lock);
+   if (dup) {
+      fprintf(stderr, "radv-darwin: kext returned BO handle %u twice\n", c.handle);
+      free(b);
+      return -EIO;
+   }
+   *bo = b;
+   return 0;
+}
+
+int
+acd_bo_export(acd_device_handle dev, amdgpu_bo_handle bo, enum amdgpu_bo_handle_type type,
+              uint32_t *shared_handle)
+{
+   /* Only the kms handle (the kext's own BO handle); dma-buf / flink are not available. */
+   if (type == amdgpu_bo_handle_type_kms || type == amdgpu_bo_handle_type_kms_noimport) {
+      *shared_handle = bo->handle;
+      return 0;
+   }
+   return -ENOSYS;
+}
+
+int
+acd_bo_import(acd_device_handle dev, enum amdgpu_bo_handle_type type, uint32_t shared_handle,
+              struct amdgpu_bo_import_result *result)
+{
+   return -ENOSYS;
+}
+
+int
+acd_bo_free(acd_device_handle dev, amdgpu_bo_handle bo)
+{
+   if (dev->host_bo) {
+      free(bo->cpu);
+      free(bo);
+      return 0;
+   }
+   int r = 0;
+   /* the CPU mapping goes first (contract 3.4); the kext then frees the BO.  A userptr BO's cpu is the caller's own pointer: nothing to unmap. */
+   if (bo->cpu && !bo->userptr) {
+      r = acd_kext_bo_unmap(dev->core->kext, bo->handle, bo->cpu);
+      bo->cpu = NULL;
+   }
+   const uint32_t handle = bo->handle;
+   pthread_mutex_lock(&dev->core->bo_lock);
+   if (handle < RDNA4N_MAX_BOS && dev->core->bos[handle] == bo)
+      dev->core->bos[handle] = NULL;
+   pthread_mutex_unlock(&dev->core->bo_lock);
+   int r2 = acd_kext_bo_free(dev->core->kext, handle);
+   free(bo);
+   return r2 ? r2 : r;
+}
+
+int
+acd_bo_cpu_map(acd_device_handle dev, amdgpu_bo_handle bo, void **cpu)
+{
+   if (dev->host_bo) {
+      *cpu = bo->cpu;
+      return 0;
+   }
+   /* Map once per BO, cache pointer and size, reference-count map/unmap (contract 3.4). */
+   pthread_mutex_lock(&dev->core->bo_lock);
+   int r = 0;
+   if (!bo->cpu) {
+      void *addr = NULL;
+      size_t size = 0;
+      r = acd_kext_bo_map(dev->core->kext, bo->handle, &addr, &size);
+      if (!r) {
+         bo->cpu = addr;
+         bo->cpu_size = size;
+      }
+   }
+   if (!r) {
+      bo->cpu_refs++;
+      *cpu = bo->cpu;
+   }
+   pthread_mutex_unlock(&dev->core->bo_lock);
+   return r;
+}
+
+int
+acd_bo_cpu_unmap(acd_device_handle dev, amdgpu_bo_handle bo)
+{
+   if (dev->host_bo)
+      return 0;
+   /* The mapping stays cached until BoFree (acd_bo_free unmaps it first). */
+   pthread_mutex_lock(&dev->core->bo_lock);
+   if (bo->cpu_refs)
+      bo->cpu_refs--;
+   pthread_mutex_unlock(&dev->core->bo_lock);
+   return 0;
+}
+
+/* has_userptr (VK_EXT_external_memory_host) exactly when the kernel reported ABI >= 1.9 through the version query (Hello with the minor flag). */
+bool
+acd_device_has_userptr(acd_device_handle dev)
+{
+   return !dev->host_bo && dev->core->kext && dev->core->minor >= ACD_ABI_MINOR_IMPORT_HOST;
+}
+
+/* Sparse / PRT VM operations require ABI 1.13+ RDNA4N_CAP_VM_PRT advertised in QueryInfo.flags. */
+bool
+acd_device_has_vm_prt(acd_device_handle dev)
+{
+   return dev && !dev->host_bo && dev->core && dev->core->kext && dev->core->has_vm_prt;
+}
+
+int
+acd_create_bo_from_user_mem(acd_device_handle dev, void *cpu, uint64_t size, amdgpu_bo_handle *bo)
+{
+   /* An older kernel (ABI < 1.9), the mock or the HOST_BO stand-in: unchanged, not supported. */
+   if (!acd_device_has_userptr(dev))
+      return -ENOSYS;
+   if (!cpu || !size)
+      return -EINVAL;
+
+   struct amdgpu_bo *b = calloc(1, sizeof(*b));
+   if (!b)
+      return -ENOMEM;
+   struct acd_bo_imported c;
+   int r = acd_kext_bo_import_host(dev->core->kext, cpu, size, &c);
+   if (r) {
+      free(b);
+      return r;
+   }
+   b->handle = c.handle;
+   b->size = c.size;
+   b->placed_domain = AMDGPU_GEM_DOMAIN_GTT;
+   b->placed_bits = c.bits;
+   b->userptr = true;
+   b->cpu = cpu; /* the pointer the caller gave us is the CPU view of this BO */
+   b->cpu_size = (size_t)size;
+
+   pthread_mutex_lock(&dev->core->bo_lock);
+   const bool dup = dev->core->bos[c.handle] != NULL;
+   if (!dup)
+      dev->core->bos[c.handle] = b;
+   pthread_mutex_unlock(&dev->core->bo_lock);
+   if (dup) {
+      fprintf(stderr, "radv-darwin: kext returned BO handle %u twice\n", c.handle);
+      (void)acd_kext_bo_free(dev->core->kext, c.handle);
+      free(b);
+      return -EIO;
+   }
+   *bo = b;
+   return 0;
+}

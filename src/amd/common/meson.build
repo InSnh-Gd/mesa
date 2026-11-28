@@ -223,6 +223,26 @@ if with_amdgpu_virtio
   link_with += libvdrm
 endif
 
+if with_amdgpu_darwin
+  # macOS: no libdrm_amdgpu and no DRM node.  ac_linux_drm.c dispatches to
+  # the Darwin backend (canned gfx1201 info, userspace VA manager and
+  # syncobjs, kernel stubs).
+  c_args += ['-DHAVE_AMDGPU_DARWIN']
+  amd_common_files += files(
+    'amdgpu_devices.c',
+    'darwin/ac_darwin_drm.c',
+    'darwin/ac_darwin_drm.h',
+    'darwin/ac_darwin_iokit.c',
+    'darwin/ac_darwin_kext.c',
+    'darwin/ac_darwin_kext.h',
+    'darwin/ac_darwin_mock.c',
+    'darwin/ac_darwin_sync.c',
+    'darwin/amdgpu_vamgr.c',
+    'darwin/amdgpu_vamgr_internal.h',
+    'darwin/libdrm_util_double_list.h',
+  )
+endif
+
 if dep_elf.found()
   amd_common_files += files(
     'ac_rtld.c',

@@ -1,0 +1,93 @@
+/*
+ * SPDX-License-Identifier: MIT
+ *
+ * Darwin backend of the ac_drm_* layer (ac_linux_drm.c), for RADV on macOS.
+ *
+ * There is no DRM node and no libdrm on macOS.  Device-info queries are answered
+ * from the canned gfx1201 table (amd/common/amdgpu_devices.c, the table the Linux
+ * drm-shim serves) except memory sizes; the VA manager and syncobjs live in
+ * userspace; BOs, VA mappings, contexts, submits and waits are marshalled to the
+ * kext's native client (ac_darwin_kext.c, contract NATIVE-S1C-ABI.md).
+ *
+ * Backends (acd_device_initialize):
+ *   default                  IOServiceOpen(GarnetDriver, 'GRNT'); fails cleanly if absent
+ *   RADV_DARWIN_MOCK=1       in-process mock of the kext (no GPU)
+ *   RADV_DARWIN_HOST_BO=1    S1a stand-in: host-memory BOs, no kext, kernel stubs
+ */
+#ifndef AC_DARWIN_DRM_H
+#define AC_DARWIN_DRM_H
+
+#include <stdbool.h>
+#include <stdint.h>
+
+#include "drm-uapi/amdgpu_drm.h"
+#include "amdgpu.h"
+
+#ifdef __cplusplus
+extern "C" {
+#endif
+
+struct util_sync_provider;
+struct acd_device;
+typedef struct acd_device *acd_device_handle;
+
+int acd_device_initialize(uint32_t *drm_major, uint32_t *drm_minor, acd_device_handle *dev);
+void acd_device_deinitialize(acd_device_handle dev);
+struct util_sync_provider *acd_device_get_sync_provider(acd_device_handle dev);
+
+/* Emulates the DRM_AMDGPU_* command ioctls that ac_linux_drm.c issues. */
+int acd_ioctl(acd_device_handle dev, unsigned cmd_index, void *data, unsigned size);
+
+/* The process's native kext connection (NULL in the HOST_BO stand-in) and the ABI minor it reported. */
+struct acd_kext;
+struct acd_kext *acd_device_kext(acd_device_handle dev, uint32_t *abi_minor);
+
+const char *acd_get_marketing_name(acd_device_handle dev);
+int acd_query_sw_info(acd_device_handle dev, enum amdgpu_sw_info info, void *value);
+int acd_va_range_alloc(acd_device_handle dev, enum amdgpu_gpu_va_range va_range_type,
+                       uint64_t size, uint64_t va_base_alignment, uint64_t va_base_required,
+                       uint64_t *va_base_allocated, amdgpu_va_handle *va_range_handle,
+                       uint64_t flags);
+int acd_va_range_query(acd_device_handle dev, enum amdgpu_gpu_va_range type, uint64_t *start,
+                       uint64_t *end);
+
+/* BO calls (kext-backed; host memory in the HOST_BO stand-in). */
+int acd_bo_alloc(acd_device_handle dev, struct amdgpu_bo_alloc_request *req, amdgpu_bo_handle *bo);
+int acd_bo_export(acd_device_handle dev, amdgpu_bo_handle bo, enum amdgpu_bo_handle_type type,
+                  uint32_t *shared_handle);
+int acd_bo_import(acd_device_handle dev, enum amdgpu_bo_handle_type type, uint32_t shared_handle,
+                  struct amdgpu_bo_import_result *result);
+int acd_bo_free(acd_device_handle dev, amdgpu_bo_handle bo);
+int acd_bo_cpu_map(acd_device_handle dev, amdgpu_bo_handle bo, void **cpu);
+int acd_bo_cpu_unmap(acd_device_handle dev, amdgpu_bo_handle bo);
+int acd_create_bo_from_user_mem(acd_device_handle dev, void *cpu, uint64_t size,
+                                amdgpu_bo_handle *bo);
+/* True when the kernel reported ABI >= 1.9 (BoImportHost); RADV's has_userptr / EXT_external_memory_host follow it. */
+bool acd_device_has_userptr(acd_device_handle dev);
+/* True when the native kernel advertised RDNA4N_CAP_VM_PRT (ABI >= 1.13 CLEAR/REPLACE/PRT); RADV's sparse support follows it. */
+bool acd_device_has_vm_prt(acd_device_handle dev);
+
+/* Userspace sync provider (ac_darwin_sync.c). */
+struct acd_sync_backend {
+   /* Waits for kernel seqno `seq` to retire, at most rel_ns; returns 0 with *busy 0/1 and the
+    * retired seqno, or -errno (device lost: -ETIME / -ECANCELED). */
+   int (*wait_seq)(void *ctx, uint64_t seq, uint64_t rel_ns, bool *busy, uint64_t *retired);
+   void *ctx;
+};
+struct util_sync_provider *acd_sync_provider_create(const struct acd_sync_backend *be);
+/* CS path: blocks until (handle, point) is CPU-signalled or attached to a seqno
+ * (WAIT_FOR_SUBMIT semantics). A point pending on the SAME single ring (target_ring_mask == 1u << ring)
+ * is FIFO-ordered in hardware and needs no wait; a point pending on another ring (or before a gang
+ * submission spanning both rings) waits for the producer ring's seqno to retire first. */
+int acd_sync_cs_wait_ready(struct util_sync_provider *p, uint32_t target_ring_mask, uint32_t handle, uint64_t point, uint64_t timeout_ns);
+/* CS path: attaches the returned seqno(s) to (handle, point); point 0 = binary payload.
+ * Gang submissions pass both the GFX leader seqno and the compute follower seqno in seq0/seq1. */
+int acd_sync_cs_attach(struct util_sync_provider *p, uint32_t handle, uint64_t point, uint64_t seq);
+int acd_sync_cs_attach_pair(struct util_sync_provider *p, uint32_t handle, uint64_t point,
+                            uint64_t seq0, uint64_t seq1);
+
+#ifdef __cplusplus
+}
+#endif
+
+#endif

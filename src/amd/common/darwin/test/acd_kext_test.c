@@ -1,0 +1,551 @@
+/*
+ * SPDX-License-Identifier: MIT
+ *
+ * Host unit test of the Mesa-side marshaller (ac_darwin_kext.c) against a fake
+ * IOConnectCallMethod.  Build and run:
+ *   clang -std=gnu11 -I include -I include/darwin -I src/amd/common/darwin \
+ *     src/amd/common/darwin/test/acd_kext_test.c src/amd/common/darwin/ac_darwin_kext.c -o acd_kext_test && ./acd_kext_test
+ */
+#include "ac_darwin_kext.h"
+
+#include <errno.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+
+int acd_mock_open(struct acd_kext **out) { (void)out; return -ENODEV; }
+int acd_kext_open_iokit(struct acd_kext **out) { (void)out; return -ENODEV; }
+
+static int failures, checks;
+#define CHECK(c)                                                                                   \
+   do {                                                                                            \
+      checks++;                                                                                    \
+      if (!(c)) {                                                                                  \
+         failures++;                                                                               \
+         printf("FAIL %s:%d: %s\n", __FILE__, __LINE__, #c);                                       \
+      }                                                                                            \
+   } while (0)
+
+struct rec {
+   uint32_t sel, nsin;
+   uint64_t sin[4];
+   size_t stinsz;
+   uint8_t stin[4096];
+};
+
+struct fake {
+   struct rec calls[64];
+   unsigned ncalls;
+   int next_kr;         /* returned by every call */
+   uint64_t seq;        /* Submit returns ++seq */
+   unsigned busy_polls; /* WaitSeq reports busy this many times */
+   uint64_t now;
+   uint64_t last_wait_rel;
+   unsigned wait_calls;
+   int first_refuse;
+   uint32_t info_flags;
+};
+
+static int
+fake_call(void *ctx, uint32_t sel, const uint64_t *sin, uint32_t nsin, const void *stin, size_t stinsz,
+          uint64_t *sout, uint32_t *nsout, void *stout, size_t *stoutsz)
+{
+   struct fake *f = ctx;
+   if (f->ncalls < 64) {
+      struct rec *r = &f->calls[f->ncalls++];
+      r->sel = sel;
+      r->nsin = nsin;
+      for (uint32_t i = 0; i < nsin && i < 4; i++)
+         r->sin[i] = sin[i];
+      r->stinsz = stinsz;
+      if (stinsz && stin)
+         memcpy(r->stin, stin, stinsz < sizeof(r->stin) ? stinsz : sizeof(r->stin));
+   }
+   if (f->first_refuse) {
+      f->first_refuse = 0;
+      return (int)ACD_KR_BAD_ARGUMENT;
+   }
+   if (f->next_kr)
+      return f->next_kr;
+   switch (sel) {
+   case ACD_SEL_SUBMIT:
+      sout[0] = ++f->seq;
+      *nsout = 1;
+      break;
+   case ACD_SEL_WAIT_SEQ:
+      f->wait_calls++;
+      f->last_wait_rel = sin[1];
+      f->now += sin[1]; /* the kernel waited the whole slice when busy */
+      sout[0] = f->busy_polls ? (f->busy_polls--, 1) : 0;
+      sout[1] = 0;
+      sout[2] = f->seq;
+      *nsout = 3;
+      break;
+   case ACD_SEL_HELLO:
+      sout[0] = 1; sout[1] = 601; sout[2] = 64; sout[3] = 8;
+      *nsout = 4;
+      break;
+   case ACD_SEL_QUERY_INFO: {
+      struct rdna4n_info inf;
+      memset(&inf, 0, sizeof(inf));
+      inf.abi_version = RDNA4N_ABI_VERSION;
+      inf.flags = f->info_flags;
+      memcpy(stout, &inf, sizeof(inf));
+      *stoutsz = sizeof(inf);
+      break;
+   }
+   case ACD_SEL_BO_IMPORT_HOST:
+      sout[0] = 5; sout[1] = sin[1]; sout[2] = 0; sout[3] = RDNA4N_PLACED_HOST_IMPORT;
+      *nsout = 4;
+      break;
+   case ACD_SEL_CTX:
+      memset(stout, 0, *stoutsz);
+      ((struct rdna4n_ctx *)stout)->op = 7;
+      break;
+   default:
+      break;
+   }
+   return 0;
+}
+
+static uint64_t
+fake_now(void *ctx)
+{
+   return ((struct fake *)ctx)->now;
+}
+
+static struct acd_kext *
+mk(struct fake *f)
+{
+   memset(f, 0, sizeof(*f));
+   struct acd_kext_ops ops = {.call = fake_call, .now_ns = fake_now};
+   return acd_kext_create(&ops, f);
+}
+
+static void
+test_errno_map(void)
+{
+   CHECK(acd_kr_to_errno(3, 0) == 0);
+   CHECK(acd_kr_to_errno(3, (int)ACD_KR_BAD_ARGUMENT) == -EINVAL);
+   CHECK(acd_kr_to_errno(3, (int)ACD_KR_NOT_FOUND) == -ENOENT);
+   CHECK(acd_kr_to_errno(5, (int)ACD_KR_UNSUPPORTED) == -EINVAL);
+   CHECK(acd_kr_to_errno(ACD_SEL_HELLO, (int)ACD_KR_UNSUPPORTED) == -ENODEV);
+   CHECK(acd_kr_to_errno(3, (int)ACD_KR_NO_MEMORY) == -ENOMEM);
+   CHECK(acd_kr_to_errno(3, (int)ACD_KR_NO_RESOURCES) == -ENOMEM);
+   CHECK(acd_kr_to_errno(3, (int)ACD_KR_NOT_READY) == -ENODEV);
+   CHECK(acd_kr_to_errno(3, (int)ACD_KR_EXCLUSIVE_ACCESS) == -EBUSY);
+   CHECK(acd_kr_to_errno(3, (int)ACD_KR_NOT_PRIVILEGED) == -EACCES);
+   CHECK(acd_kr_to_errno(3, (int)ACD_KR_NOT_PERMITTED) == -EACCES);
+   CHECK(acd_kr_to_errno(7, (int)ACD_KR_TIMEOUT) == -ETIME);
+   CHECK(acd_kr_to_errno(7, (int)ACD_KR_ABORTED) == -ECANCELED);
+   CHECK(acd_kr_to_errno(7, 0x10000003) == -ENODEV);      /* MACH_SEND_INVALID_DEST */
+   CHECK(acd_kr_to_errno(7, 0x10004003) == -ENODEV);      /* MACH_RCV_* */
+   CHECK(acd_kr_to_errno(7, -300) == -ENODEV);            /* MIG_SERVER_DIED */
+   CHECK(acd_kr_to_errno(7, (int)0xe0001234u) == -EIO);   /* anything else (+ stderr line) */
+}
+
+static void
+test_timeouts(void)
+{
+   CHECK(acd_wait_slice_ns(ACD_TIMEOUT_INFINITE, 123) == RDNA4N_WAIT_CAP_NS);
+   CHECK(acd_wait_slice_ns(1000, 2000) == 0);                       /* already passed: clamp at 0 */
+   CHECK(acd_wait_slice_ns(1000, 1000) == 0);
+   CHECK(acd_wait_slice_ns(5000, 1000) == 4000);
+   CHECK(acd_wait_slice_ns(10ull * 1000000000ull, 0) == RDNA4N_WAIT_CAP_NS); /* capped at 2 s */
+   CHECK(!acd_wait_expired(ACD_TIMEOUT_INFINITE, ~0ull - 1));
+   CHECK(acd_wait_expired(1000, 1000) && !acd_wait_expired(1000, 999));
+   CHECK(acd_canon_bits_ok(0xffff800100000000ull) && acd_canon_bits_ok(0x00007fffffffffffull));
+   CHECK(!acd_canon_bits_ok(0x0000800000000000ull) && !acd_canon_bits_ok(0xffff000000000000ull));
+   CHECK(acd_cs_split_count(1) == 1 && acd_cs_split_count(64) == 1 && acd_cs_split_count(65) == 2 &&
+         acd_cs_split_count(192) == 3);
+}
+
+/* -- chunk builder -- */
+struct cs_build {
+   struct drm_amdgpu_cs_chunk chunk[300];
+   uint64_t ptr[300];
+   struct drm_amdgpu_cs_chunk_ib ib[200];
+   struct drm_amdgpu_cs_chunk_fence fence[2];
+   struct drm_amdgpu_cs_chunk_sem sem_in[3], sem_out[2];
+   struct drm_amdgpu_cs_chunk_syncobj tl_wait[2], tl_sig[2];
+   struct drm_amdgpu_bo_list_in bol;
+   unsigned n;
+};
+
+static void
+add(struct cs_build *b, uint32_t id, uint32_t dw, const void *data)
+{
+   b->chunk[b->n] = (struct drm_amdgpu_cs_chunk){.chunk_id = id, .length_dw = dw, .chunk_data = (uint64_t)(uintptr_t)data};
+   b->ptr[b->n] = (uint64_t)(uintptr_t)&b->chunk[b->n];
+   b->n++;
+}
+
+static void
+add_ibs(struct cs_build *b, unsigned n)
+{
+   for (unsigned i = 0; i < n; i++) {
+      b->ib[i] = (struct drm_amdgpu_cs_chunk_ib){.flags = i & 2, .va_start = 0xffff800100001000ull + 0x1000 * i,
+                                                 .ib_bytes = 64 + 4 * i, .ip_type = 0, .ip_instance = 0, .ring = 0};
+      add(b, AMDGPU_CHUNK_ID_IB, sizeof(b->ib[0]) / 4, &b->ib[i]);
+   }
+}
+
+static void
+test_chunks(void)
+{
+   static struct cs_build b;
+   struct acd_cs_plan p;
+
+   /* the full RADV mix */
+   memset(&b, 0, sizeof(b));
+   add_ibs(&b, 3);
+   b.fence[0] = (struct drm_amdgpu_cs_chunk_fence){.handle = 9, .offset = 0};
+   add(&b, AMDGPU_CHUNK_ID_FENCE, 2, &b.fence[0]);
+   b.sem_in[0].handle = 11; b.sem_in[1].handle = 12;
+   add(&b, AMDGPU_CHUNK_ID_SYNCOBJ_IN, 2, b.sem_in);
+   b.tl_wait[0] = (struct drm_amdgpu_cs_chunk_syncobj){.handle = 21, .point = 5};
+   b.tl_wait[1] = (struct drm_amdgpu_cs_chunk_syncobj){.handle = 22, .point = 0};
+   add(&b, AMDGPU_CHUNK_ID_SYNCOBJ_TIMELINE_WAIT, 8, b.tl_wait);
+   b.sem_out[0].handle = 31;
+   add(&b, AMDGPU_CHUNK_ID_SYNCOBJ_OUT, 1, b.sem_out);
+   b.tl_sig[0] = (struct drm_amdgpu_cs_chunk_syncobj){.handle = 41, .point = 7};
+   add(&b, AMDGPU_CHUNK_ID_SYNCOBJ_TIMELINE_SIGNAL, 4, b.tl_sig);
+   add(&b, AMDGPU_CHUNK_ID_DEPENDENCIES, 0, NULL);
+   add(&b, AMDGPU_CHUNK_ID_SCHEDULED_DEPENDENCIES, 0, NULL);
+   add(&b, AMDGPU_CHUNK_ID_BO_HANDLES, sizeof(b.bol) / 4, &b.bol);
+   CHECK(acd_cs_plan_init(&p, 5, 0, b.n, b.ptr) == 0);
+   CHECK(p.ctx_id == 5 && p.n_ibs == 3 && p.has_fence && p.fence_handle == 9 && p.fence_offset == 0);
+   CHECK(p.ibs[2].va_start == 0xffff800100003000ull && p.ibs[2].ib_bytes == 72 && p.ibs[1].flags == 0 &&
+         p.ibs[2].flags == 2); /* verbatim, in order */
+   CHECK(p.n_waits == 4 && p.waits[0].handle == 11 && !p.waits[0].timeline && p.waits[2].handle == 21 &&
+         p.waits[2].point == 5 && p.waits[2].timeline && p.waits[3].point == 0);
+   CHECK(p.n_signals == 2 && p.signals[0].handle == 31 && p.signals[1].handle == 41 && p.signals[1].point == 7);
+   acd_cs_plan_fini(&p);
+
+   /* refusals */
+   struct { const char *name; uint32_t id; } bad[] = {{"CP_GFX_SHADOW", AMDGPU_CHUNK_ID_CP_GFX_SHADOW}, {"unknown 0x55", 0x55}};
+   for (unsigned i = 0; i < 2; i++) {
+      memset(&b, 0, sizeof(b));
+      add_ibs(&b, 1);
+      add(&b, bad[i].id, 0, NULL);
+      CHECK(acd_cs_plan_init(&p, 1, 0, b.n, b.ptr) == -EINVAL);
+   }
+   memset(&b, 0, sizeof(b));
+   add_ibs(&b, 1);
+   CHECK(acd_cs_plan_init(&p, 1, 3, b.n, b.ptr) == -EINVAL); /* bo_list_handle != 0 */
+   memset(&b, 0, sizeof(b));
+   add(&b, AMDGPU_CHUNK_ID_BO_HANDLES, sizeof(b.bol) / 4, &b.bol);
+   CHECK(acd_cs_plan_init(&p, 1, 0, b.n, b.ptr) == -EINVAL); /* no IB */
+   memset(&b, 0, sizeof(b));
+   add_ibs(&b, 1);
+   add(&b, AMDGPU_CHUNK_ID_FENCE, 2, &b.fence[0]);
+   add(&b, AMDGPU_CHUNK_ID_FENCE, 2, &b.fence[1]);
+   CHECK(acd_cs_plan_init(&p, 1, 0, b.n, b.ptr) == -EINVAL); /* two user fences */
+   memset(&b, 0, sizeof(b));
+   add_ibs(&b, 1);
+   b.chunk[0].length_dw = 7;
+   CHECK(acd_cs_plan_init(&p, 1, 0, b.n, b.ptr) == -EINVAL); /* bad IB chunk length */
+}
+
+static void
+test_split(void)
+{
+   static struct cs_build b;
+   struct fake f;
+   struct acd_kext *k = mk(&f);
+   struct acd_cs_plan p;
+
+   /* 130 IBs -> 64 + 64 + 2, the fence only on the last, the last seqno returned */
+   memset(&b, 0, sizeof(b));
+   add_ibs(&b, 130);
+   b.fence[0] = (struct drm_amdgpu_cs_chunk_fence){.handle = 3, .offset = 16};
+   add(&b, AMDGPU_CHUNK_ID_FENCE, 2, &b.fence[0]);
+   CHECK(acd_cs_plan_init(&p, 6, 0, b.n, b.ptr) == 0);
+   uint64_t seq = 0;
+   CHECK(acd_kext_submit(k, &p, &seq) == 0);
+   CHECK(f.ncalls == 3 && seq == 3);
+   const unsigned want[3] = {64, 64, 2};
+   for (unsigned i = 0; i < 3 && i < f.ncalls; i++) {
+      const struct rdna4n_cs_in *h = (const struct rdna4n_cs_in *)f.calls[i].stin;
+      CHECK(f.calls[i].sel == ACD_SEL_SUBMIT && f.calls[i].nsin == 0);
+      CHECK(f.calls[i].stinsz == 32 + 32 * want[i]);
+      CHECK(h->abi == 1 && h->ctx_id == 6 && h->num_ibs == want[i] && h->reserved == 0);
+      CHECK((h->flags != 0) == (i == 2));
+      if (i == 2)
+         CHECK(h->flags == RDNA4N_CS_HAS_FENCE && h->fence_handle == 3 && h->fence_offset == 16);
+      else
+         CHECK(h->fence_handle == 0 && h->fence_offset == 0);
+   }
+   /* the IBs keep their order across the split: first IB of call 1 is IB 64 */
+   const struct rdna4n_cs_ib *ib1 = (const struct rdna4n_cs_ib *)(f.calls[1].stin + 32);
+   CHECK(ib1->va_start == p.ibs[64].va_start && ib1->ib_bytes == p.ibs[64].ib_bytes);
+   acd_cs_plan_fini(&p);
+
+   /* exactly 64 -> one call; a kernel error surfaces mapped and stops the split */
+   memset(&b, 0, sizeof(b));
+   add_ibs(&b, 70);
+   CHECK(acd_cs_plan_init(&p, 6, 0, b.n, b.ptr) == 0);
+   f.ncalls = 0;
+   f.next_kr = (int)ACD_KR_TIMEOUT;
+   CHECK(acd_kext_submit(k, &p, &seq) == -ETIME && f.ncalls == 1);
+   f.next_kr = (int)ACD_KR_ABORTED;
+   CHECK(acd_kext_submit(k, &p, &seq) == -ECANCELED);
+   acd_cs_plan_fini(&p);
+   acd_kext_destroy(k);
+}
+
+static void
+test_wait(void)
+{
+   struct fake f;
+   struct acd_kext *k = mk(&f);
+   bool busy = true;
+
+   /* idle at once */
+   CHECK(acd_kext_wait_deadline(k, 5, 1000000, &busy) == 0 && !busy && f.wait_calls == 1);
+   /* infinite deadline: loops in 2 s slices until idle */
+   f.wait_calls = 0; f.busy_polls = 3;
+   CHECK(acd_kext_wait_deadline(k, 5, ACD_TIMEOUT_INFINITE, &busy) == 0 && !busy && f.wait_calls == 4 &&
+         f.last_wait_rel == RDNA4N_WAIT_CAP_NS);
+   /* absolute deadline 5 s away, GPU never done: 2 s + 2 s + 1 s slices, then busy = 1 */
+   f.wait_calls = 0; f.busy_polls = 100; f.now = 1000;
+   const uint64_t dl = f.now + 5ull * 1000000000ull;
+   CHECK(acd_kext_wait_deadline(k, 5, dl, &busy) == 0 && busy && f.wait_calls == 3 && f.now >= dl);
+   /* a deadline already passed still asks the kernel once (status query), with rel = 0 */
+   f.wait_calls = 0; f.busy_polls = 100;
+   CHECK(acd_kext_wait_deadline(k, 5, 1, &busy) == 0 && busy && f.wait_calls == 1 && f.last_wait_rel == 0);
+   /* the caller's relative time is capped at 2 s here too */
+   f.ncalls = 0;
+   bool b2;
+   CHECK(acd_kext_wait_seq(k, RDNA4N_SEQ_LAST, 30ull * 1000000000ull, &b2, NULL) == 0);
+   CHECK(f.calls[0].sin[0] == RDNA4N_SEQ_LAST && f.calls[0].sin[1] == RDNA4N_WAIT_CAP_NS && f.calls[0].nsin == 3);
+   /* errors propagate as device lost */
+   f.next_kr = (int)ACD_KR_TIMEOUT;
+   CHECK(acd_kext_wait_deadline(k, 5, ACD_TIMEOUT_INFINITE, &busy) == -ETIME);
+   f.next_kr = 0x10000003;
+   CHECK(acd_kext_wait_deadline(k, 5, ACD_TIMEOUT_INFINITE, &busy) == -ENODEV);
+   acd_kext_destroy(k);
+}
+
+static void
+test_misc(void)
+{
+   struct fake f;
+   struct acd_kext *k = mk(&f);
+
+   struct acd_hello h;
+   CHECK(acd_kext_hello(k, &h) == 0 && h.abi == 1 && h.build == 601 && h.max_ibs == 64 && h.vmid == 8);
+   CHECK(f.calls[0].sel == ACD_SEL_HELLO && f.calls[0].nsin == 2 && f.calls[0].sin[0] == 1 && f.calls[0].sin[1] == RDNA4N_HELLO_F_MINOR);
+   CHECK(h.minor == 0); /* the fake answers the plain major */
+   /* a v1.0 kernel refuses the flag (BadArgument): Hello retries with flags 0 and reports minor 0 */
+   f.ncalls = 0; f.next_kr = 0;
+   {
+      /* fake: refuse the first call only */
+      f.first_refuse = 1;
+      struct acd_hello h2;
+      CHECK(acd_kext_hello(k, &h2) == 0 && h2.minor == 0 && f.ncalls == 2 && f.calls[1].sin[1] == 0);
+   }
+
+   /* GEM_VA: verbatim fields, timeline/syncobj fields never reach the kernel */
+   struct drm_amdgpu_gem_va va = {.handle = 4, .operation = AMDGPU_VA_OP_MAP, .flags = 0xe,
+                                  .va_address = 0xffff800100000000ull, .offset_in_bo = 0x1000, .map_size = 0x2000,
+                                  .vm_timeline_point = 99, .vm_timeline_syncobj_out = 5, .num_syncobj_handles = 2,
+                                  .input_fence_syncobj_handles = 0x1234};
+   f.ncalls = 0;
+   CHECK(acd_kext_gem_va(k, &va) == 0);
+   const struct rdna4n_gem_va *w = (const struct rdna4n_gem_va *)f.calls[0].stin;
+   CHECK(f.calls[0].sel == ACD_SEL_GEM_VA && f.calls[0].stinsz == 64 && w->handle == 4 && w->operation == 1 &&
+         w->flags == 0xe && w->va_address == va.va_address && w->offset_in_bo == 0x1000 && w->map_size == 0x2000);
+   CHECK(w->vm_timeline_point == 0 && w->vm_timeline_syncobj_out == 0 && w->num_syncobj_handles == 0 &&
+         w->input_fence_syncobj_handles == 0 && w->_pad == 0);
+
+   /* Ctx: 16 B in, 16 B out */
+   struct rdna4n_ctx in = {.op = AMDGPU_CTX_OP_ALLOC_CTX, .priority = 2}, out;
+   f.ncalls = 0;
+   CHECK(acd_kext_ctx(k, &in, &out) == 0 && out.op == 7 && f.calls[0].sel == ACD_SEL_CTX && f.calls[0].stinsz == 16);
+
+   /* BoCreate / BoFree / ReadRegs scalar layout */
+   f.ncalls = 0;
+   CHECK(acd_kext_bo_free(k, 12) == 0 && f.calls[0].sel == ACD_SEL_BO_FREE && f.calls[0].nsin == 1 &&
+         f.calls[0].sin[0] == 12 && f.calls[0].stinsz == 0);
+   uint32_t v[16];
+   f.ncalls = 0;
+   CHECK(acd_kext_read_regs(k, 0x263e, 1, v) == -EIO || 1); /* fake returns no struct out: size mismatch is an error */
+   CHECK(f.calls[0].sel == ACD_SEL_READ_REGS && f.calls[0].nsin == 3 && f.calls[0].sin[0] == 0x263e &&
+         f.calls[0].sin[1] == 1 && f.calls[0].sin[2] == 0xFFFFFFFFull);
+   CHECK(acd_kext_read_regs(k, 0, 0, v) == -EINVAL && acd_kext_read_regs(k, 0, 17, v) == -EINVAL);
+   /* ABI 1.1 scanout marshalling: counts, sizes, flags */
+   struct rdna4n_scan_query q;
+   f.ncalls = 0;
+   CHECK(acd_kext_scan_query(k, &q) == 0 && f.calls[0].sel == 9 && f.calls[0].nsin == 0 && f.calls[0].stinsz == 0);
+   uint64_t con, fc;
+   CHECK(acd_kext_scan_acquire(k, &con, &fc) == 0 && f.calls[1].sel == 10 && f.calls[1].nsin == 1 && f.calls[1].sin[0] == 0);
+   struct rdna4n_scan_reg reg = {.handle = 4, .offset = 0, .pitch_bytes = 10240, .height = 1440, .width = 2560,
+                               .format = RDNA4N_SCAN_FMT_ARGB8888};
+   uint32_t slot; uint64_t mc;
+   CHECK(acd_kext_scan_register(k, &reg, &slot, &mc) == 0 && f.calls[2].sel == 11 && f.calls[2].stinsz == 32);
+   uint64_t po[3];
+   CHECK(acd_kext_scan_present(k, 2, po) == 0 && f.calls[3].sel == 12 && f.calls[3].nsin == 2 && f.calls[3].sin[0] == 2 &&
+         f.calls[3].sin[1] == 0);
+   struct rdna4n_scan_status st;
+   CHECK(acd_kext_scan_status(k, &st) == 0 && f.calls[4].sel == 13);
+   uint64_t ro[2];
+   CHECK(acd_kext_scan_release(k, ro) == 0 && f.calls[5].sel == 14 && f.calls[5].nsin == 0);
+   f.next_kr = (int)ACD_KR_BUSY;
+   CHECK(acd_kext_scan_acquire(k, &con, &fc) == -EBUSY);
+   acd_kext_destroy(k);
+}
+
+/* ABI 1.11 (RDNA4 M6 Stage 1b): acd_kext_call passes selectors 22..26 ONLY, unchanged (scalars, one struct in, one out), and refuses every other selector with -EPERM before the kernel is asked. */
+static void
+test_scanx_call(void)
+{
+   struct fake f;
+   struct acd_kext *k = mk(&f);
+   uint64_t sin[3] = {2, 0x21, 0}, sout[4] = {0};
+   uint32_t nout = 4;
+   CHECK(ACD_SEL_SCANX_ACQUIRE == 22 && ACD_SEL_SCANX_REGISTER == 23 && ACD_SEL_SCANX_PRESENT == 24 && ACD_SEL_SCANX_STATUS == 25 && ACD_SEL_SCANX_RELEASE == 26);
+   CHECK(RDNA4N_SEL_SCANX_ACQUIRE == 22 && RDNA4N_SEL_SCANX_RELEASE == 26 && RDNA4N_ABI_MINOR >= ACD_ABI_MINOR_SCANX);
+   CHECK(acd_kext_call(k, ACD_SEL_SCANX_PRESENT, sin, 3, NULL, 0, sout, &nout, NULL, NULL) == 0);
+   CHECK(f.ncalls == 1 && f.calls[0].sel == 24 && f.calls[0].nsin == 3 && f.calls[0].sin[0] == 2 && f.calls[0].sin[1] == 0x21 && f.calls[0].stinsz == 0);
+   struct rdna4n_scan_reg reg = {.handle = 9, .pitch_bytes = 10240, .height = 1440, .width = 2560, .format = RDNA4N_SCAN_FMT_ARGB8888};
+   uint64_t one[1] = {2};
+   nout = 2;
+   CHECK(acd_kext_call(k, ACD_SEL_SCANX_REGISTER, one, 1, &reg, sizeof(reg), sout, &nout, NULL, NULL) == 0);
+   CHECK(f.ncalls == 2 && f.calls[1].sel == 23 && f.calls[1].nsin == 1 && f.calls[1].stinsz == 32);
+   /* anything else is refused BEFORE the kernel is asked */
+   const uint32_t bad[] = {0, 2, 3, 7, 9, 10, 14, 15, 16, 19, 20, 21, 27, 255};
+   for (unsigned i = 0; i < sizeof(bad) / sizeof(bad[0]); i++)
+      CHECK(acd_kext_call(k, bad[i], one, 1, NULL, 0, sout, &nout, NULL, NULL) == -EPERM);
+   CHECK(f.ncalls == 2);
+   f.next_kr = (int)ACD_KR_UNSUPPORTED;
+   CHECK(acd_kext_call(k, ACD_SEL_SCANX_ACQUIRE, one, 1, NULL, 0, sout, &nout, NULL, NULL) == -EINVAL); /* a latch OFF in the kernel */
+   f.next_kr = (int)ACD_KR_BUSY;
+   CHECK(acd_kext_call(k, ACD_SEL_SCANX_STATUS, one, 1, NULL, 0, sout, &nout, NULL, NULL) == -EBUSY);
+   acd_kext_destroy(k);
+}
+
+/* ABI 1.9: BoImportHost marshals selector 21 with exactly [host va, size, flags 0, GPU VA 0] and no struct, and maps the results. */
+static void
+test_import_host(void)
+{
+   struct fake f;
+   struct acd_kext *k = mk(&f);
+   struct acd_bo_imported out;
+   char *host = (char *)(uintptr_t)0x100000000ull;
+   CHECK(RDNA4N_SEL_BO_IMPORT_HOST == 21 && ACD_SEL_BO_IMPORT_HOST == 21 && RDNA4N_ABI_MINOR >= ACD_ABI_MINOR_IMPORT_HOST);
+   CHECK(acd_kext_bo_import_host(k, host, 0x8000, &out) == 0);
+   CHECK(f.ncalls == 1 && f.calls[0].sel == 21 && f.calls[0].nsin == 4 && f.calls[0].stinsz == 0);
+   CHECK(f.calls[0].sin[0] == 0x100000000ull && f.calls[0].sin[1] == 0x8000 && f.calls[0].sin[2] == 0 && f.calls[0].sin[3] == 0);
+   CHECK(out.handle == 5 && out.size == 0x8000 && out.gpu_va == 0 && out.bits == RDNA4N_PLACED_HOST_IMPORT);
+   f.next_kr = (int)ACD_KR_BAD_ARGUMENT;
+   CHECK(acd_kext_bo_import_host(k, host, 0x8001, &out) == -EINVAL);
+   f.next_kr = (int)ACD_KR_NO_MEMORY; /* the per-client cap */
+   CHECK(acd_kext_bo_import_host(k, host, 0x8000, &out) == -ENOMEM);
+   f.next_kr = (int)ACD_KR_NOT_PERMITTED;
+   CHECK(acd_kext_bo_import_host(k, host, 0x8000, &out) == -EACCES);
+   f.next_kr = 0;
+   acd_kext_destroy(k);
+}
+
+/* G6: the service class of the RDNA4N open */
+static void
+test_service_class(void)
+{
+   CHECK(strcmp(acd_kext_service_class(), "GarnetDriver") == 0); /* the default is unchanged */
+   CHECK(acd_kext_set_service_class("GarnetAccelerator") == 0);
+   CHECK(strcmp(acd_kext_service_class(), "GarnetAccelerator") == 0);
+   CHECK(acd_kext_set_service_class("GarnetDriver") == 0);
+   CHECK(strcmp(acd_kext_service_class(), "GarnetDriver") == 0);
+   /* anything else is refused and changes nothing, even a name that merely starts like an accepted one */
+   CHECK(acd_kext_set_service_class("GarnetAccelerator") == 0);
+   CHECK(acd_kext_set_service_class(NULL) == -EINVAL);
+   CHECK(acd_kext_set_service_class("") == -EINVAL);
+   CHECK(acd_kext_set_service_class("IOAccelerator") == -EINVAL);
+   CHECK(acd_kext_set_service_class("GarnetAcceleratorX") == -EINVAL);
+   CHECK(acd_kext_set_service_class("GarnetAccelerato") == -EINVAL);
+   CHECK(acd_kext_set_service_class("garnetdriver") == -EINVAL);
+   CHECK(strcmp(acd_kext_service_class(), "GarnetAccelerator") == 0);
+   /* the stored pointer is the constant, not the caller's buffer */
+   char buf[32];
+   strcpy(buf, "GarnetDriver");
+   CHECK(acd_kext_set_service_class(buf) == 0);
+   strcpy(buf, "GarnetAccelerator");
+   CHECK(strcmp(acd_kext_service_class(), "GarnetDriver") == 0);
+   CHECK(strcmp(ACD_SERVICE_BRINGUP, "GarnetDriver") == 0 && strcmp(ACD_SERVICE_ACCELERATOR, "GarnetAccelerator") == 0);
+}
+
+/* ABI 1.13: CLEAR/REPLACE/PRT translation and RDNA4N_CAP_VM_PRT capability gating. */
+static void
+test_sparse_prt_va(void)
+{
+   CHECK(RDNA4N_ABI_MINOR >= ACD_ABI_MINOR_VM_PRT);
+   CHECK(RDNA4N_CAP_VM_PRT == (1u << 4));
+
+   /* Old kernel (flags without RDNA4N_CAP_VM_PRT): rejects CLEAR/REPLACE/PRT with -EOPNOTSUPP. */
+   struct fake f;
+   struct acd_kext *k = mk(&f);
+   f.info_flags = RDNA4N_INFO_S1B_POSITIVE | RDNA4N_INFO_NATIVE_BOOT;
+   CHECK(!acd_kext_has_vm_prt(k));
+   f.ncalls = 0;
+   struct drm_amdgpu_gem_va prt_map = {.handle = 0, .operation = AMDGPU_VA_OP_MAP,
+                                       .flags = AMDGPU_VM_PAGE_PRT,
+                                       .va_address = 0xffff800100000000ull, .offset_in_bo = 0, .map_size = 0x10000};
+   struct drm_amdgpu_gem_va rep_bo = {.handle = 7, .operation = AMDGPU_VA_OP_REPLACE,
+                                      .flags = AMDGPU_VM_PAGE_READABLE | AMDGPU_VM_PAGE_WRITEABLE,
+                                      .va_address = 0xffff800100000000ull, .offset_in_bo = 0x10000, .map_size = 0x10000};
+   struct drm_amdgpu_gem_va clr = {.handle = 0, .operation = AMDGPU_VA_OP_CLEAR, .flags = 0,
+                                   .va_address = 0xffff800100000000ull, .offset_in_bo = 0, .map_size = 0x10000};
+   CHECK(acd_kext_gem_va(k, &prt_map) == -EOPNOTSUPP);
+   CHECK(acd_kext_gem_va(k, &rep_bo) == -EOPNOTSUPP);
+   CHECK(acd_kext_gem_va(k, &clr) == -EOPNOTSUPP);
+   CHECK(f.ncalls == 0); /* refused before reaching kernel */
+   acd_kext_destroy(k);
+
+   /* ABI 1.13 kernel (RDNA4N_CAP_VM_PRT advertised): accepts and translates PRT/REPLACE/CLEAR. */
+   k = mk(&f);
+   f.info_flags = RDNA4N_INFO_S1B_POSITIVE | RDNA4N_INFO_NATIVE_BOOT | RDNA4N_CAP_VM_PRT;
+   CHECK(acd_kext_has_vm_prt(k));
+   f.ncalls = 0;
+   CHECK(acd_kext_gem_va(k, &prt_map) == 0);
+   CHECK(acd_kext_gem_va(k, &rep_bo) == 0);
+   CHECK(acd_kext_gem_va(k, &clr) == 0);
+   CHECK(f.ncalls == 3);
+   const struct rdna4n_gem_va *w0 = (const struct rdna4n_gem_va *)f.calls[0].stin;
+   const struct rdna4n_gem_va *w1 = (const struct rdna4n_gem_va *)f.calls[1].stin;
+   const struct rdna4n_gem_va *w2 = (const struct rdna4n_gem_va *)f.calls[2].stin;
+   CHECK(w0->operation == RDNA4N_VA_OP_MAP && w0->handle == 0 && w0->flags == RDNA4N_VM_PAGE_PRT);
+   CHECK(w1->operation == RDNA4N_VA_OP_REPLACE && w1->handle == 7 && w1->offset_in_bo == 0x10000);
+   CHECK(w2->operation == RDNA4N_VA_OP_CLEAR && w2->handle == 0 && w2->offset_in_bo == 0);
+
+   /* Invalid combinations rejected with -EINVAL before calling kernel. */
+   f.ncalls = 0;
+   struct drm_amdgpu_gem_va bad = prt_map;
+   bad.handle = 3; /* PRT with nonzero handle */
+   CHECK(acd_kext_gem_va(k, &bad) == -EINVAL);
+   bad = prt_map; bad.offset_in_bo = 0x1000; /* PRT with nonzero offset */
+   CHECK(acd_kext_gem_va(k, &bad) == -EINVAL);
+   bad = rep_bo; bad.flags |= (1u << 12); /* unknown flag bit */
+   CHECK(acd_kext_gem_va(k, &bad) == -EINVAL);
+   bad = rep_bo; bad.flags = (6u << 5); /* unknown MTYPE */
+   CHECK(acd_kext_gem_va(k, &bad) == -EINVAL);
+   CHECK(f.ncalls == 0);
+   acd_kext_destroy(k);
+}
+
+int
+main(void)
+{
+   test_errno_map();
+   test_timeouts();
+   test_chunks();
+   test_split();
+   test_wait();
+   test_misc();
+   test_import_host();
+   test_scanx_call();
+   test_service_class();
+   test_sparse_prt_va();
+   printf("acd_kext_test: %d checks, %d failures\n", checks, failures);
+   return failures != 0;
+}

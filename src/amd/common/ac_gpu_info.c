@@ -1117,7 +1117,11 @@ void ac_fill_feature_info(struct radeon_info *info, const struct drm_amdgpu_info
 {
    info->r600_has_virtual_memory = true;
 
+#ifdef HAVE_AMDGPU_DARWIN
+   info->has_userptr = false; /* Darwin: only when the kernel reports ABI >= 1.9 (ac_query_gpu_info sets it: no device handle here) */
+#else
    info->has_userptr = !info->is_virtio;
+#endif
    info->has_syncobj = true;
    info->has_fence_to_handle = true;
 
@@ -1677,6 +1681,9 @@ ac_query_gpu_info(int fd, void *dev_p, struct radeon_info *info,
    ac_fill_tiling_info(info, &amdinfo);
 
    ac_fill_feature_info(info, &device_info);
+#ifdef HAVE_AMDGPU_DARWIN
+   info->has_userptr = ac_drm_darwin_has_userptr(dev);
+#endif
 
    info->kernel_has_modifiers = has_modifiers(fd) || (info->is_virtio && fd < 0);
 

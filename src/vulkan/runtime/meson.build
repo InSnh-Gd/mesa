@@ -60,6 +60,9 @@ vulkan_lite_runtime_deps = [
 if dep_libdrm.found()
   vulkan_lite_runtime_files += files('vk_drm_syncobj.c')
   vulkan_lite_runtime_deps += dep_libdrm
+elif with_amdgpu_darwin
+  # RADV on macOS: syncobjs come from a userspace util_sync_provider, no libdrm.
+  vulkan_lite_runtime_files += files('vk_drm_syncobj.c')
 endif
 
 if with_platform_android
