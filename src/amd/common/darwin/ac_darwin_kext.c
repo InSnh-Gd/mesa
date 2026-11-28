@@ -358,6 +358,32 @@ acd_kext_query_info(struct acd_kext *k, struct rdna4n_info *info)
 }
 
 int
+acd_kext_query_chip_info(struct acd_kext *k, struct acd_chip_info *chip)
+{
+   uint64_t words[RDNA4N_CHIP_INFO_WORDS] = {0};
+   uint32_t count = RDNA4N_CHIP_INFO_WORDS;
+   struct rdna4n_info info = {0};
+   size_t size = sizeof(info);
+   int r = kcall(k, ACD_SEL_QUERY_INFO, NULL, 0, NULL, 0, words, &count, &info, &size);
+   if (r)
+      return r;
+   if (count != RDNA4N_CHIP_INFO_WORDS || size != sizeof(info) ||
+       info.abi_version != RDNA4N_ABI_VERSION || !(info.flags & RDNA4N_CAP_CHIP_INFO) ||
+       !words[0] || words[0] > UINT16_MAX || words[1] > UINT8_MAX || !words[2] ||
+       info.vram_vis_total > words[3] || info.vram_hi_total > words[3] - info.vram_vis_total)
+      return -EIO;
+   unsigned cu_count = 0;
+   for (unsigned se = 0; se < 4; ++se)
+      cu_count += __builtin_popcountll(words[4 + se]);
+   if (cu_count != words[2] || !words[3])
+      return -EIO;
+   *chip = (struct acd_chip_info){.device_id = words[0], .pci_rev = words[1],
+                                  .cu_count = cu_count, .vram_bytes = words[3]};
+   memcpy(chip->se_masks, words + 4, sizeof(chip->se_masks));
+   return 0;
+}
+
+int
 acd_kext_read_regs(struct acd_kext *k, uint32_t dword_offset, uint32_t count, uint32_t *vals)
 {
    if (count < 1 || count > 16)

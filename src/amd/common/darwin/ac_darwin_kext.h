@@ -138,6 +138,11 @@ struct acd_hello {
 
 int acd_kext_hello(struct acd_kext *k, struct acd_hello *out);
 int acd_kext_query_info(struct acd_kext *k, struct rdna4n_info *info);
+struct acd_chip_info {
+   uint32_t device_id, pci_rev, cu_count;
+   uint64_t vram_bytes, se_masks[4];
+};
+int acd_kext_query_chip_info(struct acd_kext *k, struct acd_chip_info *chip);
 int acd_kext_read_regs(struct acd_kext *k, uint32_t dword_offset, uint32_t count, uint32_t *vals);
 
 struct acd_bo_created {
