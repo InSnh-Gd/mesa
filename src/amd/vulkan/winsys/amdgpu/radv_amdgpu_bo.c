@@ -784,9 +784,14 @@ radv_amdgpu_winsys_bo_map(struct radeon_winsys *_ws, struct radeon_winsys_bo *_b
 
    assert(!bo->cpu_map);
 
-#if HAVE_AMDGPU_VIRTIO
+#if HAVE_AMDGPU_VIRTIO || defined(HAVE_AMDGPU_DARWIN)
    struct radv_amdgpu_winsys *ws = radv_amdgpu_winsys(_ws);
+#ifdef HAVE_AMDGPU_DARWIN
+   /* No DRM fd on macOS: always map through the ac_drm backend. */
+   if (true) {
+#else
    if (ws->info.is_virtio) {
+#endif
       /* We can't use DRM_AMDGPU_GEM_MMAP directly on virtio. Instead use bo_cpu_map since
        * the virtio version will map the buffer at the given address (if not NULL).
        */
@@ -834,6 +839,9 @@ radv_amdgpu_winsys_bo_unmap(struct radeon_winsys *_ws, struct radeon_winsys_bo *
       if (data == MAP_FAILED)
          return false;
    } else {
+#ifdef HAVE_AMDGPU_DARWIN
+      ac_drm_bo_cpu_unmap(radv_amdgpu_winsys(_ws)->dev, bo->bo);
+#else
 #if HAVE_AMDGPU_VIRTIO
       struct radv_amdgpu_winsys *ws = radv_amdgpu_winsys(_ws);
       if (ws->info.is_virtio)
@@ -841,6 +849,7 @@ radv_amdgpu_winsys_bo_unmap(struct radeon_winsys *_ws, struct radeon_winsys_bo *
       else
 #endif
          munmap(bo->cpu_map, bo->base.size);
+#endif
    }
    bo->cpu_map = NULL;
 
