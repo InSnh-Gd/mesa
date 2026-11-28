@@ -40,6 +40,12 @@ void
 wsi_metal_release_drawable(CAMetalDrawable *drawable_ptr);
 
 void
+wsi_metal_layer_retain(const CAMetalLayer *metal_layer);
+
+void
+wsi_metal_layer_release(const CAMetalLayer *metal_layer);
+
+void
 wsi_metal_layer_add_presented_handler(CAMetalDrawable *drawable_ptr,
                                       void (*presented_handler)(void *, uint64_t),
                                       void *present_info_ptr, uint64_t present_id);
@@ -47,7 +53,7 @@ wsi_metal_layer_add_presented_handler(CAMetalDrawable *drawable_ptr,
 struct wsi_metal_layer_blit_context;
 
 struct wsi_metal_layer_blit_context *
-wsi_create_metal_layer_blit_context();
+wsi_create_metal_layer_blit_context(VkResult *result);
 
 void
 wsi_destroy_metal_layer_blit_context(struct wsi_metal_layer_blit_context *context);
