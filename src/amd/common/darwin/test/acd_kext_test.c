@@ -44,6 +44,7 @@ struct fake {
    unsigned wait_calls;
    int first_refuse;
    uint32_t info_flags;
+   uint32_t chip_words;
 };
 
 static int
@@ -92,6 +93,13 @@ fake_call(void *ctx, uint32_t sel, const uint64_t *sin, uint32_t nsin, const voi
       inf.flags = f->info_flags;
       memcpy(stout, &inf, sizeof(inf));
       *stoutsz = sizeof(inf);
+      if (nsout && *nsout == 8) {
+         const uint64_t chip[] = {0x7550, 0xc2, 48, 12ull << 30,
+                                  0x3f000000f3ull, 0xfc0000003full,
+                                  0xf3000000fcull, 0xcf0000003full};
+         memcpy(sout, chip, sizeof(chip));
+         *nsout = f->chip_words;
+      }
       break;
    }
    case ACD_SEL_BO_IMPORT_HOST:
@@ -533,9 +541,26 @@ test_sparse_prt_va(void)
    acd_kext_destroy(k);
 }
 
+static void
+test_chip_info(void)
+{
+   struct fake fake;
+   struct acd_kext *k = mk(&fake);
+   fake.info_flags = RDNA4N_CAP_CHIP_INFO;
+   fake.chip_words = 8;
+   struct acd_chip_info chip;
+   CHECK(acd_kext_query_chip_info(k, &chip) == 0);
+   CHECK(chip.device_id == 0x7550 && chip.pci_rev == 0xc2 && chip.cu_count == 48);
+   CHECK(chip.vram_bytes == (12ull << 30) && chip.se_masks[2] == 0xf3000000fcull);
+   fake.chip_words = 7;
+   CHECK(acd_kext_query_chip_info(k, &chip) == -EIO);
+   acd_kext_destroy(k);
+}
+
 int
 main(void)
 {
+   test_chip_info();
    test_errno_map();
    test_timeouts();
    test_chunks();

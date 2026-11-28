@@ -219,6 +219,8 @@ struct rdna4n_info {                 /* 192 B */
 #define RDNA4N_INFO_READY         (1u << 8)   /* ABI 1.14: GarnetMetalNub published and Garnet,Ready == 1 (not HUNG) */
 #define RDNA4N_INFO_DISPLAY_ACTIVE (1u << 9)  /* ABI 1.14: primary display pipe armed (isHeadless == NO) */
 #define RDNA4N_INFO_KILL_SWITCH   (1u << 10)  /* ABI 1.14: kernel kill switch active (synced with /private/tmp/garnet-off) */
+#define RDNA4N_CAP_CHIP_INFO      (1u << 11)
+#define RDNA4N_CHIP_INFO_WORDS    8u
 /* ABI 1.10 (kext 0.0.640): rdna4n_info.reserved[] words (an older kext leaves them 0, which reads as "no budget reported").
  *   reserved[0],[1] = native write counter (diagnostic)   reserved[2] = ABI minor (1.1)
  *   reserved[3] = RDNA4N_BUDGET_* flags

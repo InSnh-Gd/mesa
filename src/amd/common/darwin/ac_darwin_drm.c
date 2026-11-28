@@ -67,6 +67,9 @@ struct acd_core {
    int refcount;
    const struct acd_chip *chip;
    const struct amdgpu_device *canned;
+   struct drm_amdgpu_info_device device_info;
+   const char *marketing;
+   uint64_t vram_bytes;
    uint32_t minor; /* ABI minor the kernel reported */
    bool has_vm_prt; /* ABI 1.13+: rdna4n_info.flags & RDNA4N_CAP_VM_PRT */
    bool has_gfx12_dcc; /* rdna4n_info.flags & RDNA4N_CAP_GFX12_DCC */
@@ -132,7 +135,35 @@ acd_select_chip(struct acd_core *c, uint32_t gc_version, bool native)
       fprintf(stderr, "radv-darwin: warning: RADV_DARWIN_CHIP=%s overrides GC version 0x%06x\n",
               forced, gc_version);
    c->canned = find_canned(c->chip->name);
-   return c->canned ? 0 : -ENODEV;
+   if (!c->canned)
+      return -ENODEV;
+   c->device_info = c->canned->dev;
+   c->marketing = c->chip->marketing;
+   return 0;
+}
+
+static const char *
+acd_pci_marketing_name(uint32_t device_id, uint32_t rev)
+{
+   switch (device_id) {
+   case 0x7550:
+      switch (rev) {
+      case 0xc0: return "AMD Radeon RX 9070 XT";
+      case 0xc2: return "AMD Radeon RX 9070 GRE";
+      case 0xc3: return "AMD Radeon RX 9070";
+      default: return "AMD Radeon RX 9070/XT";
+      }
+   case 0x7590:
+      switch (rev) {
+      case 0xc1: return "AMD Radeon RX 9060 XT LP";
+      case 0xc7: return "AMD Radeon RX 9060";
+      default: return "AMD Radeon RX 9060 XT";
+      }
+   case 0x7551:
+      return rev == 0xc1 ? "AMD Radeon AI PRO R9700S" : "AMD Radeon AI PRO R9700";
+   default:
+      return "AMD Radeon RDNA 4";
+   }
 }
 
 /* kext wait callback for the sync provider: -ETIME from the kernel means "hung". */
@@ -188,6 +219,25 @@ acd_native_handshake(struct acd_core *c)
    r = acd_select_chip(c, info.gc_version, true);
    if (r)
       return r;
+
+   if (info.flags & RDNA4N_CAP_CHIP_INFO) {
+      struct acd_chip_info chip;
+      r = acd_kext_query_chip_info(kext, &chip);
+      if (r) {
+         fprintf(stderr, "radv-darwin: QueryInfo chip geometry failed: %d\n", r);
+         return r;
+      }
+      c->marketing = acd_pci_marketing_name(chip.device_id, chip.pci_rev);
+      c->vram_bytes = chip.vram_bytes;
+      c->device_info.device_id = chip.device_id;
+      c->device_info.pci_rev = chip.pci_rev;
+      c->device_info.cu_active_number = chip.cu_count;
+      memset(c->device_info.cu_bitmap, 0, sizeof(c->device_info.cu_bitmap));
+      for (unsigned se = 0; se < 4; ++se) {
+         c->device_info.cu_bitmap[se][0] = (uint32_t)chip.se_masks[se];
+         c->device_info.cu_bitmap[se][1] = (uint32_t)(chip.se_masks[se] >> 32);
+      }
+   }
 
    uint32_t canned_gb = 0;
    for (uint32_t i = 0; i < c->canned->mmr_reg_count; i++) {
@@ -386,7 +436,7 @@ acd_device_get_sync_provider(acd_device_handle dev)
 const char *
 acd_get_marketing_name(acd_device_handle dev)
 {
-   return dev->core->chip->marketing;
+   return dev->core->marketing;
 }
 
 int
@@ -474,7 +524,7 @@ acd_info_memory(struct acd_device *dev, const struct drm_amdgpu_info *info, void
 
    struct drm_amdgpu_memory_info *m = out;
    memset(m, 0, sizeof(*m));
-   m->vram.total_heap_size = vram_total;
+   m->vram.total_heap_size = dev->core->vram_bytes ? dev->core->vram_bytes : vram_total;
    m->vram.usable_heap_size = vram_total;
    m->vram.heap_usage = vram_total - vram_free;
    m->vram.max_allocation = vram_free;
@@ -541,7 +591,7 @@ acd_info(struct acd_device *dev, const struct drm_amdgpu_info *info)
                         info->read_mmr_reg.instance, out);
       return 0;
    case AMDGPU_INFO_DEV_INFO:
-      *(struct drm_amdgpu_info_device *)out = d->dev;
+      *(struct drm_amdgpu_info_device *)out = dev->core->device_info;
       return 0;
    case AMDGPU_INFO_VRAM_GTT: {
       /* ac_drm_query_heap_info first queries this; without it every heap query
@@ -554,7 +604,7 @@ acd_info(struct acd_device *dev, const struct drm_amdgpu_info *info)
          int r = acd_kext_query_info(dev->core->kext, &k);
          if (r)
             return r;
-         vg->vram_size = k.vram_vis_total + k.vram_hi_total;
+         vg->vram_size = dev->core->vram_bytes ? dev->core->vram_bytes : k.vram_vis_total + k.vram_hi_total;
          vg->vram_cpu_accessible_size = k.vram_vis_total;
          vg->gtt_size = k.gtt_cap;
       } else {
