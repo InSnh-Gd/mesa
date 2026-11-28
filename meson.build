@@ -306,6 +306,14 @@ endif
 with_intel_vk = _vulkan_drivers.contains('intel')
 with_intel_hasvk = _vulkan_drivers.contains('intel_hasvk')
 with_amd_vk = _vulkan_drivers.contains('amd')
+# RADV on macOS: no libdrm and no kernel DRM node.  The ac_drm layer gets a
+# Darwin backend (src/amd/common/darwin), see docs of that directory.
+with_amdgpu_darwin = with_amd_vk and host_machine.system() == 'darwin'
+if with_amdgpu_darwin
+  # addrlib's addrtypes.h takes an Apple-only header (addrExtDef.h) on
+  # __APPLE__ unless HAVE_TSERVER is defined.
+  pre_args += '-DHAVE_TSERVER'
+endif
 with_freedreno_vk = _vulkan_drivers.contains('freedreno')
 with_panfrost_vk = _vulkan_drivers.contains('panfrost')
 with_swrast_vk = _vulkan_drivers.contains('swrast')
@@ -787,7 +795,7 @@ _libdrm_checks = {
   },
   'amdgpu': {
     'version': '2.4.133',
-    'enabled': (with_amd_vk and not with_platform_windows) or with_gallium_radeonsi,
+    'enabled': (with_amd_vk and not with_platform_windows and not with_amdgpu_darwin) or with_gallium_radeonsi,
   },
 }
 
