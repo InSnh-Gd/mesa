@@ -263,6 +263,8 @@ endif
 if with_amdgpu_darwin
   radv_flags += '-DHAVE_AMDGPU_DARWIN'
   libradv_files += files(
+    'radv_darwin_argument_limits.c',
+    'radv_darwin_argument_limits_core.h',
     'winsys/amdgpu/radv_darwin_scanout.c',
     'winsys/amdgpu/radv_darwin_scanout.h',
   )

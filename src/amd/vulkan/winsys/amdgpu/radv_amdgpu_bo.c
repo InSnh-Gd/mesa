@@ -273,7 +273,7 @@ radv_amdgpu_winsys_bo_virtual_bind(struct radeon_winsys *_ws, struct radeon_wins
 
    assert(parent->base.is_virtual);
    assert(!bo || !bo->base.is_virtual);
-   if (parent->children)
+   if (parent->children || (bo && bo->children))
       return VK_ERROR_FEATURE_NOT_PRESENT;
 
    /* When the BO is NULL, AMDGPU will reset the PTE VA range to the initial state. Otherwise, it

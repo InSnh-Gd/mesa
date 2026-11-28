@@ -32,6 +32,7 @@
 #include "radv_android.h"
 #include "radv_device.h"
 #include "radv_entrypoints.h"
+#include "radv_darwin_argument_limits_core.h"
 #include "radv_instance.h"
 #include "radv_physical_device.h"
 #include "radv_pipeline_rt.h"
@@ -49,6 +50,7 @@ typedef void *drmDevicePtr;
 
 #ifdef HAVE_AMDGPU_DARWIN
 struct acd_kext *ac_drm_darwin_kext(ac_drm_device *dev, uint32_t *abi_minor);
+bool ac_drm_darwin_has_vm_prt(ac_drm_device *dev);
 static void radv_create_drm_device_locked(struct radv_physical_device *pdev);
 #endif
 
@@ -73,15 +75,21 @@ radv_perf_query_supported(const struct radv_physical_device *pdev)
 }
 
 static bool
-radv_taskmesh_enabled(const struct radv_physical_device *pdev)
+radv_mesh_enabled(const struct radv_physical_device *pdev)
 {
    const struct radv_instance *instance = radv_physical_device_instance(pdev);
 
    if (RADV_DEBUG(instance, NO_MESH_SHADER))
       return false;
 
-   return pdev->use_ngg && !pdev->use_llvm && pdev->info.gfx_level >= GFX10_3 && radv_compute_queue_enabled(pdev) &&
+   return pdev->use_ngg && !pdev->use_llvm && pdev->info.gfx_level >= GFX10_3 &&
           !pdev->info.has_taskmesh_indirect0_bug;
+}
+
+static bool
+radv_taskmesh_enabled(const struct radv_physical_device *pdev)
+{
+   return radv_mesh_enabled(pdev) && radv_compute_queue_enabled(pdev);
 }
 
 bool
@@ -107,6 +115,21 @@ radv_tmz_enabled(const struct radv_physical_device *pdev)
 bool
 radv_sparse_enabled(const struct radv_physical_device *pdev)
 {
+#ifdef HAVE_AMDGPU_DARWIN
+   /* Enable sparse resources on Darwin only when the native kext advertises RDNA4N_CAP_VM_PRT (ABI 1.13+). */
+   if (pdev->drm_device_type == RADV_DRM_DEVICE_AMDGPU_DARWIN) {
+      struct radv_physical_device *mpdev = (struct radv_physical_device *)(uintptr_t)pdev;
+      bool has_vm_prt = false;
+      simple_mtx_lock(&mpdev->drm_device_mtx);
+      radv_create_drm_device_locked(mpdev);
+      if (mpdev->drm_device)
+         has_vm_prt = ac_drm_darwin_has_vm_prt(mpdev->drm_device);
+      simple_mtx_unlock(&mpdev->drm_device_mtx);
+      if (!has_vm_prt)
+         return false;
+   }
+#endif
+
    const struct radv_instance *instance = radv_physical_device_instance(pdev);
 
    if (instance->queue_disable_flags & RADV_QUEUE_DISABLE_SPARSE)
@@ -302,6 +325,11 @@ radv_use_bvh8(const struct radv_physical_device *pdev)
 bool
 radv_is_dcc_disabled(const struct radv_physical_device *pdev)
 {
+#ifdef HAVE_AMDGPU_DARWIN
+   if (pdev->info.gfx_level >= GFX12 && !pdev->info.gfx12_supports_dcc_write_compress_disable)
+      return true;
+#endif
+
    const struct radv_instance *instance = radv_physical_device_instance(pdev);
 
    return RADV_DEBUG(instance, NO_DCC) || pdev->drirc.debug.disable_dcc;
@@ -445,7 +473,7 @@ radv_get_max_allocation_size(struct radv_physical_device *pdev)
       simple_mtx_lock(&pdev->drm_device_mtx);
       radv_create_drm_device_locked(pdev);
       if (pdev->drm_device && ac_drm_darwin_kext(pdev->drm_device, NULL))
-         size = MAX2(size, MIN2(UINT64_C(8) << 30, (uint64_t)pdev->info.vram_size_kb * 1024));
+         size = radv_darwin_max_allocation_size_from_native_vram((uint64_t)pdev->info.vram_size_kb * 1024);
       simple_mtx_unlock(&pdev->drm_device_mtx);
    }
 #endif
@@ -924,7 +952,7 @@ radv_physical_device_get_supported_extensions(const struct radv_physical_device 
       .EXT_map_memory_placed = true,
       .EXT_memory_budget = true,
       .EXT_memory_priority = true,
-      .EXT_mesh_shader = radv_taskmesh_enabled(pdev),
+      .EXT_mesh_shader = radv_mesh_enabled(pdev),
       .EXT_multi_draw = true,
       .EXT_multisampled_render_to_single_sampled = radv_msrtss_enabled(pdev),
       .EXT_mutable_descriptor_type = true, /* Trivial promotion from VALVE. */
@@ -1028,6 +1056,7 @@ static void
 radv_physical_device_get_features(const struct radv_physical_device *pdev, struct vk_features *features)
 {
    const struct radv_instance *instance = radv_physical_device_instance(pdev);
+   bool mesh_en = radv_mesh_enabled(pdev);
    bool taskmesh_en = radv_taskmesh_enabled(pdev);
    bool has_perf_query = radv_perf_query_supported(pdev);
    bool has_shader_image_float_minmax = pdev->info.gfx_level <= GFX7 || pdev->info.gfx_level == GFX10 ||
@@ -1384,10 +1413,10 @@ radv_physical_device_get_features(const struct radv_physical_device *pdev, struc
       .minLod = true,
 
       /* VK_EXT_mesh_shader */
-      .meshShader = taskmesh_en,
+      .meshShader = mesh_en,
       .taskShader = taskmesh_en,
-      .multiviewMeshShader = taskmesh_en,
-      .primitiveFragmentShadingRateMeshShader = taskmesh_en,
+      .multiviewMeshShader = mesh_en,
+      .primitiveFragmentShadingRateMeshShader = mesh_en,
       .meshShaderQueries = false,
 
       /* VK_EXT_depth_clip_control */
@@ -1739,21 +1768,6 @@ radv_physical_device_get_features(const struct radv_physical_device *pdev, struc
    };
 }
 
-static size_t
-radv_max_descriptor_set_size()
-{
-   /* make sure that the entire descriptor set is addressable with a signed
-    * 32-bit int. So the sum of all limits scaled by descriptor size has to
-    * be at most 2 GiB. the combined image & samples object count as one of
-    * both. This limit is for the pipeline layout, not for the set layout, but
-    * there is no set limit, so we just set a pipeline limit. I don't think
-    * any app is going to hit this soon. */
-   return ((1ull << 31) - 16 * MAX_DYNAMIC_BUFFERS - MAX_INLINE_UNIFORM_BLOCK_SIZE * MAX_INLINE_UNIFORM_BLOCK_COUNT) /
-          (32 /* uniform buffer, 32 due to potential space wasted on alignment */ +
-           32 /* storage buffer, 32 due to potential space wasted on alignment */ +
-           32 /* sampler, largest when combined with image */ + 64 /* sampled image */ + 64 /* storage image */);
-}
-
 static uint32_t
 radv_uniform_buffer_offset_alignment(const struct radv_physical_device *pdev)
 {
@@ -1825,7 +1839,7 @@ radv_get_physical_device_properties(struct radv_physical_device *pdev)
 {
    VkSampleCountFlags sample_counts = 0xf;
 
-   size_t max_descriptor_set_size = radv_max_descriptor_set_size();
+   const uint32_t max_descriptor_set_size = radv_darwin_max_descriptor_set_size();
 
    VkPhysicalDeviceType device_type;
    if (pdev->info.has_dedicated_vram) {
@@ -1838,7 +1852,8 @@ radv_get_physical_device_properties(struct radv_physical_device *pdev)
    const bool enable_sparse = radv_sparse_enabled(pdev);
 
    VkShaderStageFlags taskmesh_stages =
-      radv_taskmesh_enabled(pdev) ? VK_SHADER_STAGE_MESH_BIT_EXT | VK_SHADER_STAGE_TASK_BIT_EXT : 0;
+      (radv_mesh_enabled(pdev) ? VK_SHADER_STAGE_MESH_BIT_EXT : 0) |
+      (radv_taskmesh_enabled(pdev) ? VK_SHADER_STAGE_TASK_BIT_EXT : 0);
    VkShaderStageFlags rt_stages = radv_enable_rt(pdev) ? RADV_RT_STAGE_BITS : 0;
 
    bool accel_dot = pdev->info.compiler_info.has_accelerated_dot_product;
@@ -1877,10 +1892,10 @@ radv_get_physical_device_properties(struct radv_physical_device *pdev)
       .maxImageArrayLayers = pdev->image_props.max_array_layers,
       .maxTexelBufferElements = 512 * 1024 * 1024,
       .maxUniformBufferRange = UINT32_MAX,
-      .maxStorageBufferRange = UINT32_MAX,
+      .maxStorageBufferRange = RADV_DARWIN_MAX_STORAGE_BUFFER_RANGE,
       .maxPushConstantsSize = MAX_PUSH_CONSTANTS_SIZE,
       .maxMemoryAllocationCount = UINT32_MAX,
-      .maxSamplerAllocationCount = 64 * 1024,
+      .maxSamplerAllocationCount = RADV_DARWIN_MAX_SAMPLER_ALLOCATIONS,
       .bufferImageGranularity = 1,
       .sparseAddressSpaceSize = enable_sparse ? pdev->info.virtual_address_max : 0,
       .maxBoundDescriptorSets = MAX_SETS,
@@ -1918,8 +1933,8 @@ radv_get_physical_device_properties(struct radv_physical_device *pdev)
       .maxGeometryOutputVertices = 256,
       .maxGeometryTotalOutputComponents = 1024,
       .maxFragmentInputComponents = 128,
-      .maxFragmentOutputAttachments = 8,
-      .maxFragmentDualSrcAttachments = 1,
+      .maxFragmentOutputAttachments = RADV_DARWIN_MAX_FRAGMENT_OUTPUT_ATTACHMENTS,
+      .maxFragmentDualSrcAttachments = RADV_DARWIN_MAX_FRAGMENT_DUAL_SRC_ATTACHMENTS,
       .maxFragmentCombinedOutputResources = max_descriptor_set_size,
       .maxComputeSharedMemorySize = pdev->info.compiler_info.lds_size_per_workgroup,
       .maxComputeWorkGroupCount = {4294967295, 65535, 65535},
@@ -2031,7 +2046,7 @@ radv_get_physical_device_properties(struct radv_physical_device *pdev)
       .shaderRoundingModeRTEFloat64 = true,
       .shaderRoundingModeRTZFloat64 = !pdev->use_llvm,
       .shaderSignedZeroInfNanPreserveFloat64 = true,
-      .maxUpdateAfterBindDescriptorsInAllPools = UINT32_MAX / 64,
+      .maxUpdateAfterBindDescriptorsInAllPools = RADV_DARWIN_MAX_UAB_DESCRIPTORS_ALL_POOLS,
       .shaderUniformBufferArrayNonUniformIndexingNative = false,
       .shaderSampledImageArrayNonUniformIndexingNative = false,
       .shaderStorageBufferArrayNonUniformIndexingNative = false,
@@ -2323,7 +2338,7 @@ radv_get_physical_device_properties(struct radv_physical_device *pdev)
       .maxResourceDescriptorBufferBindings = MAX_SETS,
       .maxSamplerDescriptorBufferBindings = MAX_SETS,
       .maxEmbeddedImmutableSamplerBindings = MAX_SETS,
-      .maxEmbeddedImmutableSamplers = radv_max_descriptor_set_size(),
+      .maxEmbeddedImmutableSamplers = radv_darwin_max_descriptor_set_size(),
       /* No data required for capture/replay (except for sparse buffers/images) but these values
        * need to be non-zero.
        */
