@@ -260,6 +260,14 @@ if with_amd_rdp
   radv_flags += '-DRADV_SUPPORT_RDP'
 endif
 
+if with_amdgpu_darwin
+  radv_flags += '-DHAVE_AMDGPU_DARWIN'
+  libradv_files += files(
+    'winsys/amdgpu/radv_darwin_scanout.c',
+    'winsys/amdgpu/radv_darwin_scanout.h',
+  )
+endif
+
 if with_platform_x11
   radv_deps += dep_xcb_dri3
 endif
@@ -308,6 +316,9 @@ libvulkan_radeon = shared_library(
   cpp_args : [radv_flags, cpp_msvc_compat_args],
   link_args : [
     ld_args_build_id, ld_args_bsymbolic, ld_args_gc_sections, vulkan_icd_link_args,
+    # macOS: the weak entrypoint layers (annotate/wsi/ctx_roll) are undefined by
+    # design; same flag as KosmicKrisp.
+    with_amdgpu_darwin ? ['-Wl,-undefined,dynamic_lookup', '-framework', 'IOKit', '-framework', 'CoreFoundation'] : [],
   ],
   link_depends : vulkan_icd_link_depends,
   gnu_symbol_visibility : 'hidden',

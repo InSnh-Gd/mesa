@@ -2630,8 +2630,13 @@ radv_physical_device_try_create(struct radv_instance *instance, drmDevicePtr drm
 #else
    VkResult result;
    int fd = -1;
-   const char *path = drm_device->nodes[DRM_NODE_RENDER];
    enum radv_drm_device_type drm_device_type;
+#ifdef HAVE_AMDGPU_DARWIN
+   /* macOS: no DRM node to open, the winsys is the Darwin ac_drm backend. */
+   const char *path = "darwin";
+   drm_device_type = RADV_DRM_DEVICE_AMDGPU_DARWIN;
+#else
+   const char *path = drm_device->nodes[DRM_NODE_RENDER];
    drmVersionPtr version;
 
    fd = open(path, O_RDWR | O_CLOEXEC);
@@ -2670,6 +2675,7 @@ radv_physical_device_try_create(struct radv_instance *instance, drmDevicePtr drm
                        path);
    }
    drmFreeVersion(version);
+#endif /* HAVE_AMDGPU_DARWIN */
 
    if (RADV_DEBUG(instance, STARTUP))
       fprintf(stderr, "radv: info: Found device '%s'.\n", path);
@@ -2734,6 +2740,7 @@ radv_physical_device_try_create(struct radv_instance *instance, drmDevicePtr drm
    pdev->sync_types[num_sync_types++] = NULL;
    pdev->vk.supported_sync_types = pdev->sync_types;
 
+#ifndef HAVE_AMDGPU_DARWIN
    if (instance->vk.enabled_extensions.KHR_display) {
       pdev->wsi_master_fd = open(drm_device->nodes[DRM_NODE_PRIMARY], O_RDWR | O_CLOEXEC);
       if (pdev->wsi_master_fd >= 0) {
@@ -2752,6 +2759,7 @@ radv_physical_device_try_create(struct radv_instance *instance, drmDevicePtr drm
       if (fd != -1)
          pdev->wsi_syncobj_fd = os_dupfd_cloexec(fd);
    }
+#endif
 
    /* Allow all devices on a virtual winsys, otherwise do a basic support check. */
    if (!radv_is_gpu_supported(&pdev->info)) {
@@ -3009,6 +3017,47 @@ create_drm_physical_device(struct vk_instance *vk_instance, struct _drmDevice *d
    return VK_SUCCESS;
 #endif
 }
+
+#ifdef HAVE_AMDGPU_DARWIN
+/* macOS has no DRM devices to enumerate.  The one GPU is described by the
+ * Darwin ac_drm backend, which needs the RDNA4 kext's native client (or the
+ * RADV_DARWIN_MOCK=1 / RADV_DARWIN_HOST_BO=1 stand-ins).  If the backend cannot
+ * open it says why on stderr and no device is enumerated.  RADV_DARWIN_FAKE=1 is
+ * accepted for compatibility with S1a and changes nothing. */
+VkResult
+radv_darwin_enumerate_physical_devices(struct vk_instance *vk_instance)
+{
+   struct radv_instance *instance = (struct radv_instance *)vk_instance;
+   struct radv_physical_device *pdev = NULL;
+
+   /* Fake PCI identity of the RX 9070 XT (vendor 0x1002, device 0x7550). */
+   static char *nodes[DRM_NODE_MAX];
+   static drmPciBusInfo bus_info;
+   static drmPciDeviceInfo device_info = {
+      .vendor_id = 0x1002,
+      .device_id = 0x7550,
+      .subvendor_id = 0x1002,
+      .subdevice_id = 0x0000,
+      .revision_id = 0xC0,
+   };
+   drmDevice drm_device = {
+      .nodes = nodes,
+      .available_nodes = 0,
+      .bustype = DRM_BUS_PCI,
+      .businfo.pci = &bus_info,
+      .deviceinfo.pci = &device_info,
+   };
+
+   VkResult result = radv_physical_device_try_create(instance, &drm_device, &pdev);
+   if (result != VK_SUCCESS) {
+      /* The backend already said why on stderr (kext missing, Hello refused, ...): no device. */
+      return result == VK_ERROR_OUT_OF_HOST_MEMORY ? result : VK_SUCCESS;
+   }
+
+   list_addtail(&pdev->vk.link, &instance->vk.physical_devices.list);
+   return VK_SUCCESS;
+}
+#endif
 
 static VkQueueFlags
 radv_queue_family_protected_flag(const struct radv_physical_device *pdev, enum radv_queue_family qf)

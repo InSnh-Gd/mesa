@@ -76,6 +76,7 @@ enum radv_drm_device_type {
    RADV_DRM_DEVICE_AMDGPU,
    RADV_DRM_DEVICE_AMDGPU_VPIPE,
    RADV_DRM_DEVICE_VIRTIO,
+   RADV_DRM_DEVICE_AMDGPU_DARWIN, /* macOS: no DRM node, fd is always -1 */
 };
 
 struct radv_physical_device {
@@ -283,6 +284,10 @@ VkResult create_drm_physical_device(struct vk_instance *vk_instance, struct _drm
                                     struct vk_physical_device **out);
 
 void radv_physical_device_destroy(struct vk_physical_device *vk_pdev);
+
+#ifdef HAVE_AMDGPU_DARWIN
+VkResult radv_darwin_enumerate_physical_devices(struct vk_instance *vk_instance);
+#endif
 
 bool radv_graphics_queue_enabled(const struct radv_physical_device *pdev);
 

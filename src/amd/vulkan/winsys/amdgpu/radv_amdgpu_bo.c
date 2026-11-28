@@ -46,7 +46,12 @@ radv_amdgpu_bo_va_op(struct radv_amdgpu_winsys *ws, uint32_t bo_handle, uint64_t
          flags |= AMDGPU_VM_PAGE_WRITEABLE;
    }
 
+#ifdef HAVE_AMDGPU_DARWIN
+   /* GPU VA granularity is 4 KiB; the CPU page size is 16 KiB on Apple Silicon (arm64 mock runs). */
+   size = align64(size, 4096);
+#else
    size = align64(size, getpagesize());
+#endif
 
    if (bo_flags & RADEON_FLAG_VM_UPDATE_WAIT) {
       /* Wait for VM MAP updates when requested instead of delaying the updates at submit time.
@@ -720,9 +725,14 @@ radv_amdgpu_winsys_bo_map(struct radeon_winsys *_ws, struct radeon_winsys_bo *_b
 
    assert(!bo->cpu_map);
 
-#if HAVE_AMDGPU_VIRTIO
+#if HAVE_AMDGPU_VIRTIO || defined(HAVE_AMDGPU_DARWIN)
    struct radv_amdgpu_winsys *ws = radv_amdgpu_winsys(_ws);
+#ifdef HAVE_AMDGPU_DARWIN
+   /* No DRM fd on macOS: always map through the ac_drm backend. */
+   if (true) {
+#else
    if (ws->info.is_virtio) {
+#endif
       /* We can't use DRM_AMDGPU_GEM_MMAP directly on virtio. Instead use bo_cpu_map since
        * the virtio version will map the buffer at the given address (if not NULL).
        */
@@ -766,6 +776,9 @@ radv_amdgpu_winsys_bo_unmap(struct radeon_winsys *_ws, struct radeon_winsys_bo *
    if (replace) {
       (void)mmap(bo->cpu_map, bo->base.size, PROT_NONE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED, -1, 0);
    } else {
+#ifdef HAVE_AMDGPU_DARWIN
+      ac_drm_bo_cpu_unmap(radv_amdgpu_winsys(_ws)->dev, bo->bo);
+#else
 #if HAVE_AMDGPU_VIRTIO
       struct radv_amdgpu_winsys *ws = radv_amdgpu_winsys(_ws);
       if (ws->info.is_virtio)
@@ -773,6 +786,7 @@ radv_amdgpu_winsys_bo_unmap(struct radeon_winsys *_ws, struct radeon_winsys_bo *
       else
 #endif
          munmap(bo->cpu_map, bo->base.size);
+#endif
    }
    bo->cpu_map = NULL;
 }

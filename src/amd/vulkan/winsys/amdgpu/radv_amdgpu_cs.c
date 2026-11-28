@@ -81,6 +81,13 @@ struct radv_amdgpu_cs {
 
    /* The header dword of the last CP DMA packet in the command buffer. */
    uint32_t *last_cp_dma_header;
+
+   /* RDNA4: host scratch the stream emits into after an IB allocation failure when the failed request does not fit in
+    * the current IB (see radv_amdgpu_cs_error_space). err_saved_* is the IB mapping to go back to at reset. */
+   uint32_t *err_buf;
+   size_t err_dw;
+   uint32_t *err_saved_buf;
+   uint32_t err_saved_max_dw;
 };
 
 struct radv_winsys_sem_counts {
@@ -190,6 +197,7 @@ radv_amdgpu_cs_destroy(struct ac_cmdbuf *rcs)
 
    free(cs->ib_buffers);
    free(cs->handles);
+   free(cs->err_buf);
    free(cs);
 }
 
@@ -402,15 +410,45 @@ radv_amdgpu_restore_last_ib(struct radv_amdgpu_cs *cs)
    cs->ib_buffer = ib->bo;
 }
 
+/* RDNA4: the stream is dead (cs->status != VK_SUCCESS) but the callers of cs_grow still emit up to min_size dwords
+ * starting at cdw = 0 once it returns (radeon_check_space), and with chain_ib the old code also wrote
+ * buf[cdw - 4] with cdw = 0, i.e. 16 bytes before the buffer. Keep every such write inside memory we own: the current IB
+ * if it can hold min_size dwords, else a host scratch buffer. vkEndCommandBuffer reports the error status. */
+static void
+radv_amdgpu_cs_error_space(struct radv_amdgpu_cs *cs, size_t min_size)
+{
+   cs->base.cdw = 0;
+   if (min_size <= cs->base.max_dw)
+      return;
+
+   const size_t dw = min_size + 16;
+   if (dw > cs->err_dw) {
+      uint32_t *buf = realloc(cs->err_buf, dw * sizeof(uint32_t));
+      if (!buf)
+         return; /* host OOM as well: nothing left to point at (only reachable when min_size exceeds the whole IB) */
+      cs->err_buf = buf;
+      cs->err_dw = dw;
+   }
+   if (!cs->err_saved_buf) {
+      cs->err_saved_buf = cs->base.buf;
+      cs->err_saved_max_dw = cs->base.max_dw;
+   }
+   cs->base.buf = cs->err_buf;
+   cs->base.max_dw = cs->err_dw - 4;
+}
+
 static void
 radv_amdgpu_cs_grow(struct ac_cmdbuf *_cs, size_t min_size)
 {
    struct radv_amdgpu_cs *cs = radv_amdgpu_cs(_cs);
 
    if (cs->status != VK_SUCCESS) {
-      cs->base.cdw = 0;
+      radv_amdgpu_cs_error_space(cs, min_size);
       return;
    }
+
+   /* The map below overwrites ib_mapped; the failure paths go back to the IB that cs_finalize just closed. */
+   uint8_t *const prev_ib_mapped = cs->ib_mapped;
 
    const uint32_t ib_alignment = cs->ws->info.ip[cs->hw_ip].ib_alignment;
 
@@ -423,21 +461,25 @@ radv_amdgpu_cs_grow(struct ac_cmdbuf *_cs, size_t min_size)
    VkResult result = radv_amdgpu_cs_bo_create(cs, ib_size);
 
    if (result != VK_SUCCESS) {
-      cs->base.cdw = 0;
       cs->status = VK_ERROR_OUT_OF_DEVICE_MEMORY;
       radv_amdgpu_restore_last_ib(cs);
-      return;
+      cs->ib_mapped = prev_ib_mapped;
+      radv_amdgpu_cs_error_space(cs, min_size);
+      cs->last_cp_dma_header = NULL;
+      return; /* RDNA4: was a fall-through into the chain_ib writes at buf[cdw - 4] with cdw = 0 */
    }
 
    cs->ib_mapped = radv_buffer_map(&cs->ws->base, cs->ib_buffer);
    if (!cs->ib_mapped) {
       cs->ws->base.buffer_destroy(&cs->ws->base, cs->ib_buffer);
-      cs->base.cdw = 0;
 
       /* VK_ERROR_MEMORY_MAP_FAILED is not valid for vkEndCommandBuffer. */
       cs->status = VK_ERROR_OUT_OF_DEVICE_MEMORY;
       radv_amdgpu_restore_last_ib(cs);
-      return;
+      cs->ib_mapped = prev_ib_mapped;
+      radv_amdgpu_cs_error_space(cs, min_size);
+      cs->last_cp_dma_header = NULL;
+      return; /* RDNA4: ib_mapped was NULL here and buf was then set to it */
    }
 
    cs->ws->base.cs_add_buffer(&cs->base, cs->ib_buffer);
@@ -544,6 +586,12 @@ radv_amdgpu_cs_reset(struct ac_cmdbuf *_cs)
    cs->base.reserved_dw = 0;
    cs->status = VK_SUCCESS;
    cs->last_cp_dma_header = NULL;
+
+   if (cs->err_saved_buf) { /* RDNA4: leave the error scratch buffer (see radv_amdgpu_cs_error_space) */
+      cs->base.buf = cs->err_saved_buf;
+      cs->base.max_dw = cs->err_saved_max_dw;
+      cs->err_saved_buf = NULL;
+   }
 
    for (unsigned i = 0; i < cs->num_buffers; ++i) {
       unsigned hash = cs->handles[i].bo_handle & (ARRAY_SIZE(cs->buffer_hash_table) - 1);
