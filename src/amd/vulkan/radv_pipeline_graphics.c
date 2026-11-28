@@ -1555,7 +1555,15 @@ radv_graphics_pipeline_compile(struct radv_graphics_pipeline *pipeline, const Vk
    radv_graphics_shaders_create(device, cache, skip_shaders_cache, pipeline->base.shaders, binaries, debug,
                                 &pipeline->base.gs_copy_shader, gs_copy_binary, &gs_copy_debug);
 
-   if (!skip_shaders_cache) {
+   for (unsigned i = 0; i < MESA_VULKAN_SHADER_STAGES; ++i) {
+      if (binaries[i] && !pipeline->base.shaders[i])
+         result = VK_ERROR_OUT_OF_DEVICE_MEMORY;
+   }
+
+   if (gs_copy_binary && !pipeline->base.gs_copy_shader)
+      result = VK_ERROR_OUT_OF_DEVICE_MEMORY;
+
+   if (result == VK_SUCCESS && !skip_shaders_cache) {
       radv_pipeline_cache_insert(device, cache, &pipeline->base);
    }
 

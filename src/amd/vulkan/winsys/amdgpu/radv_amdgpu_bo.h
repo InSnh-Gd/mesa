@@ -37,6 +37,10 @@ struct radv_amdgpu_winsys_bo {
    void *cpu_map;
 
    bool emulate_sparse_residency;
+
+   struct radv_amdgpu_winsys_bo **children;
+   uint32_t child_count;
+   bool composite_pad;
 };
 
 static inline struct radv_amdgpu_winsys_bo *

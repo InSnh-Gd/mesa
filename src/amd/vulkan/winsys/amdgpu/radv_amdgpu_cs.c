@@ -729,6 +729,11 @@ radv_amdgpu_cs_add_buffer(struct ac_cmdbuf *_cs, struct radeon_winsys_bo *_bo)
    if (cs->status != VK_SUCCESS)
       return;
 
+   if (bo->children) {
+      for (uint32_t i = 0; i < bo->child_count && cs->status == VK_SUCCESS; ++i)
+         radv_amdgpu_cs_add_buffer_internal(cs, bo->children[i]->bo_handle, bo->priority);
+      return;
+   }
    if (bo->base.is_virtual)
       return;
 

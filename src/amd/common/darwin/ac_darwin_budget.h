@@ -66,4 +66,30 @@ acd_apply_budget(struct drm_amdgpu_memory_info *m, const struct rdna4n_info *k, 
    return valid;
 }
 
+/* Share available headroom once across disjoint local heaps. Usage is the
+ * caller's allocation counter and never becomes cap - available. */
+static inline void
+acd_clamp_local_budget(uint32_t count, uint32_t local_mask, const uint64_t *sizes,
+                       const uint64_t *usage, uint64_t *budget, uint64_t available)
+{
+   unsigned __int128 total = 0;
+   for (uint32_t i = 0; i < count; ++i) {
+      if (!(local_mask & (UINT32_C(1) << i)))
+         continue;
+      uint64_t used = usage[i] < sizes[i] ? usage[i] : sizes[i];
+      uint64_t current = budget[i] < sizes[i] ? budget[i] : sizes[i];
+      budget[i] = current < used ? used : current;
+      total += budget[i] - used;
+   }
+   if (total <= available)
+      return;
+   for (uint32_t i = 0; i < count; ++i) {
+      if (!(local_mask & (UINT32_C(1) << i)))
+         continue;
+      uint64_t used = usage[i] < sizes[i] ? usage[i] : sizes[i];
+      uint64_t extra = (uint64_t)((unsigned __int128)(budget[i] - used) * available / total);
+      budget[i] = used + extra;
+   }
+}
+
 #endif

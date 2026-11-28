@@ -486,6 +486,18 @@ acd_info_memory(struct acd_device *dev, const struct drm_amdgpu_info *info, void
     * Totals (vram_total, vis_total) and usages stay physical; no second shrink to the shared
     * cap and no cap-avail fake usage. Without a budget max is the real free bytes. */
    acd_apply_budget(m, &k, vram_total, vram_free);
+   /* Visible headroom never exceeds the real visible free bytes nor the shared
+    * allowance (vram.max above). The 64 MiB app-visible subcap itself is enforced
+    * by the kernel on native; Mesa only reports a conservative headroom here and
+    * never invents per-session held bytes. Totals/usages stay physical. */
+   {
+      uint64_t vis_max = k.vram_vis_total * 3 / 4;
+      if (vis_max > k.vram_vis_free)
+         vis_max = k.vram_vis_free;
+      if (vis_max > m->vram.max_allocation)
+         vis_max = m->vram.max_allocation;
+      m->cpu_accessible_vram.max_allocation = vis_max;
+   }
    m->gtt.total_heap_size = k.gtt_cap;
    m->gtt.usable_heap_size = k.gtt_cap;
    m->gtt.heap_usage = k.gtt_used;
@@ -531,6 +543,27 @@ acd_info(struct acd_device *dev, const struct drm_amdgpu_info *info)
    case AMDGPU_INFO_DEV_INFO:
       *(struct drm_amdgpu_info_device *)out = d->dev;
       return 0;
+   case AMDGPU_INFO_VRAM_GTT: {
+      /* ac_drm_query_heap_info first queries this; without it every heap query
+       * fails and VK_EXT_memory_budget stays full. Native reports the live pools
+       * (vram = vis + high, visible = vis, gtt = cap); the canned stand-in keeps
+       * its synthetic totals. Usages still come from the *_USAGE queries. */
+      struct drm_amdgpu_info_vram_gtt *vg = out;
+      if (dev->core->kext) {
+         struct rdna4n_info k;
+         int r = acd_kext_query_info(dev->core->kext, &k);
+         if (r)
+            return r;
+         vg->vram_size = k.vram_vis_total + k.vram_hi_total;
+         vg->vram_cpu_accessible_size = k.vram_vis_total;
+         vg->gtt_size = k.gtt_cap;
+      } else {
+         vg->vram_size = d->mem.vram.total_heap_size;
+         vg->vram_cpu_accessible_size = d->mem.cpu_accessible_vram.total_heap_size;
+         vg->gtt_size = d->mem.gtt.total_heap_size;
+      }
+      return 0;
+   }
    case AMDGPU_INFO_MEMORY:
       if (dev->core->kext)
          return acd_info_memory(dev, info, out);

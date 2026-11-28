@@ -17,6 +17,10 @@
 #include <sys/sysmacros.h>
 #endif
 
+#ifdef HAVE_AMDGPU_DARWIN
+#include "darwin/ac_darwin_budget.h"
+#endif
+
 #include "vk_drm_syncobj.h"
 #include "vk_log.h"
 #include "vk_shader_module.h"
@@ -42,6 +46,11 @@ typedef void *drmDevicePtr;
 #include "winsys/amdgpu/radv_amdgpu_winsys_public.h"
 #endif
 #include "git_sha1.h"
+
+#ifdef HAVE_AMDGPU_DARWIN
+struct acd_kext *ac_drm_darwin_kext(ac_drm_device *dev, uint32_t *abi_minor);
+static void radv_create_drm_device_locked(struct radv_physical_device *pdev);
+#endif
 
 #if AMD_LLVM_AVAILABLE
 #include <llvm-c/Target.h>
@@ -426,6 +435,22 @@ enum radv_heap {
    RADV_HEAP_VRAM_VIS = 1 << 2,
    RADV_HEAP_MAX = 1 << 3,
 };
+
+static uint64_t
+radv_get_max_allocation_size(struct radv_physical_device *pdev)
+{
+   uint64_t size = RADV_MAX_MEMORY_ALLOCATION_SIZE;
+#ifdef HAVE_AMDGPU_DARWIN
+   if (pdev->drm_device_type == RADV_DRM_DEVICE_AMDGPU_DARWIN) {
+      simple_mtx_lock(&pdev->drm_device_mtx);
+      radv_create_drm_device_locked(pdev);
+      if (pdev->drm_device && ac_drm_darwin_kext(pdev->drm_device, NULL))
+         size = MAX2(size, MIN2(UINT64_C(8) << 30, (uint64_t)pdev->info.vram_size_kb * 1024));
+      simple_mtx_unlock(&pdev->drm_device_mtx);
+   }
+#endif
+   return size;
+}
 
 static uint64_t
 radv_get_adjusted_vram_size(struct radv_physical_device *pdev)
@@ -1821,6 +1846,7 @@ radv_get_physical_device_properties(struct radv_physical_device *pdev)
 
    VkExtent2D vrs_texel_extent = radv_vrs_attachment_enabled(pdev) ? (VkExtent2D){8, 8} : (VkExtent2D){0, 0};
    const int32_t max_viewport_size = pdev->info.gfx_level >= GFX12 ? 32768 : 16384;
+   const uint64_t max_allocation_size = radv_get_max_allocation_size(pdev);
 
    uint64_t os_page_size = 4096;
    os_get_page_size(&os_page_size);
@@ -1973,7 +1999,7 @@ radv_get_physical_device_properties(struct radv_physical_device *pdev)
       .maxMultiviewInstanceIndex = INT_MAX,
       .protectedNoFault = false,
       .maxPerSetDescriptors = RADV_MAX_PER_SET_DESCRIPTORS,
-      .maxMemoryAllocationSize = RADV_MAX_MEMORY_ALLOCATION_SIZE,
+      .maxMemoryAllocationSize = max_allocation_size,
 
       /* Vulkan 1.2 */
       /* On AMD hardware, denormals and rounding modes for fp16/fp64 are
@@ -2089,7 +2115,7 @@ radv_get_physical_device_properties(struct radv_physical_device *pdev)
       .storageTexelBufferOffsetSingleTexelAlignment = true,
       .uniformTexelBufferOffsetAlignmentBytes = 4,
       .uniformTexelBufferOffsetSingleTexelAlignment = true,
-      .maxBufferSize = RADV_MAX_MEMORY_ALLOCATION_SIZE,
+      .maxBufferSize = max_allocation_size,
 
       /* Vulkan 1.4 */
       .lineSubPixelPrecisionBits = 4,
@@ -3523,6 +3549,27 @@ radv_get_memory_budget_properties(VkPhysicalDevice physicalDevice,
    for (uint32_t i = 0; i < memory_properties->memoryHeapCount; i++) {
       memoryBudget->heapBudget[i] = MIN2(memory_properties->memoryHeaps[i].size, memoryBudget->heapBudget[i]);
    }
+
+#ifdef HAVE_AMDGPU_DARWIN
+   /* Canned devices have no native usage query. The shared allowance is a
+    * single pool of headroom, not a separate grant for each local heap. */
+   uint64_t probe;
+   struct drm_amdgpu_memory_info native_memory;
+   if (pdev->drm_device &&
+       ac_drm_query_info(pdev->drm_device, AMDGPU_INFO_VRAM_USAGE, sizeof(probe), &probe) == 0 &&
+       ac_drm_query_info(pdev->drm_device, AMDGPU_INFO_MEMORY, sizeof(native_memory), &native_memory) == 0) {
+      uint64_t sizes[VK_MAX_MEMORY_HEAPS];
+      uint32_t local_mask = 0;
+      for (uint32_t i = 0; i < memory_properties->memoryHeapCount; ++i) {
+         sizes[i] = memory_properties->memoryHeaps[i].size;
+         if (memory_properties->memoryHeaps[i].flags & VK_MEMORY_HEAP_DEVICE_LOCAL_BIT)
+            local_mask |= UINT32_C(1) << i;
+      }
+      acd_clamp_local_budget(memory_properties->memoryHeapCount, local_mask, sizes,
+                             memoryBudget->heapUsage, memoryBudget->heapBudget,
+                             native_memory.vram.max_allocation);
+   }
+#endif
 
    /* The heapBudget and heapUsage values must be zero for array elements
     * greater than or equal to

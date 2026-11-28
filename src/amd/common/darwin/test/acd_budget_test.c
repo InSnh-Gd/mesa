@@ -99,6 +99,33 @@ main(void)
    CHECK(m.vram.total_heap_size == total);
    CHECK(m.vram.max_allocation == free);
 
+   /* Two disjoint local heaps share 3 GiB once. Host memory is untouched. */
+   const uint64_t sizes[] = { 12 * GiB, 4 * GiB, 32 * GiB };
+   uint64_t usages[] = { 2 * GiB, GiB, 2 * GiB };
+   uint64_t budgets[] = { 12 * GiB, 4 * GiB, 30 * GiB };
+   acd_clamp_local_budget(3, 3, sizes, usages, budgets, 3 * GiB);
+   CHECK(budgets[0] - usages[0] + budgets[1] - usages[1] <= 3 * GiB);
+   CHECK(budgets[0] >= usages[0] && budgets[1] >= usages[1]);
+   CHECK(budgets[2] == 30 * GiB && usages[0] == 2 * GiB && usages[1] == GiB);
+   acd_clamp_local_budget(3, 3, sizes, usages, budgets, 0);
+   CHECK(budgets[0] == usages[0] && budgets[1] == usages[1]);
+   budgets[0] = budgets[1] = 0;
+   acd_clamp_local_budget(3, 3, sizes, usages, budgets, GiB);
+   CHECK(budgets[0] == usages[0] && budgets[1] == usages[1]);
+   const uint64_t huge_sizes[] = { UINT64_MAX, UINT64_MAX };
+   uint64_t huge_usage[] = { 0, 0 };
+   uint64_t huge_budget[] = { UINT64_MAX, UINT64_MAX };
+   acd_clamp_local_budget(2, 3, huge_sizes, huge_usage, huge_budget, 4 * GiB);
+   CHECK(huge_budget[0] + huge_budget[1] == 4 * GiB);
+   /* Exhaustive small budgets exercise rounding and already-held allocations. */
+   for (uint64_t available = 0; available < 100; ++available) {
+      uint64_t sz[] = { 71, 29 }, us[] = { 21, 9 }, bu[] = { 71, 29 };
+      acd_clamp_local_budget(2, 3, sz, us, bu, available);
+      CHECK(bu[0] >= us[0] && bu[1] >= us[1]);
+      CHECK(bu[0] <= sz[0] && bu[1] <= sz[1]);
+      CHECK(bu[0] - us[0] + bu[1] - us[1] <= available);
+   }
+
    printf("acd_budget_test: %d checks, %d failures\n", checks, failures);
    return failures != 0;
 }

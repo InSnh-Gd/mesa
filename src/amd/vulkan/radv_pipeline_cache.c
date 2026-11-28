@@ -187,7 +187,8 @@ radv_shader_create(struct radv_device *device, struct vk_pipeline_cache *cache, 
 {
    if (radv_is_cache_disabled(&device->compiler_info, cache) || skip_cache || (dbg && dbg->dump_shader)) {
       struct radv_shader *shader;
-      radv_shader_create_uncached(device, binary, false, NULL, dbg, &shader);
+      if (radv_shader_create_uncached(device, binary, false, NULL, dbg, &shader) != VK_SUCCESS)
+         return NULL;
       return shader;
    }
 

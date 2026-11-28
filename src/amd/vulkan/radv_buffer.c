@@ -48,6 +48,11 @@ radv_create_buffer(struct radv_device *device, const VkBufferCreateInfo *pCreate
 
    assert(pCreateInfo->sType == VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO);
 
+#ifdef HAVE_AMDGPU_DARWIN
+   if (pCreateInfo->size > pdev->vk.properties.maxBufferSize)
+      return vk_error(device, VK_ERROR_OUT_OF_DEVICE_MEMORY);
+#endif
+
 #ifdef VK_USE_PLATFORM_ANDROID_KHR
    /* reject buffers that are larger than maxBufferSize on Android, which
     * might not have VK_KHR_maintenance4

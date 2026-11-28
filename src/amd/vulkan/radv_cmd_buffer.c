@@ -8723,7 +8723,7 @@ radv_CmdBindIndexBuffer3KHR(VkCommandBuffer commandBuffer, const VkBindIndexBuff
    if (pInfo->addressRange.size) {
       index_buffer->va = pInfo->addressRange.address;
 
-      index_buffer->max_index_count = pInfo->addressRange.size / index_buffer->index_size;
+      index_buffer->max_index_count = MIN2(pInfo->addressRange.size / index_buffer->index_size, UINT32_MAX);
    } else {
       index_buffer->va = 0;
       index_buffer->max_index_count = 0;
