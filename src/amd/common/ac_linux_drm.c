@@ -18,17 +18,64 @@
 #include "virtio/amdgpu_virtio.h"
 #endif
 
+#ifdef HAVE_AMDGPU_DARWIN
+#include "darwin/ac_darwin_drm.h"
+#endif
+
 struct ac_drm_device {
    union {
       amdgpu_device_handle adev;
 #ifdef HAVE_AMDGPU_VIRTIO
       amdvgpu_device_handle vdev;
 #endif
+#ifdef HAVE_AMDGPU_DARWIN
+      acd_device_handle ddev;
+#endif
    };
    struct util_sync_provider *p;
    int fd;
    bool is_virtio;
+   bool is_darwin;
 };
+
+/* DRM_AMDGPU_* command ioctls.  On Darwin there is no fd: the command is
+ * emulated by the Darwin backend (canned info, userspace-only commands,
+ * kernel stubs). */
+static inline int
+ac_drm_ioctl_write(ac_drm_device *dev, unsigned drm_command_index, void *data, unsigned size)
+{
+#ifdef HAVE_AMDGPU_DARWIN
+   if (dev->is_darwin)
+      return acd_ioctl(dev->ddev, drm_command_index, data, size);
+#endif
+   return drm_ioctl_write(dev->fd, drm_command_index, data, size);
+}
+
+static inline int
+ac_drm_ioctl_write_read(ac_drm_device *dev, unsigned drm_command_index, void *data, unsigned size)
+{
+#ifdef HAVE_AMDGPU_DARWIN
+   if (dev->is_darwin)
+      return acd_ioctl(dev->ddev, drm_command_index, data, size);
+#endif
+   return drm_ioctl_write_read(dev->fd, drm_command_index, data, size);
+}
+
+#ifdef HAVE_AMDGPU_DARWIN
+/* Darwin-only: the native kext connection behind this device (for the scanout API). */
+struct acd_kext *ac_drm_darwin_kext(ac_drm_device *dev, uint32_t *abi_minor);
+struct acd_kext *ac_drm_darwin_kext(ac_drm_device *dev, uint32_t *abi_minor)
+{
+   return dev->is_darwin ? acd_device_kext(dev->ddev, abi_minor) : NULL;
+}
+
+/* Darwin-only: the kernel implements BoImportHost (ABI >= 1.9), so buffer_from_ptr works. */
+bool ac_drm_darwin_has_userptr(ac_drm_device *dev);
+bool ac_drm_darwin_has_userptr(ac_drm_device *dev)
+{
+   return dev->is_darwin && acd_device_has_userptr(dev->ddev);
+}
+#endif
 
 int ac_drm_device_initialize(int fd, bool is_virtio,
                              uint32_t *major_version, uint32_t *minor_version,
@@ -39,6 +86,24 @@ int ac_drm_device_initialize(int fd, bool is_virtio,
    *dev = malloc(sizeof(ac_drm_device));
    if (!(*dev))
       return -1;
+
+#ifdef HAVE_AMDGPU_DARWIN
+   /* No DRM node: fd and is_virtio are ignored. */
+   {
+      acd_device_handle ddev;
+      r = acd_device_initialize(major_version, minor_version, &ddev);
+      if (r == 0) {
+         (*dev)->ddev = ddev;
+         (*dev)->fd = -1;
+         (*dev)->p = acd_device_get_sync_provider(ddev);
+         (*dev)->is_virtio = false;
+         (*dev)->is_darwin = true;
+      } else {
+         free(*dev);
+      }
+      return r;
+   }
+#endif
 
 #ifdef HAVE_AMDGPU_VIRTIO
    if (is_virtio) {
@@ -64,8 +129,10 @@ int ac_drm_device_initialize(int fd, bool is_virtio,
       }
    }
 
-   if (r == 0)
+   if (r == 0) {
       (*dev)->is_virtio = is_virtio;
+      (*dev)->is_darwin = false;
+   }
    else
       free(*dev);
 
@@ -86,12 +153,21 @@ void ac_drm_device_deinitialize(ac_drm_device *dev)
 {
    dev->p->finalize(dev->p);
 
+#ifdef HAVE_AMDGPU_DARWIN
+   if (dev->is_darwin)
+      acd_device_deinitialize(dev->ddev);
+   else
+#endif
 #ifdef HAVE_AMDGPU_VIRTIO
    if (dev->is_virtio)
       amdvgpu_device_deinitialize(dev->vdev);
    else
 #endif
+#ifndef HAVE_AMDGPU_DARWIN
       amdgpu_device_deinitialize(dev->adev);
+#else
+      ;
+#endif
    free(dev);
 }
 
@@ -121,7 +197,7 @@ int ac_drm_bo_set_metadata(ac_drm_device *dev, uint32_t bo_handle, struct amdgpu
       memcpy(args.data.data, info->umd_metadata, info->size_metadata);
    }
 
-   return drm_ioctl_write_read(dev->fd, DRM_AMDGPU_GEM_METADATA, &args, sizeof(args));
+   return ac_drm_ioctl_write_read(dev, DRM_AMDGPU_GEM_METADATA, &args, sizeof(args));
 
 }
 
@@ -144,7 +220,7 @@ int ac_drm_bo_query_info(ac_drm_device *dev, uint32_t bo_handle, struct amdgpu_b
    metadata.handle = bo_handle;
    metadata.op = AMDGPU_GEM_METADATA_OP_GET_METADATA;
 
-   r = drm_ioctl_write_read(dev->fd, DRM_AMDGPU_GEM_METADATA, &metadata, sizeof(metadata));
+   r = ac_drm_ioctl_write_read(dev, DRM_AMDGPU_GEM_METADATA, &metadata, sizeof(metadata));
    if (r)
       return r;
 
@@ -156,7 +232,7 @@ int ac_drm_bo_query_info(ac_drm_device *dev, uint32_t bo_handle, struct amdgpu_b
    gem_op.op = AMDGPU_GEM_OP_GET_GEM_CREATE_INFO;
    gem_op.value = (uintptr_t)&bo_info;
 
-   r = drm_ioctl_write_read(dev->fd, DRM_AMDGPU_GEM_OP, &gem_op, sizeof(gem_op));
+   r = ac_drm_ioctl_write_read(dev, DRM_AMDGPU_GEM_OP, &gem_op, sizeof(gem_op));
    if (r)
       return r;
 
@@ -213,7 +289,7 @@ int ac_drm_bo_wait_for_idle(ac_drm_device *dev, ac_drm_bo bo, uint64_t timeout_n
    {
       ac_drm_bo_export(dev, bo, amdgpu_bo_handle_type_kms,
                        &args.in.handle);
-      r = drm_ioctl_write_read(dev->fd, DRM_AMDGPU_GEM_WAIT_IDLE, &args, sizeof(args));
+      r = ac_drm_ioctl_write_read(dev, DRM_AMDGPU_GEM_WAIT_IDLE, &args, sizeof(args));
    }
 
    if (r == 0) {
@@ -228,7 +304,12 @@ int ac_drm_bo_wait_for_idle(ac_drm_device *dev, ac_drm_bo bo, uint64_t timeout_n
 int ac_drm_bo_va_op(ac_drm_device *dev, uint32_t bo_handle, uint64_t offset, uint64_t size,
                     uint64_t addr, uint64_t flags, uint32_t ops)
 {
+#ifdef HAVE_AMDGPU_DARWIN
+   /* GPU VA granularity is 4 KiB; the CPU page size is 16 KiB on Apple Silicon (arm64 mock runs). */
+   size = align64(size, 4096);
+#else
    size = align64(size, getpagesize());
+#endif
 
    return ac_drm_bo_va_op_raw(
       dev, bo_handle, offset, size, addr,
@@ -258,7 +339,7 @@ int ac_drm_bo_va_op_raw(ac_drm_device *dev, uint32_t bo_handle, uint64_t offset,
    va.offset_in_bo = offset;
    va.map_size = size;
 
-   r = drm_ioctl_write_read(dev->fd, DRM_AMDGPU_GEM_VA, &va, sizeof(va));
+   r = ac_drm_ioctl_write_read(dev, DRM_AMDGPU_GEM_VA, &va, sizeof(va));
 
    return r;
 }
@@ -287,7 +368,7 @@ int ac_drm_bo_va_op_raw2(ac_drm_device *dev, uint32_t bo_handle, uint64_t offset
    va.input_fence_syncobj_handles = input_fence_syncobj_handles;
    va.num_syncobj_handles = num_syncobj_handles;
 
-   r = drm_ioctl_write_read(dev->fd, DRM_AMDGPU_GEM_VA, &va, sizeof(va));
+   r = ac_drm_ioctl_write_read(dev, DRM_AMDGPU_GEM_VA, &va, sizeof(va));
 
    return r;
 }
@@ -317,7 +398,7 @@ int ac_drm_cs_ctx_create2(ac_drm_device *dev, uint32_t priority, uint32_t *ctx_i
    args.in.op = AMDGPU_CTX_OP_ALLOC_CTX;
    args.in.priority = priority;
 
-   r = drm_ioctl_write_read(dev->fd, DRM_AMDGPU_CTX, &args, sizeof(args));
+   r = ac_drm_ioctl_write_read(dev, DRM_AMDGPU_CTX, &args, sizeof(args));
 
    if (r)
       return r;
@@ -339,7 +420,7 @@ int ac_drm_cs_ctx_free(ac_drm_device *dev, uint32_t ctx_id)
    memset(&args, 0, sizeof(args));
    args.in.op = AMDGPU_CTX_OP_FREE_CTX;
    args.in.ctx_id = ctx_id;
-   return drm_ioctl_write_read(dev->fd, DRM_AMDGPU_CTX, &args, sizeof(args));
+   return ac_drm_ioctl_write_read(dev, DRM_AMDGPU_CTX, &args, sizeof(args));
 }
 
 int ac_drm_cs_ctx_stable_pstate(ac_drm_device *dev, uint32_t ctx_id, uint32_t op, uint32_t flags,
@@ -359,7 +440,7 @@ int ac_drm_cs_ctx_stable_pstate(ac_drm_device *dev, uint32_t ctx_id, uint32_t op
    args.in.op = op;
    args.in.ctx_id = ctx_id;
    args.in.flags = flags;
-   r = drm_ioctl_write_read(dev->fd, DRM_AMDGPU_CTX, &args, sizeof(args));
+   r = ac_drm_ioctl_write_read(dev, DRM_AMDGPU_CTX, &args, sizeof(args));
    if (!r && out_flags)
       *out_flags = args.out.pstate.flags;
    return r;
@@ -381,13 +462,13 @@ int ac_drm_cs_query_reset_state2(ac_drm_device *dev, uint32_t ctx_id, uint64_t *
    memset(&args, 0, sizeof(args));
    args.in.op = AMDGPU_CTX_OP_QUERY_STATE2;
    args.in.ctx_id = ctx_id;
-   r = drm_ioctl_write_read(dev->fd, DRM_AMDGPU_CTX, &args, sizeof(args));
+   r = ac_drm_ioctl_write_read(dev, DRM_AMDGPU_CTX, &args, sizeof(args));
    if (!r)
       *flags = args.out.state.flags;
    return r;
 }
 
-static int amdgpu_ioctl_wait_cs(int device_fd, uint32_t ctx_handle, unsigned ip,
+static int amdgpu_ioctl_wait_cs(ac_drm_device *dev, uint32_t ctx_handle, unsigned ip,
                                 unsigned ip_instance, uint32_t ring, uint64_t handle,
                                 uint64_t timeout_ns, uint64_t flags, bool *busy)
 {
@@ -406,9 +487,9 @@ static int amdgpu_ioctl_wait_cs(int device_fd, uint32_t ctx_handle, unsigned ip,
    else
       args.in.timeout = amdgpu_cs_calculate_timeout(timeout_ns);
 
-   r = drm_ioctl(device_fd, DRM_IOCTL_AMDGPU_WAIT_CS, &args);
+   r = ac_drm_ioctl_write_read(dev, DRM_AMDGPU_WAIT_CS, &args, sizeof(args));
    if (r)
-      return -errno;
+      return r;
 
    *busy = args.out.status;
    return 0;
@@ -434,7 +515,7 @@ int ac_drm_cs_query_fence_status(ac_drm_device *dev, uint32_t ctx_id, uint32_t i
                                         timeout_ns, flags, expired);
    else
 #endif
-      r = amdgpu_ioctl_wait_cs(dev->fd, ctx_id, ip_type, ip_instance, ring, fence_seq_no,
+      r = amdgpu_ioctl_wait_cs(dev, ctx_id, ip_type, ip_instance, ring, fence_seq_no,
                                timeout_ns, flags, &busy);
 
    if (!r && !busy)
@@ -536,7 +617,7 @@ int ac_drm_cs_submit_raw2(ac_drm_device *dev, uint32_t ctx_id, uint32_t bo_list_
    cs.in.ctx_id = ctx_id;
    cs.in.bo_list_handle = bo_list_handle;
    cs.in.num_chunks = num_chunks;
-   r = drm_ioctl_write_read(dev->fd, DRM_AMDGPU_CS, &cs, sizeof(cs));
+   r = ac_drm_ioctl_write_read(dev, DRM_AMDGPU_CS, &cs, sizeof(cs));
    if (!r && seq_no)
       *seq_no = cs.out.handle;
    return r;
@@ -562,7 +643,7 @@ int ac_drm_query_info(ac_drm_device *dev, unsigned info_id, unsigned size, void 
    if (dev->is_virtio)
       return amdvgpu_query_info(dev->vdev, &request);
 #endif
-   return drm_ioctl_write(dev->fd, DRM_AMDGPU_INFO, &request, sizeof(struct drm_amdgpu_info));
+   return ac_drm_ioctl_write(dev, DRM_AMDGPU_INFO, &request, sizeof(struct drm_amdgpu_info));
 }
 
 int ac_drm_read_mm_registers(ac_drm_device *dev, unsigned dword_offset, unsigned count,
@@ -583,7 +664,7 @@ int ac_drm_read_mm_registers(ac_drm_device *dev, unsigned dword_offset, unsigned
    if (dev->is_virtio)
       return amdvgpu_query_info(dev->vdev, &request);
 #endif
-   return drm_ioctl_write(dev->fd, DRM_AMDGPU_INFO, &request, sizeof(struct drm_amdgpu_info));
+   return ac_drm_ioctl_write(dev, DRM_AMDGPU_INFO, &request, sizeof(struct drm_amdgpu_info));
 }
 
 int ac_drm_query_hw_ip_count(ac_drm_device *dev, unsigned type, uint32_t *count)
@@ -600,7 +681,7 @@ int ac_drm_query_hw_ip_count(ac_drm_device *dev, unsigned type, uint32_t *count)
    if (dev->is_virtio)
       return amdvgpu_query_info(dev->vdev, &request);
 #endif
-   return drm_ioctl_write(dev->fd, DRM_AMDGPU_INFO, &request, sizeof(struct drm_amdgpu_info));
+   return ac_drm_ioctl_write(dev, DRM_AMDGPU_INFO, &request, sizeof(struct drm_amdgpu_info));
 }
 
 int ac_drm_query_hw_ip_info(ac_drm_device *dev, unsigned type, unsigned ip_instance,
@@ -619,7 +700,7 @@ int ac_drm_query_hw_ip_info(ac_drm_device *dev, unsigned type, unsigned ip_insta
    if (dev->is_virtio)
       return amdvgpu_query_info(dev->vdev, &request);
 #endif
-   return drm_ioctl_write(dev->fd, DRM_AMDGPU_INFO, &request, sizeof(struct drm_amdgpu_info));
+   return ac_drm_ioctl_write(dev, DRM_AMDGPU_INFO, &request, sizeof(struct drm_amdgpu_info));
 }
 
 int ac_drm_query_firmware_version(ac_drm_device *dev, unsigned fw_type, unsigned ip_instance,
@@ -642,7 +723,7 @@ int ac_drm_query_firmware_version(ac_drm_device *dev, unsigned fw_type, unsigned
       r = amdvgpu_query_info(dev->vdev, &request);
    else
 #endif
-      r = drm_ioctl_write(dev->fd, DRM_AMDGPU_INFO, &request, sizeof(struct drm_amdgpu_info));
+      r = ac_drm_ioctl_write(dev, DRM_AMDGPU_INFO, &request, sizeof(struct drm_amdgpu_info));
    if (r)
       return r;
 
@@ -670,7 +751,7 @@ int ac_drm_query_uq_fw_area_info(ac_drm_device *dev, unsigned type, unsigned ip_
    request.query_hw_ip.type = type;
    request.query_hw_ip.ip_instance = ip_instance;
 
-   return drm_ioctl_write(dev->fd, DRM_AMDGPU_INFO, &request, sizeof(struct drm_amdgpu_info));
+   return ac_drm_ioctl_write(dev, DRM_AMDGPU_INFO, &request, sizeof(struct drm_amdgpu_info));
 }
 
 int ac_drm_query_gpu_info(ac_drm_device *dev, struct amdgpu_gpu_info *info)
@@ -814,7 +895,7 @@ int ac_drm_query_sensor_info(ac_drm_device *dev, unsigned sensor_type, unsigned 
    if (dev->is_virtio)
       return amdvgpu_query_info(dev->vdev, &request);
 #endif
-   return drm_ioctl_write(dev->fd, DRM_AMDGPU_INFO, &request, sizeof(struct drm_amdgpu_info));
+   return ac_drm_ioctl_write(dev, DRM_AMDGPU_INFO, &request, sizeof(struct drm_amdgpu_info));
 }
 
 int ac_drm_query_video_caps_info(ac_drm_device *dev, unsigned cap_type, unsigned size, void *value)
@@ -831,7 +912,7 @@ int ac_drm_query_video_caps_info(ac_drm_device *dev, unsigned cap_type, unsigned
    if (dev->is_virtio)
       return amdvgpu_query_info(dev->vdev, &request);
 #endif
-   return drm_ioctl_write(dev->fd, DRM_AMDGPU_INFO, &request, sizeof(struct drm_amdgpu_info));
+   return ac_drm_ioctl_write(dev, DRM_AMDGPU_INFO, &request, sizeof(struct drm_amdgpu_info));
 }
 
 int ac_drm_query_gpuvm_fault_info(ac_drm_device *dev, unsigned size, void *value)
@@ -847,7 +928,7 @@ int ac_drm_query_gpuvm_fault_info(ac_drm_device *dev, unsigned size, void *value
    if (dev->is_virtio)
       return amdvgpu_query_info(dev->vdev, &request);
 #endif
-   return drm_ioctl_write(dev->fd, DRM_AMDGPU_INFO, &request, sizeof(struct drm_amdgpu_info));
+   return ac_drm_ioctl_write(dev, DRM_AMDGPU_INFO, &request, sizeof(struct drm_amdgpu_info));
 }
 
 int ac_drm_vm_reserve_vmid(ac_drm_device *dev, uint32_t flags)
@@ -863,7 +944,7 @@ int ac_drm_vm_reserve_vmid(ac_drm_device *dev, uint32_t flags)
    vm.in.op = AMDGPU_VM_OP_RESERVE_VMID;
    vm.in.flags = flags;
 
-   return drm_ioctl_write_read(dev->fd, DRM_AMDGPU_VM, &vm, sizeof(vm));
+   return ac_drm_ioctl_write_read(dev, DRM_AMDGPU_VM, &vm, sizeof(vm));
 }
 
 int ac_drm_vm_unreserve_vmid(ac_drm_device *dev, uint32_t flags)
@@ -879,7 +960,7 @@ int ac_drm_vm_unreserve_vmid(ac_drm_device *dev, uint32_t flags)
    vm.in.op = AMDGPU_VM_OP_UNRESERVE_VMID;
    vm.in.flags = flags;
 
-   return drm_ioctl_write_read(dev->fd, DRM_AMDGPU_VM, &vm, sizeof(vm));
+   return ac_drm_ioctl_write_read(dev, DRM_AMDGPU_VM, &vm, sizeof(vm));
 }
 
 const char *ac_drm_get_marketing_name(ac_drm_device *dev)
@@ -888,7 +969,11 @@ const char *ac_drm_get_marketing_name(ac_drm_device *dev)
    if (dev->is_virtio)
       return amdvgpu_get_marketing_name(dev->vdev);
 #endif
+#ifdef HAVE_AMDGPU_DARWIN
+   return acd_get_marketing_name(dev->ddev);
+#else
    return amdgpu_get_marketing_name(dev->adev);
+#endif
 }
 
 int ac_drm_query_sw_info(ac_drm_device *dev,
@@ -898,7 +983,11 @@ int ac_drm_query_sw_info(ac_drm_device *dev,
    if (dev->is_virtio)
       return amdvgpu_query_sw_info(dev->vdev, info, value);
 #endif
+#ifdef HAVE_AMDGPU_DARWIN
+   return acd_query_sw_info(dev->ddev, info, value);
+#else
    return amdgpu_query_sw_info(dev->adev, info, value);
+#endif
 }
 
 int ac_drm_bo_alloc(ac_drm_device *dev, struct amdgpu_bo_alloc_request *alloc_buffer,
@@ -908,7 +997,11 @@ int ac_drm_bo_alloc(ac_drm_device *dev, struct amdgpu_bo_alloc_request *alloc_bu
    if (dev->is_virtio)
       return amdvgpu_bo_alloc(dev->vdev, alloc_buffer, &bo->vbo);
 #endif
+#ifdef HAVE_AMDGPU_DARWIN
+   return acd_bo_alloc(dev->ddev, alloc_buffer, &bo->abo);
+#else
    return amdgpu_bo_alloc(dev->adev, alloc_buffer, &bo->abo);
+#endif
 }
 int ac_drm_bo_export(ac_drm_device *dev, ac_drm_bo bo,
                      enum amdgpu_bo_handle_type type, uint32_t *shared_handle)
@@ -917,7 +1010,11 @@ int ac_drm_bo_export(ac_drm_device *dev, ac_drm_bo bo,
    if (dev->is_virtio)
       return amdvgpu_bo_export(dev->vdev, bo.vbo, type, shared_handle);
 #endif
+#ifdef HAVE_AMDGPU_DARWIN
+   return acd_bo_export(dev->ddev, bo.abo, type, shared_handle);
+#else
    return amdgpu_bo_export(bo.abo, type, shared_handle);
+#endif
 }
 
 int ac_drm_bo_import(ac_drm_device *dev, enum amdgpu_bo_handle_type type,
@@ -938,7 +1035,11 @@ int ac_drm_bo_import(ac_drm_device *dev, enum amdgpu_bo_handle_type type,
 #endif
    {
       struct amdgpu_bo_import_result result;
+#ifdef HAVE_AMDGPU_DARWIN
+      r = acd_bo_import(dev->ddev, type, shared_handle, &result);
+#else
       r = amdgpu_bo_import(dev->adev, type, shared_handle, &result);
+#endif
       if (r == 0) {
          output->bo.abo = result.buf_handle;
          output->alloc_size = result.alloc_size;
@@ -956,7 +1057,11 @@ int ac_drm_create_bo_from_user_mem(ac_drm_device *dev, void *cpu,
       return -1;
    }
 #endif
+#ifdef HAVE_AMDGPU_DARWIN
+   return acd_create_bo_from_user_mem(dev->ddev, cpu, size, &bo->abo);
+#else
    return amdgpu_create_bo_from_user_mem(dev->adev, cpu, size, &bo->abo);
+#endif
 }
 
 int ac_drm_bo_free(ac_drm_device *dev, ac_drm_bo bo)
@@ -965,7 +1070,11 @@ int ac_drm_bo_free(ac_drm_device *dev, ac_drm_bo bo)
    if (dev->is_virtio)
       return amdvgpu_bo_free(dev->vdev, bo.vbo);
 #endif
+#ifdef HAVE_AMDGPU_DARWIN
+   return acd_bo_free(dev->ddev, bo.abo);
+#else
    return amdgpu_bo_free(bo.abo);
+#endif
 }
 
 int ac_drm_bo_cpu_map(ac_drm_device *dev, ac_drm_bo bo,
@@ -975,7 +1084,11 @@ int ac_drm_bo_cpu_map(ac_drm_device *dev, ac_drm_bo bo,
    if (dev->is_virtio)
       return amdvgpu_bo_cpu_map(dev->vdev, bo.vbo, cpu);
 #endif
+#ifdef HAVE_AMDGPU_DARWIN
+   return acd_bo_cpu_map(dev->ddev, bo.abo, cpu);
+#else
    return amdgpu_bo_cpu_map(bo.abo, cpu);
+#endif
 }
 
 int ac_drm_bo_cpu_unmap(ac_drm_device *dev, ac_drm_bo bo)
@@ -984,7 +1097,11 @@ int ac_drm_bo_cpu_unmap(ac_drm_device *dev, ac_drm_bo bo)
    if (dev->is_virtio)
       return amdvgpu_bo_cpu_unmap(dev->vdev, bo.vbo);
 #endif
+#ifdef HAVE_AMDGPU_DARWIN
+   return acd_bo_cpu_unmap(dev->ddev, bo.abo);
+#else
    return amdgpu_bo_cpu_unmap(bo.abo);
+#endif
 }
 
 int ac_drm_va_range_alloc(ac_drm_device *dev, enum amdgpu_gpu_va_range va_range_type,
@@ -998,9 +1115,15 @@ int ac_drm_va_range_alloc(ac_drm_device *dev, enum amdgpu_gpu_va_range va_range_
                                     va_base_required, va_base_allocated,
                                     va_range_handle, flags);
 #endif
+#ifdef HAVE_AMDGPU_DARWIN
+   return acd_va_range_alloc(dev->ddev, va_range_type, size, va_base_alignment,
+                             va_base_required, va_base_allocated,
+                             va_range_handle, flags);
+#else
    return amdgpu_va_range_alloc(dev->adev, va_range_type, size, va_base_alignment,
                                 va_base_required, va_base_allocated,
                                 va_range_handle, flags);
+#endif
 }
 
 int ac_drm_va_range_free(amdgpu_va_handle va_range_handle)
@@ -1011,7 +1134,11 @@ int ac_drm_va_range_free(amdgpu_va_handle va_range_handle)
 int ac_drm_va_range_query(ac_drm_device *dev, enum amdgpu_gpu_va_range type, uint64_t *start,
                           uint64_t *end)
 {
+#ifdef HAVE_AMDGPU_DARWIN
+   return acd_va_range_query(dev->ddev, type, start, end);
+#else
    return amdgpu_va_range_query(dev->adev, type, start, end);
+#endif
 }
 
 int ac_drm_create_userqueue(ac_drm_device *dev, uint32_t ip_type, uint32_t doorbell_handle,
@@ -1059,7 +1186,7 @@ int ac_drm_create_userqueue(ac_drm_device *dev, uint32_t ip_type, uint32_t doorb
    userq.in.mqd_size = mqd_size;
    userq.in.flags = flags;
 
-   ret = drm_ioctl_write_read(dev->fd, DRM_AMDGPU_USERQ,
+   ret = ac_drm_ioctl_write_read(dev, DRM_AMDGPU_USERQ,
                               &userq, sizeof(userq));
    *queue_id = userq.out.queue_id;
 
@@ -1074,24 +1201,24 @@ int ac_drm_free_userqueue(ac_drm_device *dev, uint32_t queue_id)
    userq.in.op = AMDGPU_USERQ_OP_FREE;
    userq.in.queue_id = queue_id;
 
-   return drm_ioctl_write_read(dev->fd, DRM_AMDGPU_USERQ, &userq, sizeof(userq));
+   return ac_drm_ioctl_write_read(dev, DRM_AMDGPU_USERQ, &userq, sizeof(userq));
 }
 
 int ac_drm_userq_signal(ac_drm_device *dev, struct drm_amdgpu_userq_signal *signal_data)
 {
-   return drm_ioctl_write_read(dev->fd, DRM_AMDGPU_USERQ_SIGNAL,
+   return ac_drm_ioctl_write_read(dev, DRM_AMDGPU_USERQ_SIGNAL,
                                signal_data, sizeof(struct drm_amdgpu_userq_signal));
 }
 
 int ac_drm_userq_wait(ac_drm_device *dev, struct drm_amdgpu_userq_wait *wait_data)
 {
-   return drm_ioctl_write_read(dev->fd, DRM_AMDGPU_USERQ_WAIT, wait_data,
+   return ac_drm_ioctl_write_read(dev, DRM_AMDGPU_USERQ_WAIT, wait_data,
                                sizeof(struct drm_amdgpu_userq_wait));
 }
 
 int ac_drm_query_pci_bus_info(ac_drm_device *dev, struct radeon_info *info)
 {
-   if (dev->is_virtio && dev->fd < 0) {
+   if ((dev->is_virtio && dev->fd < 0) || dev->is_darwin) {
       info->pci.domain = 0;
       info->pci.bus = 0;
       info->pci.dev = 0;
