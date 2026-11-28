@@ -75,6 +75,13 @@ bool ac_drm_darwin_has_userptr(ac_drm_device *dev)
 {
    return dev->is_darwin && acd_device_has_userptr(dev->ddev);
 }
+
+/* Darwin-only: the kernel advertised RDNA4N_CAP_VM_PRT (ABI >= 1.13), so sparse/PRT VA ops work. */
+bool ac_drm_darwin_has_vm_prt(ac_drm_device *dev);
+bool ac_drm_darwin_has_vm_prt(ac_drm_device *dev)
+{
+   return dev && dev->is_darwin && acd_device_has_vm_prt(dev->ddev);
+}
 #endif
 
 int ac_drm_device_initialize(int fd, bool is_virtio,
