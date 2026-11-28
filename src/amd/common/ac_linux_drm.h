@@ -436,6 +436,10 @@ MESAPROC int ac_drm_bo_import(ac_drm_device *dev, enum amdgpu_bo_handle_type typ
                           uint32_t shared_handle, struct ac_drm_bo_import_result *output) TAIL;
 MESAPROC int ac_drm_create_bo_from_user_mem(ac_drm_device *dev, void *cpu,
                                         uint64_t size, ac_drm_bo *bo) TAIL;
+#ifdef HAVE_AMDGPU_DARWIN
+/* Darwin only: the kernel implements BoImportHost (native ABI >= 1.9), so ac_drm_create_bo_from_user_mem works (has_userptr). */
+bool ac_drm_darwin_has_userptr(ac_drm_device *dev);
+#endif
 MESAPROC int ac_drm_bo_free(ac_drm_device *dev, ac_drm_bo bo) TAIL;
 MESAPROC int ac_drm_bo_cpu_map(ac_drm_device *dev, ac_drm_bo bo, void **cpu) TAIL;
 MESAPROC int ac_drm_bo_cpu_unmap(ac_drm_device *dev, ac_drm_bo bo) TAIL;

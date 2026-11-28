@@ -161,6 +161,10 @@ vk_drm_syncobj_get_value(struct vk_device *device,
 
    int err = device->sync->query(device->sync, &sobj->syncobj, value, 1, 0);
    if (err) {
+#ifdef __APPLE__
+      if (errno == ECANCELED || errno == ENODEV)
+         return vk_device_set_lost(device, "Darwin timeline query failed: %m");
+#endif
       return vk_errorf(device, VK_ERROR_UNKNOWN,
                        "DRM_IOCTL_SYNCOBJ_QUERY failed: %m");
    }
@@ -356,6 +360,10 @@ vk_drm_syncobj_wait_many(struct vk_device *device,
    if (err && errno == ETIME) {
       return VK_TIMEOUT;
    } else if (err) {
+#ifdef __APPLE__
+      if (errno == ECANCELED || errno == ENODEV)
+         return vk_device_set_lost(device, "Darwin synchronization wait failed: %m");
+#endif
       return vk_errorf(device, VK_ERROR_UNKNOWN,
                        "DRM_IOCTL_SYNCOBJ_WAIT failed: %m");
    }
