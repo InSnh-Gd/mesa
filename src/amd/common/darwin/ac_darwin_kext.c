@@ -47,6 +47,7 @@ _Static_assert(sizeof(struct rdna4n_buffer_op) == 48, "buffer_op size");
 _Static_assert(offsetof(struct rdna4n_buffer_op, src_offset) == 16, "buffer_op offsets");
 _Static_assert(offsetof(struct rdna4n_buffer_op, reserved) == 40, "buffer_op reserved");
 _Static_assert(sizeof(struct rdna4n_info) == 192, "info size");
+_Static_assert(sizeof(struct rdna4n_video_info) == 64 && ACD_SEL_QUERY_VIDEO == RDNA4N_SEL_QUERY_VIDEO, "video info ABI");
 _Static_assert(ACD_SEL_SCAN_QUERY == RDNA4N_SEL_SCAN_QUERY && ACD_SEL_SCAN_ACQUIRE == RDNA4N_SEL_SCAN_ACQUIRE &&
                ACD_SEL_SCAN_REGISTER == RDNA4N_SEL_SCAN_REGISTER && ACD_SEL_SCAN_PRESENT == RDNA4N_SEL_SCAN_PRESENT &&
                ACD_SEL_SCAN_STATUS == RDNA4N_SEL_SCAN_STATUS && ACD_SEL_SCAN_RELEASE == RDNA4N_SEL_SCAN_RELEASE,
@@ -381,6 +382,56 @@ acd_kext_query_chip_info(struct acd_kext *k, struct acd_chip_info *chip)
                                   .cu_count = cu_count, .vram_bytes = words[3]};
    memcpy(chip->se_masks, words + 4, sizeof(chip->se_masks));
    return 0;
+}
+
+int
+acd_kext_query_video(struct acd_kext *k, struct rdna4n_video_info *info)
+{
+   if (atomic_load(&k->abi_minor) < 15)
+      return -EOPNOTSUPP;
+   size_t size = sizeof(*info);
+   memset(info, 0, size);
+   int result = kcall(k, ACD_SEL_QUERY_VIDEO, NULL, 0, NULL, 0, NULL, NULL, info, &size);
+   if (result)
+      return result;
+   if (size != sizeof(*info) || info->vcn_ip_version != 0x050000 ||
+       !info->vcn_num_instances || info->vcn_num_instances > 2 || !info->vcn_fw_version ||
+       !(info->vcn_flags & (RDNA4N_VIDEO_DECODE | RDNA4N_VIDEO_ENCODE)))
+      return -EIO;
+   return 0;
+}
+
+bool
+acd_video_caps(const struct rdna4n_video_info *video, bool encode, struct drm_amdgpu_info_video_caps *caps)
+{
+   memset(caps, 0, sizeof(*caps));
+   if (!video->vcn_num_instances || !(video->vcn_flags & (encode ? RDNA4N_VIDEO_ENCODE : RDNA4N_VIDEO_DECODE)))
+      return false;
+   static const struct {
+      uint32_t codec, disable, width, height;
+   } codecs[] = {
+      {AMDGPU_INFO_VIDEO_CAPS_CODEC_IDX_MPEG4_AVC, RDNA4N_VIDEO_DISABLE_AVC, 4096, 4096},
+      {AMDGPU_INFO_VIDEO_CAPS_CODEC_IDX_HEVC, RDNA4N_VIDEO_DISABLE_HEVC, 8192, 4352},
+      {AMDGPU_INFO_VIDEO_CAPS_CODEC_IDX_VP9, RDNA4N_VIDEO_DISABLE_VP9, 8192, 4352},
+      {AMDGPU_INFO_VIDEO_CAPS_CODEC_IDX_AV1, RDNA4N_VIDEO_DISABLE_AV1, 8192, 4352},
+   };
+   bool any = false;
+   for (unsigned index = 0; index < sizeof(codecs) / sizeof(codecs[0]); index++) {
+      const uint32_t codec = codecs[index].codec;
+      if ((video->vcn_codec_disable_mask & codecs[index].disable) ||
+          (encode && codec == AMDGPU_INFO_VIDEO_CAPS_CODEC_IDX_VP9))
+         continue;
+      struct drm_amdgpu_info_video_codec_info *cap = &caps->codec_info[codec];
+      cap->valid = 1;
+      any = true;
+      cap->max_width = codecs[index].width;
+      cap->max_height = codecs[index].height;
+      if (encode && (codec == AMDGPU_INFO_VIDEO_CAPS_CODEC_IDX_MPEG4_AVC || codec == AMDGPU_INFO_VIDEO_CAPS_CODEC_IDX_HEVC)) {
+         cap->max_width = 4096;
+         cap->max_height = 2304;
+      }
+   }
+   return any;
 }
 
 int
@@ -745,7 +796,12 @@ submit_ib_slice(struct acd_kext *k, uint32_t ctx_id, const struct rdna4n_cs_ib *
          hdr.fence_offset = fence_offset;
       }
       memcpy(buf, &hdr, sizeof(hdr));
-      memcpy(buf + sizeof(hdr), ibs + off, n * sizeof(struct rdna4n_cs_ib));
+      for (uint32_t index = 0; index < n; index++) {
+         struct rdna4n_cs_ib ib = ibs[off + index];
+         if (ib.ip_type == AMDGPU_HW_IP_VCN_ENC)
+            ib.ip_type = RDNA4N_HW_IP_VCN_UNIFIED;
+         memcpy(buf + sizeof(hdr) + index * sizeof(ib), &ib, sizeof(ib));
+      }
 
       uint64_t sout[1] = {0};
       uint32_t nout = 1;
@@ -781,13 +837,19 @@ acd_kext_submit_ex(struct acd_kext *k, const struct acd_cs_plan *plan, uint64_t 
    if (plan->n_ibs == 0)
       return -EINVAL;
 
-   uint32_t n_comp = 0, n_gfx = 0;
+   uint32_t n_comp = 0, n_gfx = 0, n_video = 0;
    for (uint32_t i = 0; i < plan->n_ibs; i++) {
       if (plan->ibs[i].ip_type == AMDGPU_HW_IP_COMPUTE)
          n_comp++;
-      else
+      else if (plan->ibs[i].ip_type == AMDGPU_HW_IP_GFX)
          n_gfx++;
+      else if (plan->ibs[i].ip_type == AMDGPU_HW_IP_VCN_ENC)
+         n_video++;
+      else
+         return -EOPNOTSUPP;
    }
+   if (n_video && (n_video != plan->n_ibs || plan->has_fence || atomic_load(&k->abi_minor) < 15))
+      return -EOPNOTSUPP;
    bool any_accepted = false;
    if (n_comp == 0 || n_gfx == 0) {
       return submit_ib_slice(k, plan->ctx_id, plan->ibs, plan->n_ibs,
