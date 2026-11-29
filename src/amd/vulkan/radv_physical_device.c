@@ -157,12 +157,42 @@ radv_transfer_queue_enabled(const struct radv_physical_device *pdev)
    return pdev->info.gfx_level >= GFX7 && !(instance->queue_disable_flags & RADV_QUEUE_DISABLE_TRANSFER);
 }
 
+static VkVideoCodecOperationFlagsKHR
+radv_video_decode_ops(const struct radv_physical_device *pdev)
+{
+   const struct ac_video_dec_codec_caps *caps = pdev->info.video_caps.dec;
+   VkVideoCodecOperationFlagsKHR ops = 0;
+   if (VIDEO_CODEC_H264DEC && caps[AC_VIDEO_CODEC_AVC].supported)
+      ops |= VK_VIDEO_CODEC_OPERATION_DECODE_H264_BIT_KHR;
+   if (VIDEO_CODEC_H265DEC && caps[AC_VIDEO_CODEC_HEVC].supported)
+      ops |= VK_VIDEO_CODEC_OPERATION_DECODE_H265_BIT_KHR;
+   if (VIDEO_CODEC_AV1DEC && caps[AC_VIDEO_CODEC_AV1].supported)
+      ops |= VK_VIDEO_CODEC_OPERATION_DECODE_AV1_BIT_KHR;
+   if (VIDEO_CODEC_VP9DEC && caps[AC_VIDEO_CODEC_VP9].supported && caps[AC_VIDEO_CODEC_VP9].vp9.uncompressed_header_offset)
+      ops |= VK_VIDEO_CODEC_OPERATION_DECODE_VP9_BIT_KHR;
+   return ops;
+}
+
+static VkVideoCodecOperationFlagsKHR
+radv_video_encode_ops(const struct radv_physical_device *pdev)
+{
+   const struct ac_video_enc_codec_caps *caps = pdev->info.video_caps.enc;
+   VkVideoCodecOperationFlagsKHR ops = 0;
+   if (VIDEO_CODEC_H264ENC && caps[AC_VIDEO_CODEC_AVC].supported)
+      ops |= VK_VIDEO_CODEC_OPERATION_ENCODE_H264_BIT_KHR;
+   if (VIDEO_CODEC_H265ENC && caps[AC_VIDEO_CODEC_HEVC].supported)
+      ops |= VK_VIDEO_CODEC_OPERATION_ENCODE_H265_BIT_KHR;
+   if (VIDEO_CODEC_AV1ENC && caps[AC_VIDEO_CODEC_AV1].supported)
+      ops |= VK_VIDEO_CODEC_OPERATION_ENCODE_AV1_BIT_KHR;
+   return ops;
+}
+
 static bool
 radv_video_decode_queue_enabled(const struct radv_physical_device *pdev)
 {
    const struct radv_instance *instance = radv_physical_device_instance(pdev);
 
-   return pdev->video_decode_enabled && pdev->info.ip[pdev->vid_decode_ip].num_queues > 0 &&
+   return pdev->video_decode_enabled && pdev->info.ip[pdev->vid_decode_ip].num_queues > 0 && radv_video_decode_ops(pdev) &&
           !(instance->queue_disable_flags & RADV_QUEUE_DISABLE_VIDEO_DEC);
 }
 
@@ -171,7 +201,7 @@ radv_video_encode_queue_enabled(const struct radv_physical_device *pdev)
 {
    const struct radv_instance *instance = radv_physical_device_instance(pdev);
 
-   return pdev->video_encode_enabled && pdev->info.ip[AMD_IP_VCN_ENC].num_queues > 0 &&
+   return pdev->video_encode_enabled && pdev->info.ip[AMD_IP_VCN_ENC].num_queues > 0 && radv_video_encode_ops(pdev) &&
           !(instance->queue_disable_flags & RADV_QUEUE_DISABLE_VIDEO_ENC);
 }
 
@@ -749,6 +779,10 @@ radv_physical_device_get_supported_extensions(const struct radv_physical_device 
                                               struct vk_device_extension_table *out_ext)
 {
    const struct radv_instance *instance = radv_physical_device_instance(pdev);
+   const bool decode_queue = radv_video_decode_queue_enabled(pdev);
+   const bool encode_queue = radv_video_encode_queue_enabled(pdev);
+   const VkVideoCodecOperationFlagsKHR decode_ops = decode_queue ? radv_video_decode_ops(pdev) : 0;
+   const VkVideoCodecOperationFlagsKHR encode_ops = encode_queue ? radv_video_encode_ops(pdev) : 0;
    const struct vk_device_extension_table ext = {
       .KHR_8bit_storage = true,
       .KHR_16bit_storage = true,
@@ -862,32 +896,23 @@ radv_physical_device_get_supported_extensions(const struct radv_physical_device 
       .KHR_uniform_buffer_standard_layout = true,
       .KHR_variable_pointers = true,
       .KHR_vertex_attribute_divisor = true,
-      .KHR_video_maintenance1 = pdev->video_decode_enabled || pdev->video_encode_enabled,
-      .KHR_video_maintenance2 = pdev->video_decode_enabled || pdev->video_encode_enabled,
-      .KHR_video_queue = pdev->video_decode_enabled || pdev->video_encode_enabled,
-      .KHR_video_decode_av1 =
-         VIDEO_CODEC_AV1DEC && pdev->video_decode_enabled && pdev->info.video_caps.dec[AC_VIDEO_CODEC_AV1].supported,
-      .KHR_video_decode_queue = pdev->video_decode_enabled,
-      .KHR_video_decode_h264 =
-         VIDEO_CODEC_H264DEC && pdev->video_decode_enabled && pdev->info.video_caps.dec[AC_VIDEO_CODEC_AVC].supported,
-      .KHR_video_decode_h265 =
-         VIDEO_CODEC_H265DEC && pdev->video_decode_enabled && pdev->info.video_caps.dec[AC_VIDEO_CODEC_HEVC].supported,
-      .KHR_video_decode_vp9 = VIDEO_CODEC_VP9DEC && pdev->video_decode_enabled &&
-                              pdev->info.video_caps.dec[AC_VIDEO_CODEC_VP9].supported &&
-                              pdev->info.video_caps.dec[AC_VIDEO_CODEC_VP9].vp9.uncompressed_header_offset,
-      .KHR_video_encode_h264 =
-         VIDEO_CODEC_H264ENC && pdev->video_encode_enabled && pdev->info.video_caps.enc[AC_VIDEO_CODEC_AVC].supported,
-      .KHR_video_encode_h265 =
-         VIDEO_CODEC_H265ENC && pdev->video_encode_enabled && pdev->info.video_caps.enc[AC_VIDEO_CODEC_HEVC].supported,
-      .KHR_video_encode_av1 =
-         VIDEO_CODEC_AV1ENC && pdev->video_encode_enabled && pdev->info.video_caps.enc[AC_VIDEO_CODEC_AV1].supported,
-      .KHR_video_encode_feedback2 = pdev->video_encode_enabled &&
+      .KHR_video_maintenance1 = decode_queue || encode_queue,
+      .KHR_video_maintenance2 = decode_queue || encode_queue,
+      .KHR_video_queue = decode_queue || encode_queue,
+      .KHR_video_decode_av1 = decode_ops & VK_VIDEO_CODEC_OPERATION_DECODE_AV1_BIT_KHR,
+      .KHR_video_decode_queue = decode_queue,
+      .KHR_video_decode_h264 = decode_ops & VK_VIDEO_CODEC_OPERATION_DECODE_H264_BIT_KHR,
+      .KHR_video_decode_h265 = decode_ops & VK_VIDEO_CODEC_OPERATION_DECODE_H265_BIT_KHR,
+      .KHR_video_decode_vp9 = decode_ops & VK_VIDEO_CODEC_OPERATION_DECODE_VP9_BIT_KHR,
+      .KHR_video_encode_h264 = encode_ops & VK_VIDEO_CODEC_OPERATION_ENCODE_H264_BIT_KHR,
+      .KHR_video_encode_h265 = encode_ops & VK_VIDEO_CODEC_OPERATION_ENCODE_H265_BIT_KHR,
+      .KHR_video_encode_av1 = encode_ops & VK_VIDEO_CODEC_OPERATION_ENCODE_AV1_BIT_KHR,
+      .KHR_video_encode_feedback2 = encode_queue &&
                                     pdev->info.video_caps.enc[AC_VIDEO_CODEC_AVC].feedback.avg_qp &&
                                     pdev->info.video_caps.enc[AC_VIDEO_CODEC_AVC].feedback.partition_count,
-      .KHR_video_encode_intra_refresh = pdev->video_encode_enabled,
-      .KHR_video_encode_quantization_map =
-         pdev->video_encode_enabled && pdev->info.video_caps.enc[AC_VIDEO_CODEC_AVC].qp_map,
-      .KHR_video_encode_queue = pdev->video_encode_enabled,
+      .KHR_video_encode_intra_refresh = encode_queue,
+      .KHR_video_encode_quantization_map = encode_queue && pdev->info.video_caps.enc[AC_VIDEO_CODEC_AVC].qp_map,
+      .KHR_video_encode_queue = encode_queue,
       .KHR_vulkan_memory_model = true,
       .KHR_workgroup_memory_explicit_layout = true,
       .KHR_zero_initialize_workgroup_memory = true,
@@ -1047,7 +1072,9 @@ radv_physical_device_get_supported_extensions(const struct radv_physical_device 
       .VALVE_mutable_descriptor_type = true,
       .VALVE_shader_mixed_float_dot_product = pdev->info.compiler_info.has_accelerated_dot_product,
       .VALVE_video_encode_rgb_conversion =
-         pdev->video_encode_enabled && pdev->info.video_caps.enc[AC_VIDEO_CODEC_AVC].efc,
+         ((encode_ops & VK_VIDEO_CODEC_OPERATION_ENCODE_H264_BIT_KHR) && pdev->info.video_caps.enc[AC_VIDEO_CODEC_AVC].efc) ||
+         ((encode_ops & VK_VIDEO_CODEC_OPERATION_ENCODE_H265_BIT_KHR) && pdev->info.video_caps.enc[AC_VIDEO_CODEC_HEVC].efc) ||
+         ((encode_ops & VK_VIDEO_CODEC_OPERATION_ENCODE_AV1_BIT_KHR) && pdev->info.video_caps.enc[AC_VIDEO_CODEC_AV1].efc),
    };
    *out_ext = ext;
 }
@@ -2935,6 +2962,7 @@ radv_physical_device_try_create(struct radv_instance *instance, drmDevicePtr drm
          pdev->rt_wave_size = 32;
    }
 
+   radv_init_physical_device_decoder(pdev);
    radv_probe_video_decode(pdev);
    radv_probe_video_encode(pdev);
 
@@ -2984,7 +3012,6 @@ radv_physical_device_try_create(struct radv_instance *instance, drmDevicePtr drm
    if ((RADV_DEBUG(instance, INFO)))
       ac_print_gpu_info(stdout, &pdev->info, fd);
 
-   radv_init_physical_device_decoder(pdev);
    radv_init_physical_device_encoder(pdev);
 
    radv_physical_device_init_queue_table(pdev);
@@ -3280,25 +3307,10 @@ radv_GetPhysicalDeviceQueueFamilyProperties2(VkPhysicalDevice physicalDevice, ui
          case VK_STRUCTURE_TYPE_QUEUE_FAMILY_VIDEO_PROPERTIES_KHR: {
             VkQueueFamilyVideoPropertiesKHR *prop = (VkQueueFamilyVideoPropertiesKHR *)ext;
             prop->videoCodecOperations = 0;
-            if (pQueueFamilyProperties[i].queueFamilyProperties.queueFlags & VK_QUEUE_VIDEO_DECODE_BIT_KHR) {
-               if (VIDEO_CODEC_H264DEC && pdev->info.video_caps.dec[AC_VIDEO_CODEC_AVC].supported)
-                  prop->videoCodecOperations |= VK_VIDEO_CODEC_OPERATION_DECODE_H264_BIT_KHR;
-               if (VIDEO_CODEC_H265DEC && pdev->info.video_caps.dec[AC_VIDEO_CODEC_HEVC].supported)
-                  prop->videoCodecOperations |= VK_VIDEO_CODEC_OPERATION_DECODE_H265_BIT_KHR;
-               if (VIDEO_CODEC_AV1DEC && pdev->info.video_caps.dec[AC_VIDEO_CODEC_AV1].supported)
-                  prop->videoCodecOperations |= VK_VIDEO_CODEC_OPERATION_DECODE_AV1_BIT_KHR;
-               if (VIDEO_CODEC_VP9DEC && pdev->info.video_caps.dec[AC_VIDEO_CODEC_VP9].supported &&
-                   pdev->info.video_caps.dec[AC_VIDEO_CODEC_VP9].vp9.uncompressed_header_offset)
-                  prop->videoCodecOperations |= VK_VIDEO_CODEC_OPERATION_DECODE_VP9_BIT_KHR;
-            }
-            if (pQueueFamilyProperties[i].queueFamilyProperties.queueFlags & VK_QUEUE_VIDEO_ENCODE_BIT_KHR) {
-               if (VIDEO_CODEC_H264ENC && pdev->info.video_caps.enc[AC_VIDEO_CODEC_AVC].supported)
-                  prop->videoCodecOperations |= VK_VIDEO_CODEC_OPERATION_ENCODE_H264_BIT_KHR;
-               if (VIDEO_CODEC_H265ENC && pdev->info.video_caps.enc[AC_VIDEO_CODEC_HEVC].supported)
-                  prop->videoCodecOperations |= VK_VIDEO_CODEC_OPERATION_ENCODE_H265_BIT_KHR;
-               if (VIDEO_CODEC_AV1ENC && pdev->info.video_caps.enc[AC_VIDEO_CODEC_AV1].supported)
-                  prop->videoCodecOperations |= VK_VIDEO_CODEC_OPERATION_ENCODE_AV1_BIT_KHR;
-            }
+            if (pQueueFamilyProperties[i].queueFamilyProperties.queueFlags & VK_QUEUE_VIDEO_DECODE_BIT_KHR)
+               prop->videoCodecOperations |= radv_video_decode_ops(pdev);
+            if (pQueueFamilyProperties[i].queueFamilyProperties.queueFlags & VK_QUEUE_VIDEO_ENCODE_BIT_KHR)
+               prop->videoCodecOperations |= radv_video_encode_ops(pdev);
             break;
          }
          case VK_STRUCTURE_TYPE_QUEUE_FAMILY_OWNERSHIP_TRANSFER_PROPERTIES_KHR: {

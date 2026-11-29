@@ -28,10 +28,6 @@
 /* Longest slice of one backend wait: a CPU signal or a new attach is noticed within it. */
 #define ACD_SYNC_POLL_NS 20000000ull
 
-#define ACD_RING_GFX     0u
-#define ACD_RING_COMPUTE 1u
-#define ACD_NUM_RINGS    2u
-
 struct acd_tl_entry {
    uint64_t point;
    uint64_t seq[ACD_NUM_RINGS]; /* per-ring pending seqnos (both nonzero for gang submits) */
@@ -71,13 +67,43 @@ enum pstate { P_DONE, P_PENDING, P_UNSUBMITTED };
 static inline uint32_t
 seq_ring(uint64_t seq)
 {
-   return (seq != RDNA4N_SEQ_LAST && (seq & RDNA4N_SEQ_RING_COMPUTE) != 0ull) ? ACD_RING_COMPUTE : ACD_RING_GFX;
+   if (seq == RDNA4N_SEQ_LAST)
+      return ACD_RING_GFX;
+   if (seq & RDNA4N_SEQ_RING_VCN)
+      return ACD_RING_VCN;
+   return (seq & RDNA4N_SEQ_RING_COMPUTE) ? ACD_RING_COMPUTE : ACD_RING_GFX;
 }
 
 static inline uint64_t
 seq_raw(uint64_t seq)
 {
-   return seq & ~RDNA4N_SEQ_RING_COMPUTE;
+   return seq & ~(RDNA4N_SEQ_RING_COMPUTE | RDNA4N_SEQ_RING_VCN);
+}
+
+static uint32_t
+pending_mask(const uint64_t seq[ACD_NUM_RINGS])
+{
+   uint32_t mask = 0;
+   for (uint32_t ring = 0; ring < ACD_NUM_RINGS; ring++) {
+      if (seq[ring])
+         mask |= 1u << ring;
+   }
+   return mask;
+}
+
+static uint64_t
+next_pending_seq(const uint64_t seq[ACD_NUM_RINGS], uint32_t *cursor, uint64_t *slice)
+{
+   const uint32_t mask = pending_mask(seq);
+   if ((mask & (mask - 1)) && *slice > 1000000ull)
+      *slice = 1000000ull;
+   for (uint32_t candidate = 0; candidate < ACD_NUM_RINGS; candidate++) {
+      const uint32_t ring = *cursor;
+      *cursor = (ring + 1) % ACD_NUM_RINGS;
+      if (seq[ring])
+         return seq[ring];
+   }
+   return 0;
 }
 
 static inline bool
@@ -124,8 +150,7 @@ note_retired(struct acd_sync *s, uint64_t retired)
 static inline void
 pack_seq_pair(uint64_t out[ACD_NUM_RINGS], uint64_t seq0, uint64_t seq1)
 {
-   out[0] = 0;
-   out[1] = 0;
+   memset(out, 0, ACD_NUM_RINGS * sizeof(*out));
    const uint64_t in[2] = {seq0, seq1};
    for (uint32_t i = 0; i < 2; i++) {
       if (!in[i])
@@ -140,18 +165,18 @@ pack_seq_pair(uint64_t out[ACD_NUM_RINGS], uint64_t seq0, uint64_t seq1)
 static void
 fold(struct acd_sync *s, struct acd_syncobj *o)
 {
-   if (o->bin_seq[0] || o->bin_seq[1]) {
+   if (pending_mask(o->bin_seq)) {
       for (uint32_t r = 0; r < ACD_NUM_RINGS; r++)
          if (o->bin_seq[r] && seq_is_retired(s, o->bin_seq[r]))
             o->bin_seq[r] = 0;
-      if (!o->bin_seq[0] && !o->bin_seq[1])
+      if (!pending_mask(o->bin_seq))
          o->bin_cpu = true;
    }
    for (uint32_t i = 0; i < o->tl_n;) {
       for (uint32_t r = 0; r < ACD_NUM_RINGS; r++)
          if (o->tl[i].seq[r] && seq_is_retired(s, o->tl[i].seq[r]))
             o->tl[i].seq[r] = 0;
-      if (!o->tl[i].seq[0] && !o->tl[i].seq[1]) {
+      if (!pending_mask(o->tl[i].seq)) {
          if (o->tl[i].point > o->point)
             o->point = o->tl[i].point;
          o->tl[i] = o->tl[--o->tl_n];
@@ -167,14 +192,12 @@ static enum pstate
 point_state(struct acd_sync *s, struct acd_syncobj *o, uint64_t point, uint64_t seq[ACD_NUM_RINGS])
 {
    fold(s, o);
-   seq[0] = 0;
-   seq[1] = 0;
+   memset(seq, 0, ACD_NUM_RINGS * sizeof(*seq));
    if (point == 0) {
       if (o->bin_cpu)
          return P_DONE;
-      if (o->bin_seq[0] || o->bin_seq[1]) {
-         seq[0] = o->bin_seq[0];
-         seq[1] = o->bin_seq[1];
+      if (pending_mask(o->bin_seq)) {
+         memcpy(seq, o->bin_seq, sizeof(o->bin_seq));
          return P_PENDING;
       }
       return P_UNSUBMITTED;
@@ -190,7 +213,7 @@ point_state(struct acd_sync *s, struct acd_syncobj *o, uint64_t point, uint64_t 
             seq[r] = candidate;
       }
    }
-   return (seq[0] || seq[1]) ? P_PENDING : P_UNSUBMITTED;
+   return pending_mask(seq) ? P_PENDING : P_UNSUBMITTED;
 }
 
 /* True if an already-queued submission solely on target_ring_mask guarantees (o, point) retires
@@ -198,18 +221,12 @@ point_state(struct acd_sync *s, struct acd_syncobj *o, uint64_t point, uint64_t 
 static bool
 point_satisfied_on_same_ring(const struct acd_syncobj *o, uint64_t point, uint32_t target_ring_mask)
 {
-   uint32_t r;
-   if (target_ring_mask == (1u << ACD_RING_GFX))
-      r = ACD_RING_GFX;
-   else if (target_ring_mask == (1u << ACD_RING_COMPUTE))
-      r = ACD_RING_COMPUTE;
-   else
+   if (target_ring_mask == 0 || (target_ring_mask & (target_ring_mask - 1)))
       return false;
-   const uint32_t other = 1u - r;
    if (point == 0)
-      return o->bin_seq[r] != 0 && o->bin_seq[other] == 0;
+      return pending_mask(o->bin_seq) == target_ring_mask;
    for (uint32_t i = 0; i < o->tl_n; i++) {
-      if (o->tl[i].point >= point && o->tl[i].seq[r] != 0 && o->tl[i].seq[other] == 0)
+      if (o->tl[i].point >= point && pending_mask(o->tl[i].seq) == target_ring_mask)
          return true;
    }
    return false;
@@ -220,14 +237,12 @@ static enum pstate
 transfer_state(struct acd_sync *s, struct acd_syncobj *o, uint64_t point, uint64_t seq[ACD_NUM_RINGS])
 {
    fold(s, o);
-   seq[0] = 0;
-   seq[1] = 0;
+   memset(seq, 0, ACD_NUM_RINGS * sizeof(*seq));
    if (point == 0) {
       if (o->bin_cpu)
          return P_DONE;
-      if (o->bin_seq[0] || o->bin_seq[1]) {
-         seq[0] = o->bin_seq[0];
-         seq[1] = o->bin_seq[1];
+      if (pending_mask(o->bin_seq)) {
+         memcpy(seq, o->bin_seq, sizeof(o->bin_seq));
          return P_PENDING;
       }
       return P_UNSUBMITTED;
@@ -241,8 +256,7 @@ transfer_state(struct acd_sync *s, struct acd_syncobj *o, uint64_t point, uint64
    }
    if (best < 0)
       return P_UNSUBMITTED;
-   seq[0] = o->tl[best].seq[0];
-   seq[1] = o->tl[best].seq[1];
+   memcpy(seq, o->tl[best].seq, sizeof(o->tl[best].seq));
    return P_PENDING;
 }
 
@@ -338,7 +352,7 @@ wait_generic(struct acd_sync *s, uint32_t *handles, const uint64_t *points, unsi
    for (;;) {
       unsigned done = 0;
       int first = -1;
-      uint64_t pend_min[ACD_NUM_RINGS] = {0, 0};
+      uint64_t pend_min[ACD_NUM_RINGS] = {0};
 
       pthread_mutex_lock(&s->mtx);
       for (unsigned i = 0; i < n; i++) {
@@ -371,7 +385,7 @@ wait_generic(struct acd_sync *s, uint32_t *handles, const uint64_t *points, unsi
       const uint64_t now = now_mono_ns();
       if (!infinite && now >= deadline) {
          pthread_mutex_unlock(&s->mtx);
-         if ((pend_min[0] || pend_min[1]) && s->be.wait_seq && !final_poll) {
+         if (pending_mask(pend_min) && s->be.wait_seq && !final_poll) {
             /* Expired (e.g. a zero-timeout status query): poll each active ring once, then re-evaluate. */
             final_poll = true;
             for (uint32_t ring = 0; ring < ACD_NUM_RINGS; ring++) {
@@ -389,18 +403,12 @@ wait_generic(struct acd_sync *s, uint32_t *handles, const uint64_t *points, unsi
       if (slice > ACD_SYNC_POLL_NS)
          slice = ACD_SYNC_POLL_NS;
 
-      if ((pend_min[0] || pend_min[1]) && s->be.wait_seq) {
+      if (pending_mask(pend_min) && s->be.wait_seq) {
          /* Wait on the kernel for the earliest pending seqno, without our lock.
           * When both rings are active, alternate short slices so WAIT_ANY wakes promptly on either ring. */
-         uint64_t wait_seq = pend_min[0] ? pend_min[0] : pend_min[1];
-         uint64_t wait_slice = slice;
-         if (pend_min[0] && pend_min[1]) {
-            wait_seq = pend_min[rr++ & 1u];
-            if (wait_slice > 1000000ull)
-               wait_slice = 1000000ull;
-         }
+         const uint64_t wait_seq = next_pending_seq(pend_min, &rr, &slice);
          pthread_mutex_unlock(&s->mtx);
-         int r = backend_wait(s, wait_seq, wait_slice);
+         int r = backend_wait(s, wait_seq, slice);
          if (r)
             return SYNC_FAIL(-r);
       } else {
@@ -442,8 +450,7 @@ sync_reset(struct util_sync_provider *p, const uint32_t *handles, uint32_t handl
          return SYNC_FAIL(EINVAL);
       }
       o->bin_cpu = false;
-      o->bin_seq[0] = 0;
-      o->bin_seq[1] = 0;
+      memset(o->bin_seq, 0, sizeof(o->bin_seq));
    }
    pthread_mutex_unlock(&s->mtx);
    return 0;
@@ -461,8 +468,7 @@ sync_signal(struct util_sync_provider *p, const uint32_t *handles, uint32_t hand
          return SYNC_FAIL(EINVAL);
       }
       o->bin_cpu = true;
-      o->bin_seq[0] = 0;
-      o->bin_seq[1] = 0;
+      memset(o->bin_seq, 0, sizeof(o->bin_seq));
    }
    pthread_cond_broadcast(&s->cond);
    pthread_mutex_unlock(&s->mtx);
@@ -497,7 +503,7 @@ sync_query(struct util_sync_provider *p, uint32_t *handles, uint64_t *points, ui
 
    /* Refresh the retired seqno once (zero-timeout WaitSeq on the newest pending one). */
    if (s->be.wait_seq) {
-      uint64_t newest[ACD_NUM_RINGS] = {0, 0};
+      uint64_t newest[ACD_NUM_RINGS] = {0};
       pthread_mutex_lock(&s->mtx);
       for (uint32_t i = 0; i < handle_count; i++) {
          struct acd_syncobj *o = lookup(s, handles[i]);
@@ -569,16 +575,16 @@ sync_transfer(struct util_sync_provider *p, uint32_t dst_handle, uint64_t dst_po
             dst->tl = t;
             dst->tl_cap = ncap;
          }
-         dst->tl[dst->tl_n++] = (struct acd_tl_entry){.point = dst_point, .seq = {seq[0], seq[1]}};
+         struct acd_tl_entry *entry = &dst->tl[dst->tl_n++];
+         entry->point = dst_point;
+         memcpy(entry->seq, seq, sizeof(entry->seq));
       }
    } else if (st == P_DONE) {
       dst->bin_cpu = true;
-      dst->bin_seq[0] = 0;
-      dst->bin_seq[1] = 0;
+      memset(dst->bin_seq, 0, sizeof(dst->bin_seq));
    } else {
       dst->bin_cpu = false;
-      dst->bin_seq[0] = seq[0];
-      dst->bin_seq[1] = seq[1];
+      memcpy(dst->bin_seq, seq, sizeof(dst->bin_seq));
    }
    pthread_cond_broadcast(&s->cond);
    pthread_mutex_unlock(&s->mtx);
@@ -650,13 +656,14 @@ acd_sync_cs_wait_ready(struct util_sync_provider *p, uint32_t target_ring_mask, 
             pthread_mutex_unlock(&s->mtx);
             return 0;
          }
-         uint64_t wait_rings[ACD_NUM_RINGS] = {seq[0], seq[1]};
-         /* Single-ring target only needs the OTHER ring to retire; once it does, the remaining
-          * same-ring seqno (if any, e.g. from a gang submit) is FIFO-ordered on the target ring. */
-         if (target_ring_mask == (1u << ACD_RING_GFX) && wait_rings[ACD_RING_COMPUTE])
-            wait_rings[ACD_RING_GFX] = 0;
-         else if (target_ring_mask == (1u << ACD_RING_COMPUTE) && wait_rings[ACD_RING_GFX])
-            wait_rings[ACD_RING_COMPUTE] = 0;
+         uint64_t wait_rings[ACD_NUM_RINGS];
+         memcpy(wait_rings, seq, sizeof(wait_rings));
+         if (pending_mask(seq) & ~target_ring_mask) {
+            for (uint32_t ring = 0; ring < ACD_NUM_RINGS; ring++) {
+               if (target_ring_mask == (1u << ring))
+                  wait_rings[ring] = 0;
+            }
+         }
 
          const uint64_t now = now_mono_ns();
          if (now >= deadline) {
@@ -679,12 +686,7 @@ acd_sync_cs_wait_ready(struct util_sync_provider *p, uint32_t target_ring_mask, 
          uint64_t slice = deadline - now;
          if (slice > ACD_SYNC_POLL_NS)
             slice = ACD_SYNC_POLL_NS;
-         uint64_t wait_seq = wait_rings[0] ? wait_rings[0] : wait_rings[1];
-         if (wait_rings[0] && wait_rings[1]) {
-            wait_seq = wait_rings[rr++ & 1u];
-            if (slice > 1000000ull)
-               slice = 1000000ull;
-         }
+         const uint64_t wait_seq = next_pending_seq(wait_rings, &rr, &slice);
          pthread_mutex_unlock(&s->mtx);
          int r = backend_wait(s, wait_seq, slice);
          if (r)
@@ -723,8 +725,7 @@ acd_sync_cs_attach_pair(struct util_sync_provider *p, uint32_t handle, uint64_t 
    }
    if (point == 0) {
       o->bin_cpu = false;
-      o->bin_seq[0] = pair[0];
-      o->bin_seq[1] = pair[1];
+      memcpy(o->bin_seq, pair, sizeof(o->bin_seq));
    } else {
       fold(s, o);
       if (o->tl_n == o->tl_cap) {
@@ -737,7 +738,9 @@ acd_sync_cs_attach_pair(struct util_sync_provider *p, uint32_t handle, uint64_t 
          o->tl = t;
          o->tl_cap = ncap;
       }
-      o->tl[o->tl_n++] = (struct acd_tl_entry){.point = point, .seq = {pair[0], pair[1]}};
+      struct acd_tl_entry *entry = &o->tl[o->tl_n++];
+      entry->point = point;
+      memcpy(entry->seq, pair, sizeof(entry->seq));
    }
    pthread_cond_broadcast(&s->cond);
    pthread_mutex_unlock(&s->mtx);

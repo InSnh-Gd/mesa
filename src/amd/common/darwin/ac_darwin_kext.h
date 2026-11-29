@@ -48,7 +48,8 @@ enum acd_sel {
    ACD_SEL_SCANX_PRESENT = 24,
    ACD_SEL_SCANX_STATUS = 25,
    ACD_SEL_SCANX_RELEASE = 26,
-   /* ABI 1.14: WebKit-silent APP selector aliases (selector 29 reserved for VCN 5.0) */
+   ACD_SEL_QUERY_VIDEO = 29,
+   /* ABI 1.14: WebKit-silent APP selector aliases */
    ACD_SEL_BO_CREATE_APP = 30,
    ACD_SEL_BO_IMPORT_HOST_APP = 31,
    ACD_SEL_BUFFER_COPY_APP = 39,
@@ -143,6 +144,8 @@ struct acd_chip_info {
    uint64_t vram_bytes, se_masks[4];
 };
 int acd_kext_query_chip_info(struct acd_kext *k, struct acd_chip_info *chip);
+int acd_kext_query_video(struct acd_kext *k, struct rdna4n_video_info *info);
+bool acd_video_caps(const struct rdna4n_video_info *video, bool encode, struct drm_amdgpu_info_video_caps *caps);
 int acd_kext_read_regs(struct acd_kext *k, uint32_t dword_offset, uint32_t count, uint32_t *vals);
 
 struct acd_bo_created {

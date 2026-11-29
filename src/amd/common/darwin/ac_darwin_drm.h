@@ -23,6 +23,11 @@
 #include "drm-uapi/amdgpu_drm.h"
 #include "amdgpu.h"
 
+#define ACD_RING_GFX     0u
+#define ACD_RING_COMPUTE 1u
+#define ACD_RING_VCN     2u
+#define ACD_NUM_RINGS    3u
+
 #ifdef __cplusplus
 extern "C" {
 #endif

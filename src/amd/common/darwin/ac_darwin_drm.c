@@ -75,6 +75,8 @@ struct acd_core {
    bool has_gfx12_dcc; /* rdna4n_info.flags & RDNA4N_CAP_GFX12_DCC */
    bool has_async_compute; /* rdna4n_info.flags & RDNA4N_CAP_ASYNC_COMPUTE */
    uint64_t last_compute_seq; /* highest compute-tagged seqno submitted on this core (atomic) */
+   struct rdna4n_video_info video;
+   uint64_t last_vcn_seq;
    bool shared; /* the process-wide core (false: the private HOST_BO stand-in core) */
    struct acd_kext *kext; /* NULL in the HOST_BO stand-in */
    struct amdgpu_va_manager *va_mgr;
@@ -215,6 +217,12 @@ acd_native_handshake(struct acd_core *c)
    c->has_vm_prt = (info.flags & RDNA4N_CAP_VM_PRT) != 0;
    c->has_gfx12_dcc = (info.flags & RDNA4N_CAP_GFX12_DCC) != 0;
    c->has_async_compute = (info.flags & RDNA4N_CAP_ASYNC_COMPUTE) != 0;
+   if (info.flags & RDNA4N_CAP_VCN_UNIFIED) {
+      struct drm_amdgpu_info_video_caps caps;
+      if (acd_kext_query_video(kext, &c->video) ||
+          (!acd_video_caps(&c->video, false, &caps) && !acd_video_caps(&c->video, true, &caps)))
+         memset(&c->video, 0, sizeof(c->video));
+   }
 
    r = acd_select_chip(c, info.gc_version, true);
    if (r)
@@ -573,10 +581,25 @@ acd_info(struct acd_device *dev, const struct drm_amdgpu_info *info)
          /* Expose compute ring 0 only when the kernel advertises RDNA4N_CAP_ASYNC_COMPUTE. */
          if (dev->core->kext)
             ((struct drm_amdgpu_info_hw_ip *)out)->available_rings = dev->core->has_async_compute ? 1u : 0u;
+      } else if (info->query_hw_ip.type == AMDGPU_HW_IP_VCN_ENC) {
+         if (info->return_size < sizeof(struct drm_amdgpu_info_hw_ip) || info->query_hw_ip.ip_instance)
+            return -EINVAL;
+         struct drm_amdgpu_info_hw_ip *ip = out;
+         const struct rdna4n_video_info *video = &dev->core->video;
+         *ip = (struct drm_amdgpu_info_hw_ip){0};
+         if (video->vcn_num_instances) {
+            ip->hw_ip_version_major = video->vcn_ip_version >> 16;
+            ip->hw_ip_version_minor = (video->vcn_ip_version >> 8) & 0xff;
+            ip->ip_discovery_version = video->vcn_ip_version;
+            ip->ib_start_alignment = 256;
+            ip->ib_size_alignment = 4;
+            ip->available_rings = 1;
+         }
       }
       return 0;
    case AMDGPU_INFO_HW_IP_COUNT:
-      *(uint32_t *)out = 1;
+      *(uint32_t *)out = info->query_hw_ip.type == AMDGPU_HW_IP_VCN_ENC ? !!dev->core->video.vcn_num_instances :
+                         info->query_hw_ip.type == AMDGPU_HW_IP_VCN_DEC ? 0 : 1;
       return 0;
    case AMDGPU_INFO_FW_VERSION:
       if (info->query_fw.fw_type == AMDGPU_INFO_FW_GFX_ME)
@@ -585,6 +608,11 @@ acd_info(struct acd_device *dev, const struct drm_amdgpu_info *info)
          *(struct drm_amdgpu_info_firmware *)out = d->fw_gfx_pfp;
       else if (info->query_fw.fw_type == AMDGPU_INFO_FW_GFX_MEC)
          *(struct drm_amdgpu_info_firmware *)out = d->fw_gfx_mec;
+      else if (info->query_fw.fw_type == AMDGPU_INFO_FW_VCN) {
+         if (info->return_size < sizeof(struct drm_amdgpu_info_firmware))
+            return -EINVAL;
+         *(struct drm_amdgpu_info_firmware *)out = (struct drm_amdgpu_info_firmware){ .ver = dev->core->video.vcn_fw_version };
+      }
       return 0;
    case AMDGPU_INFO_READ_MMR_REG:
       info_read_mmr_reg(d, info->read_mmr_reg.dword_offset, info->read_mmr_reg.count,
@@ -639,6 +667,9 @@ acd_info(struct acd_device *dev, const struct drm_amdgpu_info *info)
          return acd_info_memory(dev, info, out);
       return -EINVAL;
    case AMDGPU_INFO_VIDEO_CAPS:
+      if (info->return_size < sizeof(struct drm_amdgpu_info_video_caps) || info->video_cap.type > AMDGPU_INFO_VIDEO_CAPS_ENCODE)
+         return -EINVAL;
+      acd_video_caps(&dev->core->video, info->video_cap.type == AMDGPU_INFO_VIDEO_CAPS_ENCODE, out);
       return 0;
    default:
       /* the drm-shim also answers -EINVAL here */
@@ -710,8 +741,17 @@ acd_cmd_cs(struct acd_device *dev, union drm_amdgpu_cs *cs)
       return r;
 
    uint32_t target_ring_mask = 0;
-   for (uint32_t i = 0; i < plan.n_ibs; i++)
-      target_ring_mask |= (plan.ibs[i].ip_type == AMDGPU_HW_IP_COMPUTE) ? (1u << 1) : (1u << 0);
+   for (uint32_t i = 0; i < plan.n_ibs; i++) {
+      if (plan.ibs[i].ip_type == AMDGPU_HW_IP_VCN_ENC) {
+         if (!dev->core->video.vcn_num_instances) {
+            acd_cs_plan_fini(&plan);
+            return -EOPNOTSUPP;
+         }
+         target_ring_mask |= 1u << ACD_RING_VCN;
+      } else {
+         target_ring_mask |= 1u << (plan.ibs[i].ip_type == AMDGPU_HW_IP_COMPUTE ? ACD_RING_COMPUTE : ACD_RING_GFX);
+      }
+   }
 
    /* SYNCOBJ_IN / TIMELINE_WAIT: same-ring dependencies are FIFO-ordered in hardware; cross-ring
     * (or gang) dependencies wait for the producer ring's seqno to retire before kicking the consumer. */
@@ -730,6 +770,12 @@ acd_cmd_cs(struct acd_device *dev, union drm_amdgpu_cs *cs)
          while ((cseq & ~RDNA4N_SEQ_RING_COMPUTE) > (cur & ~RDNA4N_SEQ_RING_COMPUTE) &&
                 !__atomic_compare_exchange_n(&dev->core->last_compute_seq, &cur, cseq, false,
                                              __ATOMIC_RELEASE, __ATOMIC_RELAXED))
+            ;
+      }
+      if (seq != RDNA4N_SEQ_LAST && (seq & RDNA4N_SEQ_RING_VCN)) {
+         uint64_t current = __atomic_load_n(&dev->core->last_vcn_seq, __ATOMIC_RELAXED);
+         while (seq > current && !__atomic_compare_exchange_n(&dev->core->last_vcn_seq, &current, seq, false,
+                                                              __ATOMIC_RELEASE, __ATOMIC_RELAXED))
             ;
       }
    }
@@ -804,6 +850,14 @@ acd_cmd_gem_wait_idle(struct acd_device *dev, union drm_amdgpu_gem_wait_idle *ar
          r = acd_kext_wait_deadline(dev->core->kext, cseq, deadline, &busy);
       if (r)
          return r;
+   }
+   if (!busy) {
+      const uint64_t video = __atomic_load_n(&dev->core->last_vcn_seq, __ATOMIC_ACQUIRE);
+      if (video) {
+         r = acd_kext_wait_deadline(dev->core->kext, video, deadline, &busy);
+         if (r)
+            return r;
+      }
    }
    struct amdgpu_bo *bo = bo_lookup(dev, handle);
    memset(&args->out, 0, sizeof(args->out));
