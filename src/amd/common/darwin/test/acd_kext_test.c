@@ -45,6 +45,8 @@ struct fake {
    int first_refuse;
    uint32_t info_flags;
    uint32_t chip_words;
+   uint32_t abi_minor;
+   bool short_video_info;
 };
 
 static int
@@ -83,7 +85,7 @@ fake_call(void *ctx, uint32_t sel, const uint64_t *sin, uint32_t nsin, const voi
       *nsout = 3;
       break;
    case ACD_SEL_HELLO:
-      sout[0] = 1; sout[1] = 601; sout[2] = 64; sout[3] = 8;
+      sout[0] = 1u | (f->abi_minor << 16); sout[1] = 601; sout[2] = 64; sout[3] = 8;
       *nsout = 4;
       break;
    case ACD_SEL_QUERY_INFO: {
@@ -100,6 +102,18 @@ fake_call(void *ctx, uint32_t sel, const uint64_t *sin, uint32_t nsin, const voi
          memcpy(sout, chip, sizeof(chip));
          *nsout = f->chip_words;
       }
+      break;
+   }
+   case ACD_SEL_QUERY_VIDEO: {
+      const struct rdna4n_video_info info = {
+         .vcn_ip_version = 0x050000,
+         .vcn_num_instances = 1,
+         .vcn_fw_version = 0x0910d021,
+         .vcn_codec_disable_mask = RDNA4N_VIDEO_DISABLE_VP9,
+         .vcn_flags = RDNA4N_VIDEO_DECODE | RDNA4N_VIDEO_DPG,
+      };
+      memcpy(stout, &info, sizeof(info));
+      *stoutsz = sizeof(info) - (f->short_video_info ? 4 : 0);
       break;
    }
    case ACD_SEL_BO_IMPORT_HOST:
@@ -557,6 +571,66 @@ test_chip_info(void)
    acd_kext_destroy(k);
 }
 
+static void
+test_vcn_abi(void)
+{
+   struct fake fake;
+   struct acd_kext *kext = mk(&fake);
+   struct acd_hello hello;
+   struct rdna4n_video_info video;
+   fake.abi_minor = 14;
+   CHECK(acd_kext_hello(kext, &hello) == 0 && hello.minor == 14);
+   CHECK(acd_kext_query_video(kext, &video) == -EOPNOTSUPP && fake.ncalls == 1);
+
+   fake.abi_minor = 15;
+   CHECK(acd_kext_hello(kext, &hello) == 0 && hello.minor == 15);
+   CHECK(acd_kext_query_video(kext, &video) == 0 && video.vcn_fw_version == 0x0910d021 &&
+         video.vcn_codec_disable_mask == RDNA4N_VIDEO_DISABLE_VP9 && fake.calls[2].sel == 29);
+   fake.short_video_info = true;
+   CHECK(acd_kext_query_video(kext, &video) == -EIO);
+
+   struct rdna4n_cs_ib ibs[2] = {{.ip_type = AMDGPU_HW_IP_VCN_ENC, .va_start = 0x10000, .ib_bytes = 128}};
+   const struct acd_cs_plan plan = {.ctx_id = 1, .ibs = ibs, .n_ibs = 1};
+   uint64_t seq = 0;
+   const unsigned call_index = fake.ncalls;
+   CHECK(acd_kext_submit(kext, &plan, &seq) == 0 && seq != 0);
+   struct rdna4n_cs_ib wire;
+   memcpy(&wire, fake.calls[call_index].stin + sizeof(struct rdna4n_cs_in), sizeof(wire));
+   CHECK(wire.ip_type == RDNA4N_HW_IP_VCN_UNIFIED && wire.va_start == ibs[0].va_start);
+   struct acd_cs_plan mixed = plan;
+   mixed.n_ibs = 2;
+   CHECK(acd_kext_submit(kext, &mixed, &seq) == -EOPNOTSUPP && fake.ncalls == call_index + 1);
+   acd_kext_destroy(kext);
+}
+
+static void
+test_vcn_capabilities(void)
+{
+   struct drm_amdgpu_info_video_caps caps;
+   struct rdna4n_video_info video = {0};
+   CHECK(!acd_video_caps(&video, false, &caps));
+   CHECK(!caps.codec_info[AMDGPU_INFO_VIDEO_CAPS_CODEC_IDX_AV1].valid);
+
+   video.vcn_num_instances = 1;
+   video.vcn_flags = RDNA4N_VIDEO_DECODE;
+   video.vcn_codec_disable_mask = RDNA4N_VIDEO_DISABLE_AVC | RDNA4N_VIDEO_DISABLE_VP9;
+   CHECK(acd_video_caps(&video, false, &caps));
+   CHECK(!caps.codec_info[AMDGPU_INFO_VIDEO_CAPS_CODEC_IDX_MPEG4_AVC].valid &&
+         !caps.codec_info[AMDGPU_INFO_VIDEO_CAPS_CODEC_IDX_VP9].valid &&
+         caps.codec_info[AMDGPU_INFO_VIDEO_CAPS_CODEC_IDX_HEVC].valid &&
+         caps.codec_info[AMDGPU_INFO_VIDEO_CAPS_CODEC_IDX_AV1].valid);
+   CHECK(!acd_video_caps(&video, true, &caps));
+   CHECK(!caps.codec_info[AMDGPU_INFO_VIDEO_CAPS_CODEC_IDX_HEVC].valid);
+
+   video.vcn_flags |= RDNA4N_VIDEO_ENCODE;
+   video.vcn_codec_disable_mask = RDNA4N_VIDEO_DISABLE_AVC | RDNA4N_VIDEO_DISABLE_HEVC | RDNA4N_VIDEO_DISABLE_AV1;
+   CHECK(acd_video_caps(&video, false, &caps));
+   CHECK(caps.codec_info[AMDGPU_INFO_VIDEO_CAPS_CODEC_IDX_VP9].valid);
+   CHECK(!acd_video_caps(&video, true, &caps));
+   video.vcn_codec_disable_mask |= RDNA4N_VIDEO_DISABLE_VP9;
+   CHECK(!acd_video_caps(&video, false, &caps));
+}
+
 int
 main(void)
 {
@@ -571,6 +645,8 @@ main(void)
    test_scanx_call();
    test_service_class();
    test_sparse_prt_va();
+   test_vcn_abi();
+   test_vcn_capabilities();
    printf("acd_kext_test: %d checks, %d failures\n", checks, failures);
    return failures != 0;
 }
