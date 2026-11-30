@@ -12173,6 +12173,11 @@ typedef void* <name>MTLSharedEvent_id</name>;
             <member optional="true"><type>VkDataGraphOpticalFlowExecuteFlagsARM</type>        <name>flags</name></member>
             <member optional="true"><type>uint32_t</type>                           <name>meanFlowL1NormHint</name></member>
         </type>
+        <type category="struct" name="VkPhysicalDeviceMultiLevelAccelerationStructureFeaturesAMDX" structextends="VkPhysicalDeviceFeatures2,VkDeviceCreateInfo">
+            <member values="VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MULTI_LEVEL_ACCELERATION_STRUCTURE_FEATURES_AMDX"><type>VkStructureType</type> <name>sType</name></member>
+            <member optional="true" noautovalidity="true"><type>void</type>*     <name>pNext</name></member>
+            <member><type>VkBool32</type>                                        <name>multiLevelAccelerationStructure</name></member>
+        </type>
         <type category="struct" name="VkPhysicalDeviceImageTilingControlFeaturesEXT" structextends="VkPhysicalDeviceFeatures2,VkDeviceCreateInfo">
             <member values="VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_IMAGE_TILING_CONTROL_FEATURES_EXT"><type>VkStructureType</type> <name>sType</name></member>
             <member optional="true"><type>void</type>*                           <name>pNext</name></member>
@@ -31921,12 +31926,15 @@ endif::VK_KHR_internally_synchronized_queues[]
                 <enum value="&quot;VK_KHR_extension_648&quot;" name="VK_KHR_EXTENSION_648_EXTENSION_NAME" />
             </require>
         </extension>
-        <extension name="VK_AMD_extension_649" number="649" type="device" author="AMD" contact="Stu Smith @stu-s" supported="disabled">
+        <extension name="VK_AMDX_multi_level_acceleration_structure" number="649" type="device" depends="VK_KHR_acceleration_structure+(VK_KHR_maintenance5,VK_VERSION_1_4)" author="AMD" contact="Stu Smith @stu-s" supported="vulkan" provisional="true" platform="provisional">
             <require>
-                <enum value="0" name="VK_AMD_EXTENSION_649_SPEC_VERSION" />
-                <enum value="&quot;VK_AMD_extension_649&quot;" name="VK_AMD_EXTENSION_649_EXTENSION_NAME" />
-                <enum bitpos="47" extends="VkPipelineCreateFlagBits2" name="VK_PIPELINE_CREATE_2_RESERVED_47_BIT_AMD" />
-                <enum bitpos="13" extends="VkBuildAccelerationStructureFlagBitsKHR" name="VK_BUILD_ACCELERATION_STRUCTURE_RESERVED_13_BIT_AMD" />
+                <enum value="1" name="VK_AMDX_MULTI_LEVEL_ACCELERATION_STRUCTURE_SPEC_VERSION" />
+                <enum value="&quot;VK_AMDX_multi_level_acceleration_structure&quot;" name="VK_AMDX_MULTI_LEVEL_ACCELERATION_STRUCTURE_EXTENSION_NAME" />
+                <enum offset="0" extends="VkStructureType" name="VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MULTI_LEVEL_ACCELERATION_STRUCTURE_FEATURES_AMDX" protect="VK_ENABLE_BETA_EXTENSIONS" />
+                <enum bitpos="47" extends="VkPipelineCreateFlagBits2" name="VK_PIPELINE_CREATE_2_RAY_TRACING_ALLOW_MULTI_LEVEL_ACCELERATION_STRUCTURES_BIT_AMDX" protect="VK_ENABLE_BETA_EXTENSIONS" />
+                <enum offset="0" extends="VkAccelerationStructureTypeKHR" name="VK_ACCELERATION_STRUCTURE_TYPE_MID_LEVEL_AMDX" protect="VK_ENABLE_BETA_EXTENSIONS" />
+                <type name="VkPhysicalDeviceMultiLevelAccelerationStructureFeaturesAMDX" />
+                <feature name="multiLevelAccelerationStructure" struct="VkPhysicalDeviceMultiLevelAccelerationStructureFeaturesAMDX" />
             </require>
         </extension>
         <extension name="VK_AMD_extension_650" number="650" type="device" author="AMD" contact="Stu Smith @stu-s" supported="disabled">
@@ -35078,6 +35086,9 @@ endif::VK_KHR_internally_synchronized_queues[]
         <spirvextension name="SPV_EXT_cooperative_matrix_maintenance1">
             <enable extension="VK_EXT_cooperative_matrix_maintenance1" />
         </spirvextension>
+        <spirvextension name="SPV_AMDX_multi_level_acceleration_structure">
+            <enable extension="VK_AMDX_multi_level_acceleration_structure" />
+        </spirvextension>
         <spirvextension name="SPV_ARM_cooperative_matrix_layouts">
             <enable extension="VK_ARM_cooperative_matrix_layouts" />
         </spirvextension>
@@ -35749,6 +35760,12 @@ endif::VK_KHR_internally_synchronized_queues[]
         </spirvcapability>
         <spirvcapability name="CooperativeMatrixGetCoordinateEXT">
             <enable struct="VkPhysicalDeviceCooperativeMatrixMaintenance1FeaturesEXT" feature="cooperativeMatrixGetCoordinate" requires="VK_EXT_cooperative_matrix_maintenance1" />
+        </spirvcapability>
+        <spirvcapability name="RayTracingMultiLevelAccelerationStructureAMDX">
+            <enable struct="VkPhysicalDeviceMultiLevelAccelerationStructureFeaturesAMDX" feature="multiLevelAccelerationStructure" requires="VK_AMDX_multi_level_acceleration_structure" />
+        </spirvcapability>
+        <spirvcapability name="RayQueryMultiLevelAccelerationStructureAMDX">
+            <enable struct="VkPhysicalDeviceMultiLevelAccelerationStructureFeaturesAMDX" feature="multiLevelAccelerationStructure" requires="VK_AMDX_multi_level_acceleration_structure" />
         </spirvcapability>
         <spirvcapability name="CooperativeMatrixLayoutsARM">
             <enable struct="VkPhysicalDeviceCooperativeMatrixLayoutsFeaturesARM" feature="cooperativeMatrixArmLayouts" requires="VK_ARM_cooperative_matrix_layouts" />

@@ -1122,7 +1122,13 @@ visit_intrinsic(nir_intrinsic_instr *instr, struct divergence_state *state)
    case nir_intrinsic_report_ray_intersection:
    case nir_intrinsic_rq_proceed:
    case nir_intrinsic_rq_load:
+   case nir_intrinsic_rq_load_at_level_amdx:
    case nir_intrinsic_load_ray_triangle_vertex_positions:
+   case nir_intrinsic_load_ray_hit_instance_level:
+   case nir_intrinsic_load_ray_instance_custom_index_at_level_amdx:
+   case nir_intrinsic_load_ray_instance_id_at_level_amdx:
+   case nir_intrinsic_load_ray_object_to_world_at_level_amdx:
+   case nir_intrinsic_load_ray_world_to_object_at_level_amdx:
    case nir_intrinsic_cmat_extract:
    case nir_intrinsic_cmat_muladd_amd:
    case nir_intrinsic_cmat_muladd_pan:

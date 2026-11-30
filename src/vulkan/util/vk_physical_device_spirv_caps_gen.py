@@ -85,13 +85,23 @@ def process_enable(enab):
 
 def get_capabilities(doc, beta):
     caps = {}
+    provisional_exts = set()
+    if not beta:
+        for ext in doc.findall('./extensions/extension[@provisional="true"]'):
+            provisional_exts.add(ext.attrib['name'])
 
     for cap in doc.findall('./spirvcapabilities/spirvcapability'):
         name = cap.attrib['name']
         if name in NON_EXISTANT_CAPS:
             continue
 
-        enables = cap.findall('enable')
+        enables = [
+            x for x in cap.findall('enable')
+            if x.attrib.get('extension') not in provisional_exts and
+               x.attrib.get('requires') not in provisional_exts
+        ]
+        if not enables:
+            continue
         lst = caps.setdefault(name, [])
         lst += [process_enable(x) for x in enables]
 

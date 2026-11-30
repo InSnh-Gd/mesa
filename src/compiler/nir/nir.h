@@ -256,7 +256,8 @@ typedef enum {
    nir_ray_query_value_flags,
    nir_ray_query_value_world_ray_direction,
    nir_ray_query_value_world_ray_origin,
-   nir_ray_query_value_intersection_triangle_vertex_positions
+   nir_ray_query_value_intersection_triangle_vertex_positions,
+   nir_ray_query_value_intersection_instance_level,
 } nir_ray_query_value;
 
 /**
@@ -2454,6 +2455,7 @@ nir_intrinsic_is_ray_query(nir_intrinsic_op intrinsic)
    case nir_intrinsic_rq_generate_intersection:
    case nir_intrinsic_rq_initialize:
    case nir_intrinsic_rq_load:
+   case nir_intrinsic_rq_load_at_level_amdx:
    case nir_intrinsic_rq_proceed:
    case nir_intrinsic_rq_terminate:
       return true;

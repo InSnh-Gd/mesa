@@ -767,6 +767,8 @@ intrinsic("rq_generate_intersection", src_comp=[-1, 1])
 intrinsic("rq_confirm_intersection", src_comp=[-1])
 # src[] = { query }
 intrinsic("rq_load", src_comp=[-1], dest_comp=0, indices=[RAY_QUERY_VALUE,COMMITTED,COLUMN])
+# src[] = { query, level }
+intrinsic("rq_load_at_level_amdx", src_comp=[-1, 1], dest_comp=0, indices=[RAY_QUERY_VALUE,COMMITTED,COLUMN])
 
 # Driver independent raytracing helpers
 
@@ -1146,6 +1148,14 @@ system_value("ray_instance_custom_index", 1)
 system_value("shader_record_ptr", 1, bit_sizes=[64])
 system_value("cull_mask", 1)
 system_value("ray_triangle_vertex_positions", 3, indices=[COLUMN])
+system_value("ray_hit_instance_level", 1)
+
+# SPV_AMDX_multi_level_acceleration_structure per-level ray tracing queries
+# src[] = { level }
+intrinsic("load_ray_instance_custom_index_at_level_amdx", src_comp=[1], dest_comp=1, bit_sizes=[32], flags=[CAN_ELIMINATE, CAN_REORDER])
+intrinsic("load_ray_instance_id_at_level_amdx", src_comp=[1], dest_comp=1, bit_sizes=[32], flags=[CAN_ELIMINATE, CAN_REORDER])
+intrinsic("load_ray_object_to_world_at_level_amdx", src_comp=[1], dest_comp=3, bit_sizes=[32], indices=[COLUMN], flags=[CAN_ELIMINATE, CAN_REORDER])
+intrinsic("load_ray_world_to_object_at_level_amdx", src_comp=[1], dest_comp=3, bit_sizes=[32], indices=[COLUMN], flags=[CAN_ELIMINATE, CAN_REORDER])
 
 # Driver-specific viewport scale/offset parameters.
 #
@@ -2261,6 +2271,12 @@ system_value("cull_mask_and_flags_amd", 1)
 #   5. Geometry Id and Flags
 #   6. Hit Kind
 intrinsic("execute_closest_hit_amd", src_comp=[1, 1, 1, 1, 1, 1, 1])
+
+# Multi-level variant appending instance_level and up to 3 level instance addresses:
+#   0..6. same as execute_closest_hit_amd
+#   7. Hit Instance Level (1..3)
+#   8..10. Level 0..2 Instance Addr (64-bit)
+intrinsic("execute_closest_hit_mlas_amd", src_comp=[1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1])
 
 #   0. Ray Tmax
 intrinsic("execute_miss_amd", src_comp=[1])

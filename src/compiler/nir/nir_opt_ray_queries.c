@@ -75,6 +75,7 @@ nir_find_ray_queries_read(struct set *queries,
                   mark_query_read(queries, intrin);
                break;
             case nir_intrinsic_rq_load:
+            case nir_intrinsic_rq_load_at_level_amdx:
                mark_query_read(queries, intrin);
                break;
             default:
@@ -113,7 +114,8 @@ nir_replace_unread_queries_instr(nir_builder *b, nir_instr *instr, void *data)
    if (entry)
       return false;
 
-   if (intrin->intrinsic == nir_intrinsic_rq_load)
+   if (intrin->intrinsic == nir_intrinsic_rq_load ||
+       intrin->intrinsic == nir_intrinsic_rq_load_at_level_amdx)
       assert(list_is_empty(&intrin->def.uses));
 
    nir_instr_remove(instr);

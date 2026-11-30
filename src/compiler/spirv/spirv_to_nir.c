@@ -144,8 +144,10 @@ static const struct spirv_capabilities implemented_capabilities = {
    .QuadControlKHR = true,
    .RayCullMaskKHR = true,
    .RayQueryKHR = true,
+   .RayQueryMultiLevelAccelerationStructureAMDX = true,
    .RayQueryPositionFetchKHR = true,
    .RayTracingKHR = true,
+   .RayTracingMultiLevelAccelerationStructureAMDX = true,
    .RayTracingPositionFetchKHR = true,
    .RayTraversalPrimitiveCullingKHR = true,
    .ReplicatedCompositesEXT = true,
@@ -6068,6 +6070,34 @@ vtn_handle_ray_intrinsic(struct vtn_builder *b, SpvOp opcode,
       break;
    }
 
+   case SpvOpGetInstanceCustomIndexAtLevelAMDX:
+      vtn_push_nir_ssa(b, w[2],
+                       nir_load_ray_instance_custom_index_at_level_amdx(
+                          &b->nb, vtn_get_nir_ssa(b, w[3])));
+      break;
+
+   case SpvOpGetInstanceIdAtLevelAMDX:
+      vtn_push_nir_ssa(b, w[2],
+                       nir_load_ray_instance_id_at_level_amdx(
+                          &b->nb, vtn_get_nir_ssa(b, w[3])));
+      break;
+
+   case SpvOpGetObjectToWorldAtLevelAMDX:
+   case SpvOpGetWorldToObjectAtLevelAMDX: {
+      const struct glsl_type *mat_type =
+         glsl_matrix_type(glsl_get_base_type(glsl_float_type()), 3, 4);
+      struct vtn_ssa_value *ssa = vtn_create_ssa_value(b, mat_type);
+      nir_def *level = vtn_get_nir_ssa(b, w[3]);
+      for (unsigned i = 0; i < 4; i++) {
+         ssa->elems[i]->def =
+            opcode == SpvOpGetObjectToWorldAtLevelAMDX
+               ? nir_load_ray_object_to_world_at_level_amdx(&b->nb, level, .column = i)
+               : nir_load_ray_world_to_object_at_level_amdx(&b->nb, level, .column = i);
+      }
+      vtn_push_ssa_value(b, w[2], ssa);
+      break;
+   }
+
    default:
       vtn_fail_with_opcode("Unhandled opcode", opcode);
    }
@@ -6171,6 +6201,11 @@ spirv_to_nir_type_ray_query_intrinsic(struct vtn_builder *b,
       CASE(IntersectionObjectRayDirectionKHR,                     intersection_object_ray_direction,      glsl_vec_type(3));
       CASE(IntersectionTriangleVertexPositionsKHR,                intersection_triangle_vertex_positions, glsl_array_type(glsl_vec_type(3), 3,
                                                                                                                           glsl_get_explicit_stride(glsl_vec_type(3))));
+      CASE(IntersectionInstanceLevelAMDX,                         intersection_instance_level,            glsl_uint_type());
+      CASE(IntersectionInstanceCustomIndexAtLevelAMDX,            intersection_instance_custom_index,     glsl_int_type());
+      CASE(IntersectionInstanceIdAtLevelAMDX,                     intersection_instance_id,               glsl_int_type());
+      CASE(IntersectionObjectToWorldAtLevelAMDX,                  intersection_object_to_world,           glsl_matrix_type(glsl_get_base_type(glsl_float_type()), 3, 4));
+      CASE(IntersectionWorldToObjectAtLevelAMDX,                  intersection_world_to_object,           glsl_matrix_type(glsl_get_base_type(glsl_float_type()), 3, 4));
 #undef CASE
    default:
       vtn_fail_with_opcode("Unhandled opcode", opcode);
@@ -6180,7 +6215,7 @@ spirv_to_nir_type_ray_query_intrinsic(struct vtn_builder *b,
 static void
 ray_query_load_intrinsic_create(struct vtn_builder *b, SpvOp opcode,
                                 const uint32_t *w, nir_def *src0,
-                                bool committed)
+                                bool committed, nir_def *level)
 {
    struct ray_query_value value =
       spirv_to_nir_type_ray_query_intrinsic(b, opcode);
@@ -6192,13 +6227,21 @@ ray_query_load_intrinsic_create(struct vtn_builder *b, SpvOp opcode,
       struct vtn_ssa_value *ssa = vtn_create_ssa_value(b, value.glsl_type);
       for (unsigned i = 0; i < elems; i++) {
          ssa->elems[i]->def =
-            nir_rq_load(&b->nb,
-                        glsl_get_vector_elements(elem_type),
-                        glsl_get_bit_size(elem_type),
-                        src0,
-                        .ray_query_value = value.nir_value,
-                        .committed = committed,
-                        .column = i);
+            level ? nir_rq_load_at_level_amdx(&b->nb,
+                                              glsl_get_vector_elements(elem_type),
+                                              glsl_get_bit_size(elem_type),
+                                              src0,
+                                              level,
+                                              .ray_query_value = value.nir_value,
+                                              .committed = committed,
+                                              .column = i)
+                  : nir_rq_load(&b->nb,
+                                glsl_get_vector_elements(elem_type),
+                                glsl_get_bit_size(elem_type),
+                                src0,
+                                .ray_query_value = value.nir_value,
+                                .committed = committed,
+                                .column = i);
       }
 
       vtn_push_ssa_value(b, w[2], ssa);
@@ -6206,12 +6249,19 @@ ray_query_load_intrinsic_create(struct vtn_builder *b, SpvOp opcode,
       assert(glsl_type_is_vector_or_scalar(value.glsl_type));
 
       vtn_push_nir_ssa(b, w[2],
-                       nir_rq_load(&b->nb,
-                                   glsl_get_vector_elements(value.glsl_type),
-                                   glsl_get_bit_size(value.glsl_type),
-                                   src0,
-                                   .ray_query_value = value.nir_value,
-                                   .committed = committed));
+                       level ? nir_rq_load_at_level_amdx(&b->nb,
+                                                         glsl_get_vector_elements(value.glsl_type),
+                                                         glsl_get_bit_size(value.glsl_type),
+                                                         src0,
+                                                         level,
+                                                         .ray_query_value = value.nir_value,
+                                                         .committed = committed)
+                             : nir_rq_load(&b->nb,
+                                           glsl_get_vector_elements(value.glsl_type),
+                                           glsl_get_bit_size(value.glsl_type),
+                                           src0,
+                                           .ray_query_value = value.nir_value,
+                                           .committed = committed));
    }
 }
 
@@ -6266,9 +6316,21 @@ vtn_handle_ray_query_intrinsic(struct vtn_builder *b, SpvOp opcode,
    case SpvOpRayQueryGetIntersectionObjectToWorldKHR:
    case SpvOpRayQueryGetIntersectionWorldToObjectKHR:
    case SpvOpRayQueryGetIntersectionTriangleVertexPositionsKHR:
+   case SpvOpRayQueryGetIntersectionInstanceLevelAMDX:
       ray_query_load_intrinsic_create(b, opcode, w,
                                       vtn_ssa_value(b, w[3])->def,
-                                      vtn_constant_uint(b, w[4]));
+                                      vtn_constant_uint(b, w[4]),
+                                      NULL);
+      break;
+
+   case SpvOpRayQueryGetIntersectionInstanceCustomIndexAtLevelAMDX:
+   case SpvOpRayQueryGetIntersectionInstanceIdAtLevelAMDX:
+   case SpvOpRayQueryGetIntersectionObjectToWorldAtLevelAMDX:
+   case SpvOpRayQueryGetIntersectionWorldToObjectAtLevelAMDX:
+      ray_query_load_intrinsic_create(b, opcode, w,
+                                      vtn_ssa_value(b, w[3])->def,
+                                      vtn_constant_uint(b, w[4]),
+                                      vtn_get_nir_ssa(b, w[5]));
       break;
 
    case SpvOpRayQueryGetRayTMinKHR:
@@ -6279,7 +6341,8 @@ vtn_handle_ray_query_intrinsic(struct vtn_builder *b, SpvOp opcode,
       ray_query_load_intrinsic_create(b, opcode, w,
                                       vtn_ssa_value(b, w[3])->def,
                                       /* Committed value is ignored for these */
-                                      false);
+                                      false,
+                                      NULL);
       break;
 
    default:
@@ -6806,6 +6869,10 @@ vtn_handle_body_instruction(struct vtn_builder *b, SpvOp opcode,
    case SpvOpTerminateRayNV:
    case SpvOpExecuteCallableNV:
    case SpvOpExecuteCallableKHR:
+   case SpvOpGetInstanceCustomIndexAtLevelAMDX:
+   case SpvOpGetInstanceIdAtLevelAMDX:
+   case SpvOpGetObjectToWorldAtLevelAMDX:
+   case SpvOpGetWorldToObjectAtLevelAMDX:
       vtn_handle_ray_intrinsic(b, opcode, w, count);
       break;
 
@@ -6833,6 +6900,11 @@ vtn_handle_body_instruction(struct vtn_builder *b, SpvOp opcode,
    case SpvOpRayQueryGetIntersectionObjectToWorldKHR:
    case SpvOpRayQueryGetIntersectionWorldToObjectKHR:
    case SpvOpRayQueryGetIntersectionTriangleVertexPositionsKHR:
+   case SpvOpRayQueryGetIntersectionInstanceLevelAMDX:
+   case SpvOpRayQueryGetIntersectionInstanceCustomIndexAtLevelAMDX:
+   case SpvOpRayQueryGetIntersectionInstanceIdAtLevelAMDX:
+   case SpvOpRayQueryGetIntersectionObjectToWorldAtLevelAMDX:
+   case SpvOpRayQueryGetIntersectionWorldToObjectAtLevelAMDX:
       vtn_handle_ray_query_intrinsic(b, opcode, w, count);
       break;
 

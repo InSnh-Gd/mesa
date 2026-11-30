@@ -790,6 +790,7 @@ gather_intrinsic_info(nir_intrinsic_instr *instr, nir_shader *shader)
    case nir_intrinsic_load_gs_header_ir3:
    case nir_intrinsic_load_tcs_header_ir3:
    case nir_intrinsic_load_ray_triangle_vertex_positions:
+   case nir_intrinsic_load_ray_hit_instance_level:
    case nir_intrinsic_load_layer_id:
    case nir_intrinsic_load_color0_amd:
    case nir_intrinsic_load_color1_amd:
