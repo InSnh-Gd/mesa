@@ -11,6 +11,7 @@
 #define MESA_RADV_NIR_RT_STAGE_COMMON_H
 
 #include "nir/radv_nir.h"
+#include "nir/radv_nir_rt_common.h"
 #include "ac_nir.h"
 #include "radv_pipeline_cache.h"
 #include "radv_pipeline_rt.h"
@@ -146,6 +147,10 @@ struct radv_nir_rt_traversal_result {
    nir_variable *instance_addr;
    nir_variable *hit_kind;
 
+   /* Multi-level acceleration structure hit chain (NULL unless allow_multi_level is true). */
+   nir_variable *instance_level;
+   nir_variable *level_instance_addr[RADV_RT_MLAS_MAX_LEVELS];
+
    /* barycentrics are a bit special, because they're hit attributes (specifically, the first two hit attributes in
     * attribute storage) under the hood.
     * They're not considered in the init_traversal_result/copy_traversal_result helpers and need manual initialization
@@ -160,6 +165,6 @@ struct radv_nir_rt_traversal_result radv_build_traversal(const struct radv_compi
                                                          struct radv_ray_tracing_stage_info *info);
 
 void radv_build_rt_prolog(const struct radv_compiler_info *compiler_info, struct radv_shader_stage *stage,
-                          bool uses_descriptor_heap, struct radv_shader_debug_info *debug);
+                          bool uses_descriptor_heap, bool allow_multi_level, struct radv_shader_debug_info *debug);
 
 #endif // MESA_RADV_NIR_RT_STAGE_COMMON_H

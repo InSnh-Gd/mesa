@@ -145,6 +145,7 @@ static const struct debug_control radv_perftest_options[] = {
    {"rtcps", RADV_PERFTEST_RT_CPS},
    {"lowlatencydec", RADV_PERFTEST_LOWLATENCYDEC},
    {"lowlatencyenc", RADV_PERFTEST_LOWLATENCYENC},
+   {"mlas", RADV_PERFTEST_MLAS},
    {NULL, 0},
 };
 
@@ -359,6 +360,8 @@ radv_CreateInstance(const VkInstanceCreateInfo *pCreateInfo, const VkAllocationC
 
    parse_debug_bitset(os_get_option("RADV_DEBUG"), radv_debug_options, instance->debug_flags);
    instance->perftest_flags = parse_debug_string(os_get_option("RADV_PERFTEST"), radv_perftest_options);
+   if (debug_get_bool_option("GARNET_RT_MLAS", false))
+      instance->perftest_flags |= RADV_PERFTEST_MLAS;
    instance->experimental_flags = parse_debug_string(os_get_option("RADV_EXPERIMENTAL"), radv_experimental_options);
    instance->trap_excp_flags = parse_debug_string(os_get_option("RADV_TRAP_HANDLER_EXCP"), radv_trap_excp_options);
    instance->profile_pstate = radv_parse_pstate(debug_get_option("RADV_PROFILE_PSTATE", "peak"));
