@@ -98,7 +98,10 @@ struct radv_shader_stage_key {
    /* Whether the shader can be bound by an indirect execution set (DGC). */
    uint8_t indirect_bindable : 1;
 
-   uint32_t reserved : 13;
+   /* Whether ray tracing / ray query allows multi-level acceleration structures. */
+   uint8_t rt_allow_multi_level : 1;
+
+   uint32_t reserved : 12;
 };
 
 struct radv_ps_epilog_key {

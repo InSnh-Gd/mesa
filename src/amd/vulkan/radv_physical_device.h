@@ -278,6 +278,8 @@ bool radv_emulate_rt(const struct radv_physical_device *pdev);
 
 bool radv_use_bvh8(const struct radv_physical_device *pdev);
 
+bool radv_mlas_enabled(const struct radv_physical_device *pdev);
+
 bool radv_is_dcc_disabled(const struct radv_physical_device *pdev);
 
 VkResult create_drm_physical_device(struct vk_instance *vk_instance, struct _drmDevice *device,

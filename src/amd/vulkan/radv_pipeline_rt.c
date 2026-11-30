@@ -10,6 +10,7 @@
 #include "ac_shader_util.h"
 
 #include "nir/radv_nir.h"
+#include "nir/radv_nir_rt_common.h"
 #include "nir/radv_nir_rt_stage_cps.h"
 #include "nir/radv_nir_rt_stage_functions.h"
 #include "nir/radv_nir_rt_stage_monolithic.h"
@@ -764,8 +765,11 @@ radv_rt_compile_shaders(struct radv_device *device, struct vk_pipeline_cache *ca
          raygen_imported |= rt_stages[i].stage == MESA_SHADER_RAYGEN;
    }
 
+   const bool allow_multi_level =
+      radv_rt_allow_multi_level(&device->compiler_info, pipeline->base.base.create_flags);
    enum radv_rt_lowering_mode recursive_lowering_mode =
-      device->compiler_info.key.rt_cps ? RADV_RT_LOWERING_MODE_CPS : RADV_RT_LOWERING_MODE_FUNCTION_CALLS;
+      (device->compiler_info.key.rt_cps && !allow_multi_level) ? RADV_RT_LOWERING_MODE_CPS
+                                                               : RADV_RT_LOWERING_MODE_FUNCTION_CALLS;
 
    enum radv_rt_lowering_mode raygen_lowering_mode;
    if (can_use_monolithic)
@@ -1092,12 +1096,14 @@ static void
 compile_rt_prolog(struct radv_device *device, struct radv_ray_tracing_pipeline *pipeline)
 {
    const bool uses_descriptor_heap = pipeline->base.base.create_flags & VK_PIPELINE_CREATE_2_DESCRIPTOR_HEAP_BIT_EXT;
+   const bool allow_multi_level =
+      radv_rt_allow_multi_level(&device->compiler_info, pipeline->base.base.create_flags);
    const struct radv_physical_device *pdev = radv_device_physical(device);
    uint32_t push_constant_size = 0;
 
    struct radv_shader_stage prolog_stage = {0};
    struct radv_shader_debug_info debug = {0};
-   radv_build_rt_prolog(&device->compiler_info, &prolog_stage, uses_descriptor_heap, &debug);
+   radv_build_rt_prolog(&device->compiler_info, &prolog_stage, uses_descriptor_heap, allow_multi_level, &debug);
    prolog_stage.nir->options = &device->compiler_info.nir_options[MESA_SHADER_COMPUTE];
    radv_optimize_nir(prolog_stage.nir, false);
    radv_postprocess_nir(&device->compiler_info, NULL, &prolog_stage);
@@ -1200,7 +1206,11 @@ radv_ray_tracing_pipeline_hash(const struct radv_device *device, const VkRayTrac
        VK_PIPELINE_CREATE_2_RAY_TRACING_NO_NULL_ANY_HIT_SHADERS_BIT_KHR |
        VK_PIPELINE_CREATE_2_RAY_TRACING_NO_NULL_CLOSEST_HIT_SHADERS_BIT_KHR |
        VK_PIPELINE_CREATE_2_RAY_TRACING_NO_NULL_MISS_SHADERS_BIT_KHR |
-       VK_PIPELINE_CREATE_2_RAY_TRACING_NO_NULL_INTERSECTION_SHADERS_BIT_KHR | VK_PIPELINE_CREATE_2_LIBRARY_BIT_KHR);
+       VK_PIPELINE_CREATE_2_RAY_TRACING_NO_NULL_INTERSECTION_SHADERS_BIT_KHR |
+#ifdef VK_ENABLE_BETA_EXTENSIONS
+       VK_PIPELINE_CREATE_2_RAY_TRACING_ALLOW_MULTI_LEVEL_ACCELERATION_STRUCTURES_BIT_AMDX |
+#endif
+       VK_PIPELINE_CREATE_2_LIBRARY_BIT_KHR);
    _mesa_blake3_update(&ctx, &pipeline_flags, sizeof(pipeline_flags));
 
    _mesa_blake3_final(&ctx, hash);

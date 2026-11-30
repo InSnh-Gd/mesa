@@ -44,6 +44,15 @@ struct traversal_vars {
    nir_variable *instance_top_node;
    nir_variable *instance_bottom_node;
    nir_variable *second_iteration;
+
+   /* Multi-level acceleration structure traversal stack (NULL unless allow_multi_level is true). */
+   nir_variable *instance_level;
+   nir_variable *level_top_stack[RADV_RT_MLAS_MAX_LEVELS];
+   nir_variable *level_bvh_base[RADV_RT_MLAS_MAX_LEVELS];
+   nir_variable *level_origin[RADV_RT_MLAS_MAX_LEVELS];
+   nir_variable *level_dir[RADV_RT_MLAS_MAX_LEVELS];
+   nir_variable *level_instance_top_node[RADV_RT_MLAS_MAX_LEVELS];
+   nir_variable *level_instance_addr[RADV_RT_MLAS_MAX_LEVELS];
 };
 
 struct anyhit_shader_vars {
@@ -84,7 +93,7 @@ struct traversal_data {
 };
 
 static void
-init_traversal_result(nir_shader *shader, struct radv_nir_rt_traversal_result *result)
+init_traversal_result(nir_shader *shader, struct radv_nir_rt_traversal_result *result, bool allow_multi_level)
 {
    result->sbt_index = nir_variable_create(shader, nir_var_shader_temp, glsl_uint_type(), "traversal_sbt_index");
    result->tmax = nir_variable_create(shader, nir_var_shader_temp, glsl_float_type(), "traversal_tmax");
@@ -97,6 +106,18 @@ init_traversal_result(nir_shader *shader, struct radv_nir_rt_traversal_result *r
    result->instance_addr =
       nir_variable_create(shader, nir_var_shader_temp, glsl_uint64_t_type(), "traversal_instance_addr");
    result->hit_kind = nir_variable_create(shader, nir_var_shader_temp, glsl_uint_type(), "traversal_hit_kind");
+
+   if (allow_multi_level) {
+      result->instance_level =
+         nir_variable_create(shader, nir_var_shader_temp, glsl_uint_type(), "traversal_instance_level");
+      for (unsigned i = 0; i < RADV_RT_MLAS_MAX_LEVELS; ++i)
+         result->level_instance_addr[i] =
+            nir_variable_create(shader, nir_var_shader_temp, glsl_uint64_t_type(), "traversal_level_instance_addr");
+   } else {
+      result->instance_level = NULL;
+      for (unsigned i = 0; i < RADV_RT_MLAS_MAX_LEVELS; ++i)
+         result->level_instance_addr[i] = NULL;
+   }
 
    result->barycentrics = NULL;
 }
@@ -113,6 +134,11 @@ copy_traversal_result(nir_builder *b, struct radv_nir_rt_traversal_result *dst,
    nir_store_var(b, dst->geometry_id_and_flags, nir_load_var(b, src->geometry_id_and_flags), 0x1);
    nir_store_var(b, dst->instance_addr, nir_load_var(b, src->instance_addr), 0x1);
    nir_store_var(b, dst->hit_kind, nir_load_var(b, src->hit_kind), 0x1);
+   if (dst->instance_level) {
+      nir_store_var(b, dst->instance_level, nir_load_var(b, src->instance_level), 0x1);
+      for (unsigned i = 0; i < RADV_RT_MLAS_MAX_LEVELS; ++i)
+         nir_store_var(b, dst->level_instance_addr[i], nir_load_var(b, src->level_instance_addr[i]), 0x1);
+   }
 }
 
 static void
@@ -127,12 +153,17 @@ map_traversal_result(struct hash_table *var_remap, const struct radv_nir_rt_trav
    _mesa_hash_table_insert(var_remap, src->geometry_id_and_flags, dst->geometry_id_and_flags);
    _mesa_hash_table_insert(var_remap, src->instance_addr, dst->instance_addr);
    _mesa_hash_table_insert(var_remap, src->hit_kind, dst->hit_kind);
+   if (dst->instance_level) {
+      _mesa_hash_table_insert(var_remap, src->instance_level, dst->instance_level);
+      for (unsigned i = 0; i < RADV_RT_MLAS_MAX_LEVELS; ++i)
+         _mesa_hash_table_insert(var_remap, src->level_instance_addr[i], dst->level_instance_addr[i]);
+   }
 }
 
 static void
-init_traversal_vars(nir_shader *shader, struct traversal_vars *vars)
+init_traversal_vars(nir_shader *shader, struct traversal_vars *vars, bool allow_multi_level)
 {
-   init_traversal_result(shader, &vars->result);
+   init_traversal_result(shader, &vars->result, allow_multi_level);
 
    vars->ahit_isec_count = NULL;
 
@@ -156,6 +187,34 @@ init_traversal_vars(nir_shader *shader, struct traversal_vars *vars)
    vars->instance_bottom_node =
       nir_variable_create(shader, nir_var_shader_temp, glsl_uint_type(), "instance_bottom_node");
    vars->second_iteration = nir_variable_create(shader, nir_var_shader_temp, glsl_bool_type(), "second_iteration");
+
+   if (allow_multi_level) {
+      vars->instance_level =
+         nir_variable_create(shader, nir_var_shader_temp, glsl_uint_type(), "traversal_instance_level");
+      for (unsigned i = 0; i < RADV_RT_MLAS_MAX_LEVELS; ++i) {
+         vars->level_top_stack[i] =
+            nir_variable_create(shader, nir_var_shader_temp, glsl_uint_type(), "traversal_level_top_stack");
+         vars->level_bvh_base[i] =
+            nir_variable_create(shader, nir_var_shader_temp, glsl_uint64_t_type(), "traversal_level_bvh_base");
+         vars->level_origin[i] =
+            nir_variable_create(shader, nir_var_shader_temp, vec3_type, "traversal_level_origin");
+         vars->level_dir[i] = nir_variable_create(shader, nir_var_shader_temp, vec3_type, "traversal_level_dir");
+         vars->level_instance_top_node[i] =
+            nir_variable_create(shader, nir_var_shader_temp, glsl_uint_type(), "traversal_level_instance_top_node");
+         vars->level_instance_addr[i] =
+            nir_variable_create(shader, nir_var_shader_temp, glsl_uint64_t_type(), "traversal_level_instance_addr");
+      }
+   } else {
+      vars->instance_level = NULL;
+      for (unsigned i = 0; i < RADV_RT_MLAS_MAX_LEVELS; ++i) {
+         vars->level_top_stack[i] = NULL;
+         vars->level_bvh_base[i] = NULL;
+         vars->level_origin[i] = NULL;
+         vars->level_dir[i] = NULL;
+         vars->level_instance_top_node[i] = NULL;
+         vars->level_instance_addr[i] = NULL;
+      }
+   }
 }
 
 /* Maps traversal state variables from one traversal_vars to another.
@@ -183,6 +242,17 @@ map_traversal_vars(struct hash_table *var_remap, const struct traversal_vars *sr
    _mesa_hash_table_insert(var_remap, src->instance_top_node, dst->instance_top_node);
    _mesa_hash_table_insert(var_remap, src->instance_bottom_node, dst->instance_bottom_node);
    _mesa_hash_table_insert(var_remap, src->second_iteration, dst->second_iteration);
+   if (dst->instance_level) {
+      _mesa_hash_table_insert(var_remap, src->instance_level, dst->instance_level);
+      for (unsigned i = 0; i < RADV_RT_MLAS_MAX_LEVELS; ++i) {
+         _mesa_hash_table_insert(var_remap, src->level_top_stack[i], dst->level_top_stack[i]);
+         _mesa_hash_table_insert(var_remap, src->level_bvh_base[i], dst->level_bvh_base[i]);
+         _mesa_hash_table_insert(var_remap, src->level_origin[i], dst->level_origin[i]);
+         _mesa_hash_table_insert(var_remap, src->level_dir[i], dst->level_dir[i]);
+         _mesa_hash_table_insert(var_remap, src->level_instance_top_node[i], dst->level_instance_top_node[i]);
+         _mesa_hash_table_insert(var_remap, src->level_instance_addr[i], dst->level_instance_addr[i]);
+      }
+   }
 }
 
 static void
@@ -275,9 +345,17 @@ lower_ahit_isec_intrinsics(nir_builder *b, nir_intrinsic_instr *intr, void *_par
    }
    case nir_intrinsic_load_ray_world_to_object: {
       unsigned c = nir_intrinsic_column(intr);
-      nir_def *instance_node_addr = nir_load_var(b, params->candidate->instance_addr);
       nir_def *wto_matrix[3];
-      radv_load_wto_matrix(compiler_info, b, instance_node_addr, wto_matrix);
+      if (params->candidate->instance_level) {
+         nir_def *addrs[RADV_RT_MLAS_MAX_LEVELS];
+         for (unsigned i = 0; i < RADV_RT_MLAS_MAX_LEVELS; ++i)
+            addrs[i] = nir_load_var(b, params->candidate->level_instance_addr[i]);
+         radv_load_composite_wto_matrix(compiler_info, b, nir_load_var(b, params->candidate->instance_level), addrs,
+                                        wto_matrix);
+      } else {
+         nir_def *instance_node_addr = nir_load_var(b, params->candidate->instance_addr);
+         radv_load_wto_matrix(compiler_info, b, instance_node_addr, wto_matrix);
+      }
 
       nir_def *vals[3];
       for (unsigned i = 0; i < 3; ++i)
@@ -289,9 +367,73 @@ lower_ahit_isec_intrinsics(nir_builder *b, nir_intrinsic_instr *intr, void *_par
    case nir_intrinsic_load_ray_object_to_world: {
       unsigned c = nir_intrinsic_column(intr);
       nir_def *otw_matrix[3];
-      radv_load_otw_matrix(compiler_info, b, nir_load_var(b, params->candidate->instance_addr), otw_matrix);
+      if (params->candidate->instance_level) {
+         nir_def *addrs[RADV_RT_MLAS_MAX_LEVELS];
+         for (unsigned i = 0; i < RADV_RT_MLAS_MAX_LEVELS; ++i)
+            addrs[i] = nir_load_var(b, params->candidate->level_instance_addr[i]);
+         radv_load_composite_otw_matrix(compiler_info, b, nir_load_var(b, params->candidate->instance_level), addrs,
+                                        otw_matrix);
+      } else {
+         radv_load_otw_matrix(compiler_info, b, nir_load_var(b, params->candidate->instance_addr), otw_matrix);
+      }
       ret = nir_vec3(b, nir_channel(b, otw_matrix[0], c), nir_channel(b, otw_matrix[1], c),
                      nir_channel(b, otw_matrix[2], c));
+      break;
+   }
+   case nir_intrinsic_load_ray_hit_instance_level: {
+      ret = params->candidate->instance_level ? nir_load_var(b, params->candidate->instance_level) : nir_imm_int(b, 1);
+      break;
+   }
+   case nir_intrinsic_load_ray_instance_custom_index_at_level_amdx: {
+      nir_def *addr = nir_load_var(b, params->candidate->instance_addr);
+      if (params->candidate->instance_level) {
+         nir_def *addrs[RADV_RT_MLAS_MAX_LEVELS];
+         for (unsigned i = 0; i < RADV_RT_MLAS_MAX_LEVELS; ++i)
+            addrs[i] = nir_load_var(b, params->candidate->level_instance_addr[i]);
+         addr = radv_select_instance_addr_at_level(b, intr->src[0].ssa, addrs);
+      }
+      ret = radv_load_custom_instance(compiler_info, b, addr);
+      break;
+   }
+   case nir_intrinsic_load_ray_instance_id_at_level_amdx: {
+      nir_def *addr = nir_load_var(b, params->candidate->instance_addr);
+      if (params->candidate->instance_level) {
+         nir_def *addrs[RADV_RT_MLAS_MAX_LEVELS];
+         for (unsigned i = 0; i < RADV_RT_MLAS_MAX_LEVELS; ++i)
+            addrs[i] = nir_load_var(b, params->candidate->level_instance_addr[i]);
+         addr = radv_select_instance_addr_at_level(b, intr->src[0].ssa, addrs);
+      }
+      ret = radv_load_instance_id(compiler_info, b, addr);
+      break;
+   }
+   case nir_intrinsic_load_ray_object_to_world_at_level_amdx: {
+      unsigned c = nir_intrinsic_column(intr);
+      nir_def *addr = nir_load_var(b, params->candidate->instance_addr);
+      if (params->candidate->instance_level) {
+         nir_def *addrs[RADV_RT_MLAS_MAX_LEVELS];
+         for (unsigned i = 0; i < RADV_RT_MLAS_MAX_LEVELS; ++i)
+            addrs[i] = nir_load_var(b, params->candidate->level_instance_addr[i]);
+         addr = radv_select_instance_addr_at_level(b, intr->src[0].ssa, addrs);
+      }
+      nir_def *otw_matrix[3];
+      radv_load_otw_matrix(compiler_info, b, addr, otw_matrix);
+      ret = nir_vec3(b, nir_channel(b, otw_matrix[0], c), nir_channel(b, otw_matrix[1], c),
+                     nir_channel(b, otw_matrix[2], c));
+      break;
+   }
+   case nir_intrinsic_load_ray_world_to_object_at_level_amdx: {
+      unsigned c = nir_intrinsic_column(intr);
+      nir_def *addr = nir_load_var(b, params->candidate->instance_addr);
+      if (params->candidate->instance_level) {
+         nir_def *addrs[RADV_RT_MLAS_MAX_LEVELS];
+         for (unsigned i = 0; i < RADV_RT_MLAS_MAX_LEVELS; ++i)
+            addrs[i] = nir_load_var(b, params->candidate->level_instance_addr[i]);
+         addr = radv_select_instance_addr_at_level(b, intr->src[0].ssa, addrs);
+      }
+      nir_def *wto_matrix[3];
+      radv_load_wto_matrix(compiler_info, b, addr, wto_matrix);
+      ret = nir_vec3(b, nir_channel(b, wto_matrix[0], c), nir_channel(b, wto_matrix[1], c),
+                     nir_channel(b, wto_matrix[2], c));
       break;
    }
    case nir_intrinsic_ignore_ray_intersection: {
@@ -373,14 +515,15 @@ insert_inlined_shader(nir_builder *b, struct traversal_inlining_params *params, 
       .compiler_info = params->compiler_info,
    };
 
+   const bool allow_multi_level = params->candidate->instance_level != NULL;
    struct traversal_vars src_trav_vars;
    struct radv_nir_rt_traversal_result src_candidate;
    struct anyhit_shader_vars src_anyhit_vars;
 
-   init_traversal_vars(shader, &src_trav_vars);
+   init_traversal_vars(shader, &src_trav_vars, allow_multi_level);
    map_traversal_vars(var_remap, &src_trav_vars, params->trav_vars);
    src_params.trav_vars = &src_trav_vars;
-   init_traversal_result(shader, &src_candidate);
+   init_traversal_result(shader, &src_candidate, allow_multi_level);
    map_traversal_result(var_remap, &src_candidate, params->candidate);
    src_params.candidate = &src_candidate;
    init_anyhit_vars(shader, &src_anyhit_vars);
@@ -890,8 +1033,9 @@ handle_candidate_triangle(nir_builder *b, struct radv_triangle_intersection *int
    /* Barycentrics are in hit attribute storage - they need special backup handling */
    nir_def *prev_barycentrics = nir_load_var(b, data->trav_vars.result.barycentrics);
 
+   const bool allow_multi_level = data->trav_vars.instance_level != NULL;
    struct radv_nir_rt_traversal_result candidate_result;
-   init_traversal_result(b->shader, &candidate_result);
+   init_traversal_result(b->shader, &candidate_result, allow_multi_level);
 
    candidate_result.barycentrics = data->trav_vars.result.barycentrics;
 
@@ -904,6 +1048,12 @@ handle_candidate_triangle(nir_builder *b, struct radv_triangle_intersection *int
    nir_store_var(b, candidate_result.instance_addr, nir_load_var(b, data->trav_vars.instance_addr), 0x1);
    nir_store_var(b, candidate_result.hit_kind, hit_kind, 0x1);
    nir_store_var(b, candidate_result.sbt_index, sbt_idx, 0x1);
+   if (allow_multi_level) {
+      nir_store_var(b, candidate_result.instance_level, nir_load_var(b, data->trav_vars.instance_level), 0x1);
+      for (unsigned i = 0; i < RADV_RT_MLAS_MAX_LEVELS; ++i)
+         nir_store_var(b, candidate_result.level_instance_addr[i],
+                       nir_load_var(b, data->trav_vars.level_instance_addr[i]), 0x1);
+   }
 
    struct anyhit_shader_vars ahit_vars;
    init_anyhit_vars(b->shader, &ahit_vars);
@@ -964,7 +1114,8 @@ handle_candidate_triangle(nir_builder *b, struct radv_triangle_intersection *int
             if (i < 2)
                nir_store_var(b, hit_attrib_vars[i], nir_channel(b, intersection->barycentrics, i), 0x1);
          }
-         unsigned param_count = AHIT_ISEC_ARG_HIT_ATTRIB_PAYLOAD_BASE + hit_attrib_param_count + payload_param_count;
+         unsigned param_count = AHIT_ISEC_ARG_HIT_ATTRIB_PAYLOAD_BASE + hit_attrib_param_count + payload_param_count +
+                                (allow_multi_level ? 1 + RADV_RT_MLAS_MAX_LEVELS : 0);
          nir_def **params = rzalloc_array_size(b->shader, sizeof(nir_def *), param_count);
          params[RT_ARG_LAUNCH_ID] = nir_load_ray_launch_id(b);
          params[RT_ARG_LAUNCH_SIZE] = nir_load_ray_launch_size(b);
@@ -1003,6 +1154,12 @@ handle_candidate_triangle(nir_builder *b, struct radv_triangle_intersection *int
             params[param_idx] = nir_instr_def(&nir_build_deref_cast(b, nir_load_ray_payload_ptr_amd(b, 32, .base = i),
                                                                     nir_var_shader_call_data_in, glsl_uint_type(), 4)
                                                   ->instr);
+         }
+         if (allow_multi_level) {
+            unsigned mlas_base = AHIT_ISEC_ARG_HIT_ATTRIB_PAYLOAD_BASE + hit_attrib_param_count + payload_param_count;
+            params[mlas_base] = nir_load_var(b, candidate_result.instance_level);
+            for (unsigned i = 0; i < RADV_RT_MLAS_MAX_LEVELS; ++i)
+               params[mlas_base + 1 + i] = nir_load_var(b, candidate_result.level_instance_addr[i]);
          }
          nir_build_indirect_call(b, data->ahit_isec_func, sbt_data.shader_addr, param_count, params);
 
@@ -1047,10 +1204,11 @@ handle_candidate_aabb(nir_builder *b, struct radv_leaf_intersection *intersectio
                         nir_iand_imm(b, nir_load_var(b, data->trav_vars.sbt_offset_and_flags), 0xffffff)),
                nir_imul(b, data->params->sbt_stride, geometry_id));
 
+   const bool allow_multi_level = data->trav_vars.instance_level != NULL;
    struct radv_nir_rt_traversal_result candidate_result;
    struct anyhit_shader_vars ahit_vars;
 
-   init_traversal_result(b->shader, &candidate_result);
+   init_traversal_result(b->shader, &candidate_result, allow_multi_level);
    init_anyhit_vars(b->shader, &ahit_vars);
 
    /* For AABBs the intersection shader writes the hit kind, and only does it if it is the
@@ -1064,6 +1222,12 @@ handle_candidate_aabb(nir_builder *b, struct radv_leaf_intersection *intersectio
    nir_store_var(b, candidate_result.tmax, nir_load_var(b, data->trav_vars.result.tmax), 0x1);
    nir_store_var(b, candidate_result.instance_addr, nir_load_var(b, data->trav_vars.instance_addr), 0x1);
    nir_store_var(b, candidate_result.sbt_index, sbt_idx, 0x1);
+   if (allow_multi_level) {
+      nir_store_var(b, candidate_result.instance_level, nir_load_var(b, data->trav_vars.instance_level), 0x1);
+      for (unsigned i = 0; i < RADV_RT_MLAS_MAX_LEVELS; ++i)
+         nir_store_var(b, candidate_result.level_instance_addr[i],
+                       nir_load_var(b, data->trav_vars.level_instance_addr[i]), 0x1);
+   }
    nir_store_var(b, ahit_vars.ahit_accept, nir_imm_false(b), 0x1);
    nir_store_var(b, ahit_vars.ahit_terminate, nir_imm_false(b), 0x1);
    nir_store_var(b, ahit_vars.origin, data->params->origin, 0x7);
@@ -1131,7 +1295,8 @@ handle_candidate_aabb(nir_builder *b, struct radv_leaf_intersection *intersectio
          nir_push_if(b, nir_ine_imm(b, sbt_data.shader_addr, 0));
       }
 
-      unsigned param_count = AHIT_ISEC_ARG_HIT_ATTRIB_PAYLOAD_BASE + hit_attrib_param_count + payload_param_count;
+      unsigned param_count = AHIT_ISEC_ARG_HIT_ATTRIB_PAYLOAD_BASE + hit_attrib_param_count + payload_param_count +
+                             (allow_multi_level ? 1 + RADV_RT_MLAS_MAX_LEVELS : 0);
       nir_def **params = rzalloc_array_size(b->shader, sizeof(nir_def *), param_count);
       params[RT_ARG_LAUNCH_ID] = nir_load_ray_launch_id(b);
       params[RT_ARG_LAUNCH_SIZE] = nir_load_ray_launch_size(b);
@@ -1171,6 +1336,12 @@ handle_candidate_aabb(nir_builder *b, struct radv_leaf_intersection *intersectio
                                                                  nir_var_shader_call_data_in, glsl_uint_type(), 4)
                                                ->instr);
       }
+      if (allow_multi_level) {
+         unsigned mlas_base = AHIT_ISEC_ARG_HIT_ATTRIB_PAYLOAD_BASE + hit_attrib_param_count + payload_param_count;
+         params[mlas_base] = nir_load_var(b, candidate_result.instance_level);
+         for (unsigned i = 0; i < RADV_RT_MLAS_MAX_LEVELS; ++i)
+            params[mlas_base + 1 + i] = nir_load_var(b, candidate_result.level_instance_addr[i]);
+      }
       nir_build_indirect_call(b, data->ahit_isec_func, sbt_data.shader_addr, param_count, params);
       nir_pop_if(b, NULL);
 
@@ -1205,6 +1376,8 @@ radv_build_traversal(const struct radv_compiler_info *compiler_info, struct radv
                      struct radv_ray_tracing_stage_info *info)
 {
    const bool uses_descriptor_heap = pipeline->base.base.create_flags & VK_PIPELINE_CREATE_2_DESCRIPTOR_HEAP_BIT_EXT;
+   const bool allow_multi_level = radv_rt_allow_multi_level(compiler_info, pipeline->base.base.create_flags);
+   const bool use_bvh_stack_rtn = radv_use_bvh_stack_rtn(compiler_info) && !allow_multi_level;
    nir_variable *barycentrics =
       nir_variable_create(b->shader, nir_var_ray_hit_attrib, glsl_vector_type(GLSL_TYPE_FLOAT, 2), "barycentrics");
    barycentrics->data.driver_location = 0;
@@ -1214,13 +1387,13 @@ radv_build_traversal(const struct radv_compiler_info *compiler_info, struct radv
       .params = params,
       .pipeline = pipeline,
    };
-   init_traversal_vars(b->shader, &data.trav_vars);
+   init_traversal_vars(b->shader, &data.trav_vars, allow_multi_level);
    data.trav_vars.result.barycentrics = barycentrics;
 
    if (!params->preprocess_ahit_isec) {
       nir_function *ahit_isec_func = nir_function_create(b->shader, "ahit_isec_func");
       radv_nir_init_rt_function_params(ahit_isec_func, MESA_SHADER_ANY_HIT, params->payload_size,
-                                       params->hit_attrib_size, uses_descriptor_heap);
+                                       params->hit_attrib_size, uses_descriptor_heap, allow_multi_level);
       data.ahit_isec_func = ahit_isec_func;
    }
 
@@ -1242,6 +1415,17 @@ radv_build_traversal(const struct radv_compiler_info *compiler_info, struct radv
       .instance_addr = nir_build_deref_var(b, data.trav_vars.instance_addr),
       .sbt_offset_and_flags = nir_build_deref_var(b, data.trav_vars.sbt_offset_and_flags),
    };
+   if (allow_multi_level) {
+      trav_vars_args.instance_level = nir_build_deref_var(b, data.trav_vars.instance_level);
+      for (unsigned i = 0; i < RADV_RT_MLAS_MAX_LEVELS; ++i) {
+         trav_vars_args.level_top_stack[i] = nir_build_deref_var(b, data.trav_vars.level_top_stack[i]);
+         trav_vars_args.level_bvh_base[i] = nir_build_deref_var(b, data.trav_vars.level_bvh_base[i]);
+         trav_vars_args.level_origin[i] = nir_build_deref_var(b, data.trav_vars.level_origin[i]);
+         trav_vars_args.level_dir[i] = nir_build_deref_var(b, data.trav_vars.level_dir[i]);
+         trav_vars_args.level_instance_top_node[i] = nir_build_deref_var(b, data.trav_vars.level_instance_top_node[i]);
+         trav_vars_args.level_instance_addr[i] = nir_build_deref_var(b, data.trav_vars.level_instance_addr[i]);
+      }
+   }
 
    nir_def *zero = nir_imm_int(b, 0);
    nir_def *bvh_offset;
@@ -1254,10 +1438,8 @@ radv_build_traversal(const struct radv_compiler_info *compiler_info, struct radv
    }
    nir_push_else(b, NULL);
    {
-      nir_store_var(
-         b, data.trav_vars.current_node,
-         nir_imm_int(b, radv_use_bvh_stack_rtn(compiler_info) ? RADV_BVH_STACK_TERMINAL_NODE : RADV_BVH_INVALID_NODE),
-         0x1);
+      nir_store_var(b, data.trav_vars.current_node,
+                    nir_imm_int(b, use_bvh_stack_rtn ? RADV_BVH_STACK_TERMINAL_NODE : RADV_BVH_INVALID_NODE), 0x1);
    }
    nir_pop_if(b, NULL);
    bvh_offset = nir_if_phi(b, bvh_offset, zero);
@@ -1268,7 +1450,7 @@ radv_build_traversal(const struct radv_compiler_info *compiler_info, struct radv
    nir_def *stack_idx = nir_load_subgroup_invocation(b);
    uint32_t stack_stride;
 
-   if (radv_use_bvh_stack_rtn(compiler_info)) {
+   if (use_bvh_stack_rtn) {
       stack_idx = radv_build_bvh_stack_rtn_addr(b, stack_idx, compiler_info, compiler_info->key.rt_wave_size, 0,
                                                 MAX_STACK_ENTRY_COUNT);
       stack_stride = 1;
@@ -1297,6 +1479,19 @@ radv_build_traversal(const struct radv_compiler_info *compiler_info, struct radv
    nir_store_var(b, data.trav_vars.second_iteration, nir_imm_false(b), 0x1);
 
    nir_store_var(b, data.trav_vars.top_stack, nir_imm_int(b, -1), 1);
+   if (allow_multi_level) {
+      nir_store_var(b, data.trav_vars.instance_level, nir_imm_int(b, 0), 0x1);
+      nir_store_var(b, data.trav_vars.result.instance_level, nir_imm_int(b, 0), 0x1);
+      for (unsigned i = 0; i < RADV_RT_MLAS_MAX_LEVELS; ++i) {
+         nir_store_var(b, data.trav_vars.level_top_stack[i], nir_imm_int(b, -1), 0x1);
+         nir_store_var(b, data.trav_vars.level_bvh_base[i], root_bvh_base, 0x1);
+         nir_store_var(b, data.trav_vars.level_origin[i], params->origin, 0x7);
+         nir_store_var(b, data.trav_vars.level_dir[i], params->direction, 0x7);
+         nir_store_var(b, data.trav_vars.level_instance_top_node[i], nir_imm_int(b, RADV_BVH_INVALID_NODE), 0x1);
+         nir_store_var(b, data.trav_vars.level_instance_addr[i], nir_imm_int64(b, 0), 0x1);
+         nir_store_var(b, data.trav_vars.result.level_instance_addr[i], nir_imm_int64(b, 0), 0x1);
+      }
+   }
 
    nir_variable *iteration_instance_count = NULL;
    if (compiler_info->rra_trace->ray_history_addr) {
@@ -1334,7 +1529,8 @@ radv_build_traversal(const struct radv_compiler_info *compiler_info, struct radv
       .triangle_cb = (pipeline->base.base.create_flags & VK_PIPELINE_CREATE_2_RAY_TRACING_SKIP_TRIANGLES_BIT_KHR)
                         ? NULL
                         : handle_candidate_triangle,
-      .use_bvh_stack_rtn = radv_use_bvh_stack_rtn(compiler_info),
+      .allow_multi_level = allow_multi_level,
+      .use_bvh_stack_rtn = use_bvh_stack_rtn,
       .data = &data,
    };
 
@@ -1443,9 +1639,21 @@ radv_build_traversal_shader(const struct radv_compiler_info *compiler_info, stru
       else
          primitive_addr = nir_undef(&b, 1, 64);
 
-      nir_execute_closest_hit_amd(&b, nir_load_var(&b, result.sbt_index), nir_load_var(&b, result.tmax), primitive_addr,
-                                  nir_load_var(&b, result.primitive_id), nir_load_var(&b, result.instance_addr),
-                                  nir_load_var(&b, result.geometry_id_and_flags), nir_load_var(&b, result.hit_kind));
+      if (result.instance_level) {
+         nir_execute_closest_hit_mlas_amd(&b, nir_load_var(&b, result.sbt_index), nir_load_var(&b, result.tmax),
+                                          primitive_addr, nir_load_var(&b, result.primitive_id),
+                                          nir_load_var(&b, result.instance_addr),
+                                          nir_load_var(&b, result.geometry_id_and_flags),
+                                          nir_load_var(&b, result.hit_kind), nir_load_var(&b, result.instance_level),
+                                          nir_load_var(&b, result.level_instance_addr[0]),
+                                          nir_load_var(&b, result.level_instance_addr[1]),
+                                          nir_load_var(&b, result.level_instance_addr[2]));
+      } else {
+         nir_execute_closest_hit_amd(&b, nir_load_var(&b, result.sbt_index), nir_load_var(&b, result.tmax),
+                                     primitive_addr, nir_load_var(&b, result.primitive_id),
+                                     nir_load_var(&b, result.instance_addr),
+                                     nir_load_var(&b, result.geometry_id_and_flags), nir_load_var(&b, result.hit_kind));
+      }
    }
    nir_push_else(&b, NULL);
    {

@@ -259,8 +259,9 @@ radv_nir_return_param_from_type(nir_parameter *param, const glsl_type *type, boo
 
 void
 radv_build_rt_prolog(const struct radv_compiler_info *compiler_info, struct radv_shader_stage *stage,
-                     bool uses_descriptor_heap, struct radv_shader_debug_info *debug)
+                     bool uses_descriptor_heap, bool allow_multi_level, struct radv_shader_debug_info *debug)
 {
+   const bool use_cps = compiler_info->key.rt_cps && !allow_multi_level;
    nir_builder b = radv_meta_nir_init_shader(MESA_SHADER_COMPUTE, "rt_prolog");
    stage->stage = MESA_SHADER_COMPUTE;
    stage->nir = b.shader;
@@ -289,11 +290,11 @@ radv_build_rt_prolog(const struct radv_compiler_info *compiler_info, struct radv
    b.shader->info.min_subgroup_size = compiler_info->key.rt_wave_size;
 
    nir_function *raygen_function = nir_function_create(b.shader, "raygen_func");
-   if (compiler_info->key.rt_cps) {
+   if (use_cps) {
       radv_nir_init_cps_function(raygen_function, uses_descriptor_heap);
       raygen_function->driver_attributes &= ~ACO_NIR_FUNCTION_ATTRIB_DIVERGENT_CALL;
    } else {
-      radv_nir_init_rt_function_params(raygen_function, MESA_SHADER_RAYGEN, 0, 0, uses_descriptor_heap);
+      radv_nir_init_rt_function_params(raygen_function, MESA_SHADER_RAYGEN, 0, 0, uses_descriptor_heap, false);
    }
 
    nir_def *descriptors, *dynamic_descriptors, *heap_resource, *heap_sampler;
@@ -414,7 +415,7 @@ radv_build_rt_prolog(const struct radv_compiler_info *compiler_info, struct radv
       nir_pack_64_2x32(&b, ac_nir_load_smem(&b, 2, raygen_sbt, nir_imm_int(&b, 0), RADV_RT_HANDLE_SIZE, 0));
    nir_def *shader_record_ptr = nir_iadd_imm(&b, raygen_sbt, RADV_RT_HANDLE_SIZE);
 
-   if (compiler_info->key.rt_cps) {
+   if (use_cps) {
       nir_def *params[CPS_ARG_COUNT];
       params[RT_ARG_LAUNCH_ID] = nir_vec3(&b, id_x, id_y, wg_ids[2]);
       params[RT_ARG_LAUNCH_SIZE] = launch_sizes;

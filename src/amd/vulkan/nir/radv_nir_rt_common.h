@@ -13,7 +13,11 @@
 
 struct radv_compiler_info;
 
+#define RADV_RT_MLAS_MAX_LEVELS 3
+
 bool radv_use_bvh_stack_rtn(const struct radv_compiler_info *compiler_info);
+
+bool radv_rt_allow_multi_level(const struct radv_compiler_info *compiler_info, uint64_t create_flags);
 
 nir_def *radv_build_bvh_stack_rtn_addr(nir_builder *b, nir_def *stack_idx,
                                        const struct radv_compiler_info *compiler_info, uint32_t workgroup_size,
@@ -37,6 +41,21 @@ nir_def *radv_load_custom_instance(const struct radv_compiler_info *compiler_inf
                                    nir_def *instance_addr);
 
 nir_def *radv_load_instance_id(const struct radv_compiler_info *compiler_info, nir_builder *b, nir_def *instance_addr);
+
+nir_def *radv_select_instance_addr_at_level(nir_builder *b, nir_def *level,
+                                            nir_def *const level_instance_addr[RADV_RT_MLAS_MAX_LEVELS]);
+
+void radv_load_composite_otw_matrix(const struct radv_compiler_info *compiler_info, nir_builder *b,
+                                    nir_def *instance_level,
+                                    nir_def *const level_instance_addr[RADV_RT_MLAS_MAX_LEVELS], nir_def **out);
+
+void radv_load_composite_wto_matrix(const struct radv_compiler_info *compiler_info, nir_builder *b,
+                                    nir_def *instance_level,
+                                    nir_def *const level_instance_addr[RADV_RT_MLAS_MAX_LEVELS], nir_def **out);
+
+nir_def *radv_transform_ray_wto_mlas(const struct radv_compiler_info *compiler_info, nir_builder *b, nir_def *vec,
+                                     nir_def *instance_level,
+                                     nir_def *const level_instance_addr[RADV_RT_MLAS_MAX_LEVELS], bool translation);
 
 struct radv_ray_traversal_args;
 
@@ -126,6 +145,15 @@ struct radv_ray_traversal_vars {
 
    /* Statistics. Iteration count in the low 16 bits, candidate instance counts in the high 16 bits. */
    nir_deref_instr *iteration_instance_count;
+
+   /* Multi-level acceleration structure traversal stack (NULL unless allow_multi_level is true). */
+   nir_deref_instr *instance_level;
+   nir_deref_instr *level_top_stack[RADV_RT_MLAS_MAX_LEVELS];
+   nir_deref_instr *level_bvh_base[RADV_RT_MLAS_MAX_LEVELS];
+   nir_deref_instr *level_origin[RADV_RT_MLAS_MAX_LEVELS];
+   nir_deref_instr *level_dir[RADV_RT_MLAS_MAX_LEVELS];
+   nir_deref_instr *level_instance_top_node[RADV_RT_MLAS_MAX_LEVELS];
+   nir_deref_instr *level_instance_addr[RADV_RT_MLAS_MAX_LEVELS];
 };
 
 struct radv_ray_traversal_args {
@@ -152,6 +180,8 @@ struct radv_ray_traversal_args {
    bool tmin_zero;
 
    bool write_ray_history;
+
+   bool allow_multi_level;
 
    bool use_bvh_stack_rtn;
    radv_rt_stack_store_cb stack_store_cb;

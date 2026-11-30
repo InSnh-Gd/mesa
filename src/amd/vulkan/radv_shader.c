@@ -729,7 +729,7 @@ radv_shader_spirv_to_nir(const struct radv_compiler_info *compiler_info, struct 
 
       NIR_PASS(_, nir, nir_opt_ray_queries);
       NIR_PASS(_, nir, nir_opt_ray_query_ranges);
-      NIR_PASS(_, nir, radv_nir_lower_ray_queries, compiler_info);
+      NIR_PASS(_, nir, radv_nir_lower_ray_queries, compiler_info, stage->key.rt_allow_multi_level);
    }
 
    nir_lower_tex_options tex_options = {

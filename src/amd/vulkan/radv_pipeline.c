@@ -130,6 +130,11 @@ radv_pipeline_get_shader_key(const struct radv_compiler_info *compiler_info,
    if (flags & VK_PIPELINE_CREATE_2_DESCRIPTOR_HEAP_BIT_EXT)
       key.descriptor_heap = 1;
 
+#ifdef VK_ENABLE_BETA_EXTENSIONS
+   if (flags & VK_PIPELINE_CREATE_2_RAY_TRACING_ALLOW_MULTI_LEVEL_ACCELERATION_STRUCTURES_BIT_AMDX)
+      key.rt_allow_multi_level = 1;
+#endif
+
    if (stage->stage & RADV_GRAPHICS_STAGE_BITS) {
       key.version = compiler_info->override_graphics_shader_version;
    } else if (stage->stage & RADV_RT_STAGE_BITS) {
@@ -187,6 +192,7 @@ radv_merge_shader_stage_key(struct radv_shader_stage_key *dst, const struct radv
    dst->keep_executable_info |= src->keep_executable_info;
    dst->keep_shader_arg_info |= src->keep_shader_arg_info;
    dst->indirect_bindable |= src->indirect_bindable;
+   dst->rt_allow_multi_level |= src->rt_allow_multi_level;
 }
 
 void

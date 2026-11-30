@@ -450,6 +450,34 @@ radv_lower_rt_instruction(nir_builder *b, nir_instr *instr, void *_data)
       ret = radv_load_vertex_position(compiler_info, b, primitive_addr, nir_intrinsic_column(intr));
       break;
    }
+   case nir_intrinsic_load_ray_hit_instance_level: {
+      ret = nir_imm_int(b, 1);
+      break;
+   }
+   case nir_intrinsic_load_ray_instance_custom_index_at_level_amdx: {
+      ret = radv_load_custom_instance(compiler_info, b, nir_load_var(b, vars->instance_addr));
+      break;
+   }
+   case nir_intrinsic_load_ray_instance_id_at_level_amdx: {
+      ret = radv_load_instance_id(compiler_info, b, nir_load_var(b, vars->instance_addr));
+      break;
+   }
+   case nir_intrinsic_load_ray_object_to_world_at_level_amdx: {
+      unsigned c = nir_intrinsic_column(intr);
+      nir_def *otw_matrix[3];
+      radv_load_otw_matrix(compiler_info, b, nir_load_var(b, vars->instance_addr), otw_matrix);
+      ret = nir_vec3(b, nir_channel(b, otw_matrix[0], c), nir_channel(b, otw_matrix[1], c),
+                     nir_channel(b, otw_matrix[2], c));
+      break;
+   }
+   case nir_intrinsic_load_ray_world_to_object_at_level_amdx: {
+      unsigned c = nir_intrinsic_column(intr);
+      nir_def *wto_matrix[3];
+      radv_load_wto_matrix(compiler_info, b, nir_load_var(b, vars->instance_addr), wto_matrix);
+      ret = nir_vec3(b, nir_channel(b, wto_matrix[0], c), nir_channel(b, wto_matrix[1], c),
+                     nir_channel(b, wto_matrix[2], c));
+      break;
+   }
    default:
       return false;
    }

@@ -353,6 +353,13 @@ radv_use_bvh8(const struct radv_physical_device *pdev)
 }
 
 bool
+radv_mlas_enabled(const struct radv_physical_device *pdev)
+{
+   const struct radv_instance *instance = radv_physical_device_instance(pdev);
+   return radv_enable_rt(pdev) && radv_use_bvh8(pdev) && (instance->perftest_flags & RADV_PERFTEST_MLAS);
+}
+
+bool
 radv_is_dcc_disabled(const struct radv_physical_device *pdev)
 {
 #ifdef HAVE_AMDGPU_DARWIN
@@ -1054,6 +1061,9 @@ radv_physical_device_get_supported_extensions(const struct radv_physical_device 
       .AMD_shader_image_load_store_lod = true,
       .AMD_shader_trinary_minmax = true,
       .AMD_texture_gather_bias_lod = pdev->info.gfx_level < GFX11,
+#ifdef VK_ENABLE_BETA_EXTENSIONS
+      .AMDX_multi_level_acceleration_structure = radv_mlas_enabled(pdev),
+#endif
 #ifdef VK_USE_PLATFORM_ANDROID_KHR
       .ANDROID_external_memory_android_hardware_buffer = RADV_SUPPORT_ANDROID_HARDWARE_BUFFER,
       .ANDROID_native_buffer = true,
@@ -1432,6 +1442,11 @@ radv_physical_device_get_features(const struct radv_physical_device *pdev, struc
 
       /* VK_KHR_ray_tracing_position_fetch */
       .rayTracingPositionFetch = true,
+
+#ifdef VK_ENABLE_BETA_EXTENSIONS
+      /* VK_AMDX_multi_level_acceleration_structure */
+      .multiLevelAccelerationStructure = radv_mlas_enabled(pdev),
+#endif
 
       /* VK_EXT_vertex_input_dynamic_state */
       .vertexInputDynamicState = true,
