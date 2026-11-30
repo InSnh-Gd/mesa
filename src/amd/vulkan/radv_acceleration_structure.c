@@ -283,7 +283,7 @@ radv_get_build_config(VkDevice _device, struct vk_acceleration_structure_build_s
 
    VkGeometryTypeKHR geometry_type = vk_get_as_geometry_type(state->build_info);
 
-   if (state->build_info->type == VK_ACCELERATION_STRUCTURE_TYPE_TOP_LEVEL_KHR) {
+   if (vk_acceleration_structure_is_instance_bearing(state->build_info->type)) {
       state->config.internal_type = VK_INTERNAL_BUILD_TYPE_HPLOC;
       state->config.u64_keys = true;
    }
@@ -1356,6 +1356,7 @@ radv_device_init_accel_struct_build_state(struct radv_device *device)
    build_args->subgroup_size = 64;
    build_args->bvh_bounds_offset = offsetof(struct radv_accel_struct_header, aabb);
    build_args->root_flags_offset = offsetof(struct radv_accel_struct_header, root_flags);
+   build_args->as_type_offset = radv_use_bvh8(pdev) ? offsetof(struct radv_accel_struct_header, type) : 0;
    build_args->propagate_cull_flags = pdev->info.gfx_level >= GFX11;
    build_args->emit_markers = device->sqtt.bo || device->utrace.context;
    build_args->has_update = true;

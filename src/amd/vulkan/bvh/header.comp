@@ -32,8 +32,11 @@ main(void)
 
    uint32_t compacted_size = data.bvh_offset + DEREF(data.src).dst_node_offset;
 
+   bool is_instance_bearing = data.type == VK_ACCELERATION_STRUCTURE_TYPE_TOP_LEVEL_KHR ||
+                              data.type == VK_ACCELERATION_STRUCTURE_TYPE_MID_LEVEL_AMDX;
+
    uint32_t blas_addrs_size = 0;
-   if (data.type == VK_ACCELERATION_STRUCTURE_TYPE_TOP_LEVEL_KHR)
+   if (is_instance_bearing)
       blas_addrs_size = data.primitive_count * SIZEOF(uint64_t);
 
    uint32_t serialization_size =
@@ -51,8 +54,7 @@ main(void)
    DEREF(data.dst).geometry_count = data.geometry_count;
    DEREF(data.dst).leaf_nodes_offset = data.bvh_offset + SIZEOF(radv_bvh_box32_node);
    DEREF(data.dst).primitive_count = data.primitive_count;
-   DEREF(data.dst).instance_count =
-      (data.type == VK_ACCELERATION_STRUCTURE_TYPE_TOP_LEVEL_KHR ? data.primitive_count : 0);
+   DEREF(data.dst).instance_count = (is_instance_bearing ? data.primitive_count : 0);
    DEREF(data.dst).leaf_node_offsets_offset = data.leaf_node_offsets_offset;
    DEREF(data.dst).build_flags = data.build_flags;
    DEREF(data.dst).type = data.type;

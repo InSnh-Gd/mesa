@@ -159,9 +159,18 @@ build_instance(inout vk_aabb bounds, VOID_REF src_ptr, VOID_REF dst_ptr, uint32_
    AccelerationStructureInstance instance = DEREF(REF(AccelerationStructureInstance)(src_ptr));
 
    /* An inactive instance is one whose acceleration structure handle is VK_NULL_HANDLE. Since the active terminology is
-    * only relevant for BVH updates, which we do not implement, we can also skip instances with mask == 0.
+    * only relevant for BVH updates, which we do not implement, we can also skip instances with mask == 0 — except for
+    * intermediate MDLAS instances whose mask is ignored per VK_AMDX_multi_level_acceleration_structure.
     */
-   if (instance.accelerationStructureReference == 0 || instance.custom_instance_and_mask < (1u << 24u))
+   if (instance.accelerationStructureReference == 0)
+      return false;
+
+   bool is_mid_level =
+      AS_TYPE_OFFSET > 0 &&
+      DEREF(REF(uint32_t)(instance.accelerationStructureReference + AS_TYPE_OFFSET)) ==
+         VK_ACCELERATION_STRUCTURE_TYPE_MID_LEVEL_AMDX;
+
+   if (!is_mid_level && instance.custom_instance_and_mask < (1u << 24u))
       return false;
 
    DEREF(node).base_ptr = instance.accelerationStructureReference;
@@ -201,14 +210,20 @@ build_instance(inout vk_aabb bounds, VOID_REF src_ptr, VOID_REF dst_ptr, uint32_
    if (!VK_TEST_BUILD_FLAG_PROPAGATE_CULL_FLAGS)
       return true;
 
-   uint32_t root_flags = 0;
-   if ((instance.sbt_offset_and_flags & (VK_GEOMETRY_INSTANCE_FORCE_OPAQUE_BIT_KHR << 24)) != 0)
-      root_flags = VK_BVH_BOX_FLAG_ONLY_OPAQUE;
-   else if ((instance.sbt_offset_and_flags & (VK_GEOMETRY_INSTANCE_FORCE_NO_OPAQUE_BIT_KHR << 24)) != 0)
-      root_flags = VK_BVH_BOX_FLAG_NO_OPAQUE;
-   else
-      root_flags = DEREF(REF(uint32_t)(instance.accelerationStructureReference + ROOT_FLAGS_OFFSET));
-   DEREF(node).root_flags = root_flags | ((~(instance.custom_instance_and_mask >> 24)) << VK_BVH_BOX_FLAGS_INV_CULL_MASK_SHIFT);
+   if (is_mid_level) {
+      /* Intermediate MDLAS instance flags and mask are ignored; propagate descendant BLAS flags and union mask. */
+      DEREF(node).root_flags = DEREF(REF(uint32_t)(instance.accelerationStructureReference + ROOT_FLAGS_OFFSET));
+   } else {
+      uint32_t root_flags = 0;
+      if ((instance.sbt_offset_and_flags & (VK_GEOMETRY_INSTANCE_FORCE_OPAQUE_BIT_KHR << 24)) != 0)
+         root_flags = VK_BVH_BOX_FLAG_ONLY_OPAQUE;
+      else if ((instance.sbt_offset_and_flags & (VK_GEOMETRY_INSTANCE_FORCE_NO_OPAQUE_BIT_KHR << 24)) != 0)
+         root_flags = VK_BVH_BOX_FLAG_NO_OPAQUE;
+      else
+         root_flags = DEREF(REF(uint32_t)(instance.accelerationStructureReference + ROOT_FLAGS_OFFSET)) & 0x3u;
+      DEREF(node).root_flags =
+         root_flags | ((~(instance.custom_instance_and_mask >> 24)) << VK_BVH_BOX_FLAGS_INV_CULL_MASK_SHIFT);
+   }
 
    return true;
 }
