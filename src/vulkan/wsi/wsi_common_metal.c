@@ -1010,7 +1010,7 @@ wsi_metal_surface_create_swapchain(VkIcdSurfaceBase *icd_surface,
 
    if (cpu_present) {
       result = VK_SUCCESS;
-      chain->blit_context = wsi_create_metal_layer_blit_context(&result);
+      chain->blit_context = wsi_create_metal_layer_blit_context(metal_surface->pLayer, &result);
       if (!chain->blit_context)
          goto fail_init_images;
    }

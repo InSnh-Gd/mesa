@@ -160,8 +160,16 @@ wsi_metal_layer_configure(const CAMetalLayer *metal_layer,
       if (result != VK_SUCCESS)
          return result;
 
-      if (metal_layer.device == nil)
-         metal_layer.device = metal_layer.preferredDevice;
+      if (metal_layer.device == nil) {
+         id<MTLDevice> dev = metal_layer.preferredDevice;
+         if (dev != nil) {
+            metal_layer.device = dev;
+         } else {
+            id<MTLDevice> sys = MTLCreateSystemDefaultDevice();
+            metal_layer.device = sys;
+            [sys release];
+         }
+      }
 
       /* So acquire timeout works */
       metal_layer.allowsNextDrawableTimeout = YES;
@@ -313,7 +321,7 @@ struct wsi_metal_layer_blit_context {
 };
 
 struct wsi_metal_layer_blit_context *
-wsi_create_metal_layer_blit_context(VkResult *result)
+wsi_create_metal_layer_blit_context(const CAMetalLayer *metal_layer, VkResult *result)
 {
    @autoreleasepool {
       struct wsi_metal_layer_blit_context *context = malloc(sizeof(struct wsi_metal_layer_blit_context));
@@ -323,12 +331,15 @@ wsi_create_metal_layer_blit_context(VkResult *result)
       }
       memset((void*)context, 0, sizeof(*context));
 
-      context->device = MTLCreateSystemDefaultDevice();
+      id<MTLDevice> layer_dev = metal_layer ? (metal_layer.device ?: metal_layer.preferredDevice) : nil;
+      context->device = layer_dev ? [layer_dev retain] : MTLCreateSystemDefaultDevice();
       if (!context->device) {
          free(context);
          *result = VK_ERROR_INITIALIZATION_FAILED;
          return NULL;
       }
+      if (metal_layer && metal_layer.device == nil)
+         ((CAMetalLayer *)metal_layer).device = context->device;
       context->commandQueue = [context->device newCommandQueue];
       if (!context->commandQueue) {
          [context->device release];
@@ -358,32 +369,53 @@ wsi_metal_layer_blit_and_present(struct wsi_metal_layer_blit_context *context,
    uint32_t width, uint32_t height, uint32_t row_pitch)
 {
    @autoreleasepool {
+      if (!drawable_ptr || !*drawable_ptr)
+         return;
+
       id<CAMetalDrawable> drawable = [(id<CAMetalDrawable>)*drawable_ptr autorelease];
+      *drawable_ptr = nil;
 
-      id<MTLCommandBuffer> commandBuffer = [context->commandQueue commandBuffer];
-      id<MTLBlitCommandEncoder> commandEncoder = [commandBuffer blitCommandEncoder];
+      if (!drawable || !drawable.texture || !buffer)
+         return;
 
-      NSUInteger image_size = height * row_pitch;
+      uint32_t tex_w = (uint32_t)drawable.texture.width;
+      uint32_t tex_h = (uint32_t)drawable.texture.height;
+      uint32_t copy_w = width < tex_w ? width : tex_w;
+      uint32_t copy_h = height < tex_h ? height : tex_h;
+      if (!copy_w || !copy_h)
+         return;
+
+      NSUInteger image_size = (NSUInteger)copy_h * (NSUInteger)row_pitch;
       id<MTLBuffer> image_buffer = [[context->device newBufferWithBytesNoCopy:buffer
          length:image_size
          options:MTLResourceStorageModeShared
          deallocator:nil] autorelease];
 
-      [commandEncoder copyFromBuffer:image_buffer
-         sourceOffset:0
-         sourceBytesPerRow:row_pitch
-         sourceBytesPerImage:image_size
-         sourceSize:MTLSizeMake(width, height, 1)
-         toTexture:drawable.texture
-         destinationSlice:0
-         destinationLevel:0
-         destinationOrigin:MTLOriginMake(0, 0, 0)];
-      [commandEncoder endEncoding];
-      [commandBuffer presentDrawable:drawable];
-      [commandBuffer commit];
-      [commandBuffer waitUntilCompleted];
+      if (image_buffer != nil) {
+         id<MTLCommandBuffer> commandBuffer = [context->commandQueue commandBuffer];
+         id<MTLBlitCommandEncoder> commandEncoder = [commandBuffer blitCommandEncoder];
 
-      *drawable_ptr = nil;
+         [commandEncoder copyFromBuffer:image_buffer
+            sourceOffset:0
+            sourceBytesPerRow:row_pitch
+            sourceBytesPerImage:image_size
+            sourceSize:MTLSizeMake(copy_w, copy_h, 1)
+            toTexture:drawable.texture
+            destinationSlice:0
+            destinationLevel:0
+            destinationOrigin:MTLOriginMake(0, 0, 0)];
+         [commandEncoder endEncoding];
+         [commandBuffer presentDrawable:drawable];
+         [commandBuffer commit];
+         [commandBuffer waitUntilCompleted];
+      } else {
+         /* Fallback for non-importable IOKit mappings or >64 MiB surfaces (framebufferOnly == NO). */
+         [drawable.texture replaceRegion:MTLRegionMake2D(0, 0, copy_w, copy_h)
+                             mipmapLevel:0
+                               withBytes:buffer
+                             bytesPerRow:row_pitch];
+         [drawable present];
+      }
    }
 }
 
