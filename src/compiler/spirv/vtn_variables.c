@@ -1234,6 +1234,10 @@ vtn_get_builtin_location(struct vtn_builder *b,
       *location = SYSTEM_VALUE_RAY_INSTANCE_CUSTOM_INDEX;
       set_mode_system_value(b, mode);
       break;
+   case SpvBuiltInHitInstanceLevelAMDX:
+      *location = SYSTEM_VALUE_RAY_HIT_INSTANCE_LEVEL;
+      set_mode_system_value(b, mode);
+      break;
    case SpvBuiltInHitKindKHR:
       *location = SYSTEM_VALUE_RAY_HIT_KIND;
       set_mode_system_value(b, mode);
