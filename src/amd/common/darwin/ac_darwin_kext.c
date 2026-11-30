@@ -495,9 +495,9 @@ acd_kext_bo_import_host(struct acd_kext *k, void *host, uint64_t size, struct ac
 }
 
 int
-acd_kext_bo_map(struct acd_kext *k, uint32_t handle, void **addr, size_t *size)
+acd_kext_bo_map(struct acd_kext *k, uint32_t handle, bool write_combine, void **addr, size_t *size)
 {
-   int kr = k->ops.map(k->ctx, handle, addr, size);
+   int kr = k->ops.map(k->ctx, handle, write_combine, addr, size);
    /* the map path is not a selector: use sel 0xffffffff in the unknown-code log line */
    return acd_kr_to_errno(0xffffffffu, kr);
 }

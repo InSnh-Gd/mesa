@@ -858,8 +858,9 @@ out:
 }
 
 static int
-mock_map(void *ctx, uint32_t handle, void **addr, size_t *size)
+mock_map(void *ctx, uint32_t handle, bool write_combine, void **addr, size_t *size)
 {
+   (void)write_combine;
    struct mock *m = ctx;
    pthread_mutex_lock(&m->lock);
    int kr;

@@ -92,7 +92,7 @@ struct acd_kext_ops {
                const void *struct_in, size_t struct_in_size, uint64_t *scalar_out,
                uint32_t *n_scalar_out, void *struct_out, size_t *struct_out_size);
    /* IOConnectMapMemory64(conn, handle, ...) / IOConnectUnmapMemory64; kern_return_t. */
-   int (*map)(void *ctx, uint32_t handle, void **addr, size_t *size);
+   int (*map)(void *ctx, uint32_t handle, bool write_combine, void **addr, size_t *size);
    int (*unmap)(void *ctx, uint32_t handle, void *addr);
    /* IOServiceClose. */
    void (*close)(void *ctx);
@@ -166,7 +166,7 @@ struct acd_bo_imported {
 /* ABI 1.9, selector 21: import [host, host + size) of THIS process (4 KiB aligned, at most 64 MiB; 256 MiB per client) as a system-memory
  * BO with no GPU VA yet (GemVa MAP maps it). The BO is freed with acd_kext_bo_free. Needs hello.minor >= ACD_ABI_MINOR_IMPORT_HOST. */
 int acd_kext_bo_import_host(struct acd_kext *k, void *host, uint64_t size, struct acd_bo_imported *out);
-int acd_kext_bo_map(struct acd_kext *k, uint32_t handle, void **addr, size_t *size);
+int acd_kext_bo_map(struct acd_kext *k, uint32_t handle, bool write_combine, void **addr, size_t *size);
 int acd_kext_bo_unmap(struct acd_kext *k, uint32_t handle, void *addr);
 
 /* Pure validation & translation of drm_amdgpu_gem_va -> rdna4n_gem_va.

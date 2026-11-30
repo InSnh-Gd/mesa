@@ -1095,7 +1095,8 @@ acd_bo_cpu_map(acd_device_handle dev, amdgpu_bo_handle bo, void **cpu)
    if (!bo->cpu) {
       void *addr = NULL;
       size_t size = 0;
-      r = acd_kext_bo_map(dev->core->kext, bo->handle, &addr, &size);
+      const bool write_combine = bo->placed_domain == AMDGPU_GEM_DOMAIN_VRAM;
+      r = acd_kext_bo_map(dev->core->kext, bo->handle, write_combine, &addr, &size);
       if (!r) {
          bo->cpu = addr;
          bo->cpu_size = size;
