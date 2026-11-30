@@ -70,16 +70,14 @@ iokit_close(void *ctx)
    free(c);
 }
 
-int
-acd_kext_open_iokit(struct acd_kext **out)
+static kern_return_t
+iokit_open_service(const char *svc_class, io_connect_t *out_conn, bool *out_found)
 {
-   const char *svc_class = acd_kext_service_class(); /* G6: GarnetDriver unless the bundle chose the accelerator */
+   *out_conn = 0;
    io_service_t svc = IOServiceGetMatchingService(kIOMainPortDefault, IOServiceMatching(svc_class));
-   if (!svc) {
-      fprintf(stderr, "radv-darwin: IOServiceGetMatchingService(%s) found nothing: the RDNA4 kext is "
-                      "not loaded (native backend unavailable)\n", svc_class);
-      return -ENODEV;
-   }
+   *out_found = (svc != 0);
+   if (!svc)
+      return kIOReturnNotFound;
 
    io_connect_t conn = 0;
    kern_return_t kr = KERN_FAILURE;
@@ -92,6 +90,39 @@ acd_kext_open_iokit(struct acd_kext **out)
       usleep(10000);
    }
    IOObjectRelease(svc);
+   if (kr == KERN_SUCCESS)
+      *out_conn = conn;
+   return kr;
+}
+
+int
+acd_kext_open_iokit(struct acd_kext **out)
+{
+   const char *svc_class = acd_kext_service_class(); /* G6: GarnetDriver unless the bundle chose the accelerator */
+   io_connect_t conn = 0;
+   bool found = false;
+   kern_return_t kr = iokit_open_service(svc_class, &conn, &found);
+
+   /* Standalone sandboxed Vulkan apps do not call the private accelerator setter; if Seatbelt blocks
+    * GarnetDriver (NotFound / NotPermitted), retry once on GarnetAccelerator (IOAccelerator subclass). */
+   if (kr != KERN_SUCCESS && !strcmp(svc_class, ACD_SERVICE_BRINGUP) &&
+       (!found || (unsigned)kr == ACD_KR_NOT_PERMITTED || (unsigned)kr == ACD_KR_NOT_PRIVILEGED)) {
+      io_connect_t accel_conn = 0;
+      bool accel_found = false;
+      kern_return_t accel_kr = iokit_open_service(ACD_SERVICE_ACCELERATOR, &accel_conn, &accel_found);
+      if (accel_kr == KERN_SUCCESS) {
+         svc_class = ACD_SERVICE_ACCELERATOR;
+         conn = accel_conn;
+         found = true;
+         kr = KERN_SUCCESS;
+      }
+   }
+
+   if (!found) {
+      fprintf(stderr, "radv-darwin: IOServiceGetMatchingService(%s) found nothing: the RDNA4 kext is "
+                      "not loaded (native backend unavailable)\n", svc_class);
+      return -ENODEV;
+   }
    if (kr != KERN_SUCCESS) {
       fprintf(stderr, "radv-darwin: IOServiceOpen(%s, type 'GRNT') failed: IOReturn 0x%08x%s\n",
               svc_class, (unsigned)kr,

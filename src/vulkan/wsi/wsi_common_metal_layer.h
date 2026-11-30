@@ -53,7 +53,7 @@ wsi_metal_layer_add_presented_handler(CAMetalDrawable *drawable_ptr,
 struct wsi_metal_layer_blit_context;
 
 struct wsi_metal_layer_blit_context *
-wsi_create_metal_layer_blit_context(VkResult *result);
+wsi_create_metal_layer_blit_context(const CAMetalLayer *metal_layer, VkResult *result);
 
 void
 wsi_destroy_metal_layer_blit_context(struct wsi_metal_layer_blit_context *context);

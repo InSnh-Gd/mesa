@@ -58,7 +58,7 @@ static void radv_create_drm_device_locked(struct radv_physical_device *pdev);
 #include <llvm-c/Target.h>
 #endif
 
-#ifdef _WIN32
+#if defined(_WIN32) || defined(__APPLE__)
 #define RADV_SUPPORT_CALIBRATED_TIMESTAMPS 0
 #else
 #define RADV_SUPPORT_CALIBRATED_TIMESTAMPS 1
