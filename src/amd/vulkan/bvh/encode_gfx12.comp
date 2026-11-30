@@ -319,7 +319,7 @@ encode_gfx12(uint32_t ir_leaf_node_size, REF(vk_ir_box_node) intermediate_intern
                vk_ir_instance_node src_node = DEREF(REF(vk_ir_instance_node)(OFFSET(args.intermediate_bvh, offset)));
                radv_encode_instance_gfx12(dst_child_addr, src_node, node_id);
 
-               cull_mask = src_node.custom_instance_and_mask >> 24;
+               cull_mask = (~(src_node.root_flags >> VK_BVH_BOX_FLAGS_INV_CULL_MASK_SHIFT)) & 0xffu;
                cull_flags = src_node.root_flags & 0x3;
                break;
             }

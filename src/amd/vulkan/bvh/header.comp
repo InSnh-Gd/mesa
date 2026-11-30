@@ -31,7 +31,8 @@ main(void)
    uint32_t compacted_size = args.bvh_offset + DEREF(args.src).dst_node_offset;
 
    uint32_t blas_addrs_size = 0;
-   if (args.type == VK_ACCELERATION_STRUCTURE_TYPE_TOP_LEVEL_KHR)
+   if (args.type == VK_ACCELERATION_STRUCTURE_TYPE_TOP_LEVEL_KHR ||
+       args.type == VK_ACCELERATION_STRUCTURE_TYPE_MID_LEVEL_AMDX)
       blas_addrs_size = args.primitive_count * SIZEOF(uint64_t);
 
    uint32_t serialization_size =

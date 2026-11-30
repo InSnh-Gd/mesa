@@ -405,15 +405,18 @@ radv_encode_instance_gfx12(VOID_REF dst_addr, vk_ir_instance_node src, uint32_t 
    REF(radv_gfx12_instance_node) dst = REF(radv_gfx12_instance_node)(dst_addr);
    DEREF(dst).wto_matrix = mat3x4(wto_matrix);
 
-   uint32_t flags = src.sbt_offset_and_flags >> 24;
-   uint32_t instance_pointer_flags = 0;
+   bool is_mid_level = blas_header.base.type == VK_ACCELERATION_STRUCTURE_TYPE_MID_LEVEL_AMDX;
 
    uint64_t bvh_addr = addr_to_node(src.base_ptr + blas_header.base.bvh_offset);
-   bvh_addr |= radv_encode_blas_pointer_flags(flags, blas_header.base.geometry_type);
+   if (!is_mid_level) {
+      uint32_t flags = src.sbt_offset_and_flags >> 24;
+      bvh_addr |= radv_encode_blas_pointer_flags(flags, blas_header.base.geometry_type);
+   }
    DEREF(dst).pointer_flags_bvh_addr = bvh_addr;
 
    DEREF(dst).parent_id = parent_id;
-   DEREF(dst).cull_mask_user_data = (src.sbt_offset_and_flags & 0xffffff) | (src.custom_instance_and_mask & 0xff000000);
+   uint32_t encoded_mask = is_mid_level ? 0xff000000u : (src.custom_instance_and_mask & 0xff000000u);
+   DEREF(dst).cull_mask_user_data = (src.sbt_offset_and_flags & 0xffffffu) | encoded_mask;
 
    DEREF(dst).origin = blas_header.base.aabb.min;
    DEREF(dst).child_count_exponents = blas_header.instance_child_count_exponents;

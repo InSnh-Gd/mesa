@@ -146,12 +146,25 @@ struct vk_acceleration_structure_build_args {
    uint32_t subgroup_size;
    uint32_t bvh_bounds_offset;
    uint32_t root_flags_offset;
+   uint32_t as_type_offset;
    uint32_t morton_sort_workgroup_size;
    uint32_t morton_sort_kvs_per_thread;
    bool propagate_cull_flags;
    bool emit_markers;
    bool has_update;
 };
+
+static inline bool
+vk_acceleration_structure_is_instance_bearing(VkAccelerationStructureTypeKHR type)
+{
+   if (type == VK_ACCELERATION_STRUCTURE_TYPE_TOP_LEVEL_KHR)
+      return true;
+#ifdef VK_ENABLE_BETA_EXTENSIONS
+   if (type == VK_ACCELERATION_STRUCTURE_TYPE_MID_LEVEL_AMDX)
+      return true;
+#endif
+   return false;
+}
 
 struct vk_acceleration_structure_build_ops {
    void (*begin_debug_marker)(VkCommandBuffer commandBuffer,

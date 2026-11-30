@@ -279,7 +279,7 @@ radv_get_build_config(VkDevice _device, struct vk_acceleration_structure_build_s
 
    VkGeometryTypeKHR geometry_type = vk_get_as_geometry_type(state->build_info);
 
-   if (state->build_info->type == VK_ACCELERATION_STRUCTURE_TYPE_TOP_LEVEL_KHR) {
+   if (vk_acceleration_structure_is_instance_bearing(state->build_info->type)) {
       state->config.internal_type = VK_INTERNAL_BUILD_TYPE_HPLOC;
       state->config.u64_keys = true;
    }
@@ -879,7 +879,7 @@ radv_init_header(VkCommandBuffer commandBuffer, struct vk_device *vk_device, str
       header.leaf_nodes_offset = layout.bvh_offset + sizeof(struct radv_bvh_box32_node);
       header.primitive_count = state->leaf_node_count;
       header.instance_count =
-         (state->build_info->type == VK_ACCELERATION_STRUCTURE_TYPE_TOP_LEVEL_KHR ? state->leaf_node_count : 0);
+         (vk_acceleration_structure_is_instance_bearing(state->build_info->type) ? state->leaf_node_count : 0);
       header.leaf_node_offsets_offset = layout.leaf_node_offsets_offset;
       header.compacted_size = layout.size;
 
@@ -888,7 +888,7 @@ radv_init_header(VkCommandBuffer commandBuffer, struct vk_device *vk_device, str
       header.copy_dispatch_size[2] = 1;
 
       uint32_t blas_addrs_size = 0;
-      if (state->build_info->type == VK_ACCELERATION_STRUCTURE_TYPE_TOP_LEVEL_KHR)
+      if (vk_acceleration_structure_is_instance_bearing(state->build_info->type))
          blas_addrs_size = state->leaf_node_count * sizeof(uint64_t);
 
       header.serialization_size =
@@ -1197,6 +1197,7 @@ radv_device_init_accel_struct_build_state(struct radv_device *device)
    build_args->subgroup_size = 64;
    build_args->bvh_bounds_offset = offsetof(struct radv_accel_struct_header, aabb);
    build_args->root_flags_offset = offsetof(struct radv_accel_struct_header, root_flags);
+   build_args->as_type_offset = radv_use_bvh8(pdev) ? offsetof(struct radv_accel_struct_header, type) : 0;
    build_args->propagate_cull_flags = pdev->info.gfx_level >= GFX11;
    build_args->emit_markers = device->sqtt.bo || device->utrace.context;
    build_args->has_update = true;

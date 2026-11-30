@@ -226,7 +226,7 @@ vk_acceleration_structure_build_state_init(struct vk_acceleration_structure_buil
 
    if (leaf_count <= 4)
       state->config.internal_type = VK_INTERNAL_BUILD_TYPE_LBVH;
-   else if (build_info->type == VK_ACCELERATION_STRUCTURE_TYPE_TOP_LEVEL_KHR)
+   else if (vk_acceleration_structure_is_instance_bearing(build_info->type))
       state->config.internal_type = VK_INTERNAL_BUILD_TYPE_PLOC;
    else if (!(build_info->flags & VK_BUILD_ACCELERATION_STRUCTURE_PREFER_FAST_BUILD_BIT_KHR) &&
             !(build_info->flags & VK_BUILD_ACCELERATION_STRUCTURE_ALLOW_UPDATE_BIT_KHR))
@@ -395,7 +395,7 @@ vk_get_bvh_build_pipeline_spv(struct vk_device *device, struct vk_meta_device *m
       .pCode = spv,
    };
 
-   VkSpecializationMapEntry spec_map[6] = {
+   VkSpecializationMapEntry spec_map[7] = {
       {
          .constantID = SUBGROUP_SIZE_ID,
          .offset = 0,
@@ -427,16 +427,24 @@ vk_get_bvh_build_pipeline_spv(struct vk_device *device, struct vk_meta_device *m
          .offset = sizeof(args->subgroup_size) + sizeof(args->bvh_bounds_offset) +
                    sizeof(flags) + sizeof(args->root_flags_offset) + sizeof(args->morton_sort_workgroup_size),
          .size = sizeof(args->morton_sort_kvs_per_thread),
-      }
+      },
+      {
+         .constantID = AS_TYPE_OFFSET_ID,
+         .offset = sizeof(args->subgroup_size) + sizeof(args->bvh_bounds_offset) +
+                   sizeof(flags) + sizeof(args->root_flags_offset) + sizeof(args->morton_sort_workgroup_size) +
+                   sizeof(args->morton_sort_kvs_per_thread),
+         .size = sizeof(args->as_type_offset),
+      },
    };
 
-   uint32_t spec_constants[6] = {
+   uint32_t spec_constants[7] = {
       args->subgroup_size,
       args->bvh_bounds_offset,
       flags,
       args->root_flags_offset,
       args->morton_sort_workgroup_size,
       args->morton_sort_kvs_per_thread,
+      args->as_type_offset,
    };
 
    VkSpecializationInfo spec_info = {
@@ -529,7 +537,7 @@ vk_fill_geometry_data(VkAccelerationStructureTypeKHR type, uint32_t first_id, ui
       data.stride = geometry->geometry.aabbs.stride;
       break;
    case VK_GEOMETRY_TYPE_INSTANCES_KHR:
-      assert(type == VK_ACCELERATION_STRUCTURE_TYPE_TOP_LEVEL_KHR);
+      assert(vk_acceleration_structure_is_instance_bearing(type));
 
       data.data = geometry->geometry.instances.data.deviceAddress + build_range_info->primitiveOffset;
 
@@ -1234,6 +1242,9 @@ vk_cmd_build_acceleration_structures(VkCommandBuffer commandBuffer,
       for (uint32_t i = 0; i < infoCount; ++i) {
          switch (pInfos[i].type) {
          case VK_ACCELERATION_STRUCTURE_TYPE_TOP_LEVEL_KHR:
+#ifdef VK_ENABLE_BETA_EXTENSIONS
+         case VK_ACCELERATION_STRUCTURE_TYPE_MID_LEVEL_AMDX:
+#endif
             top_marker.top.tlas_count++;
             break;
          case VK_ACCELERATION_STRUCTURE_TYPE_BOTTOM_LEVEL_KHR:
