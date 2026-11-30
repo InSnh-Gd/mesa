@@ -38,12 +38,16 @@ iokit_call(void *ctx, uint32_t sel, const uint64_t *sin, uint32_t nsin, const vo
 }
 
 static int
-iokit_map(void *ctx, uint32_t handle, void **addr, size_t *size)
+iokit_map(void *ctx, uint32_t handle, bool write_combine, void **addr, size_t *size)
 {
    struct iokit_ctx *c = ctx;
    mach_vm_address_t a = 0;
    mach_vm_size_t s = 0;
-   kern_return_t kr = IOConnectMapMemory64(c->conn, handle, mach_task_self(), &a, &s, kIOMapAnywhere);
+   /* XNU's IOUserClient::mapClientMemory64 overwrites kernel cache bits with caller mapFlags;
+    * pass kIOMapWriteCombineCache for BAR0 VRAM so PCIe mappings do not degrade to UC,
+    * while keeping system-RAM GTT mappings at default WB cache to avoid PAT aliasing. */
+   const IOOptionBits opts = kIOMapAnywhere | (write_combine ? kIOMapWriteCombineCache : 0);
+   kern_return_t kr = IOConnectMapMemory64(c->conn, handle, mach_task_self(), &a, &s, opts);
    if (kr == kIOReturnSuccess) {
       *addr = (void *)(uintptr_t)a;
       *size = (size_t)s;

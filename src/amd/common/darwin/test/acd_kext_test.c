@@ -47,6 +47,8 @@ struct fake {
    uint32_t chip_words;
    uint32_t abi_minor;
    bool short_video_info;
+   uint32_t last_map_handle;
+   bool last_map_wc;
 };
 
 static int
@@ -136,11 +138,22 @@ fake_now(void *ctx)
    return ((struct fake *)ctx)->now;
 }
 
+static int
+fake_map(void *ctx, uint32_t handle, bool write_combine, void **addr, size_t *size)
+{
+   struct fake *f = ctx;
+   f->last_map_handle = handle;
+   f->last_map_wc = write_combine;
+   *addr = (void *)(uintptr_t)0x10000;
+   *size = 4096;
+   return f->next_kr;
+}
+
 static struct acd_kext *
 mk(struct fake *f)
 {
    memset(f, 0, sizeof(*f));
-   struct acd_kext_ops ops = {.call = fake_call, .now_ns = fake_now};
+   struct acd_kext_ops ops = {.call = fake_call, .map = fake_map, .now_ns = fake_now};
    return acd_kext_create(&ops, f);
 }
 
@@ -631,6 +644,23 @@ test_vcn_capabilities(void)
    CHECK(!acd_video_caps(&video, false, &caps));
 }
 
+static void
+test_bo_map_wc(void)
+{
+   struct fake f;
+   struct acd_kext *k = mk(&f);
+   void *addr = NULL;
+   size_t size = 0;
+
+   CHECK(acd_kext_bo_map(k, 7, true, &addr, &size) == 0);
+   CHECK(f.last_map_handle == 7 && f.last_map_wc == true && addr == (void *)(uintptr_t)0x10000 && size == 4096);
+
+   CHECK(acd_kext_bo_map(k, 8, false, &addr, &size) == 0);
+   CHECK(f.last_map_handle == 8 && f.last_map_wc == false);
+
+   acd_kext_destroy(k);
+}
+
 int
 main(void)
 {
@@ -647,6 +677,7 @@ main(void)
    test_sparse_prt_va();
    test_vcn_abi();
    test_vcn_capabilities();
+   test_bo_map_wc();
    printf("acd_kext_test: %d checks, %d failures\n", checks, failures);
    return failures != 0;
 }
