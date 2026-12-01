@@ -441,6 +441,8 @@ MESAPROC int ac_drm_create_bo_from_user_mem(ac_drm_device *dev, void *cpu,
 bool ac_drm_darwin_has_userptr(ac_drm_device *dev);
 /* Darwin only: the kernel advertised RDNA4N_CAP_VM_PRT (native ABI >= 1.13), so CLEAR/REPLACE/PRT sparse VM ops work. */
 bool ac_drm_darwin_has_vm_prt(ac_drm_device *dev);
+/* Darwin only: the kernel advertised RDNA4N_CAP_TIMESTAMP (native ABI >= 1.16) and AMDGPU_INFO_TIMESTAMP works. */
+bool ac_drm_darwin_has_timestamp(ac_drm_device *dev);
 #endif
 MESAPROC int ac_drm_bo_free(ac_drm_device *dev, ac_drm_bo bo) TAIL;
 MESAPROC int ac_drm_bo_cpu_map(ac_drm_device *dev, ac_drm_bo bo, void **cpu) TAIL;

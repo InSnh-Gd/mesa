@@ -78,6 +78,8 @@ _Static_assert(ACD_SEL_BO_CREATE_APP == RDNA4N_SEL_BOCREATE_APP &&
                ACD_SEL_BO_IMPORT_HOST_APP == RDNA4N_SEL_BO_IMPORT_HOST_APP &&
                ACD_SEL_BUFFER_COPY_APP == RDNA4N_SEL_BUFFER_COPY_APP,
                "ABI 1.14 WebKit-silent APP alias selector numbers");
+_Static_assert(ACD_SEL_QUERY_TIMESTAMP == RDNA4N_SEL_QUERY_TIMESTAMP && RDNA4N_CAP_TIMESTAMP == (1u << 14),
+               "ABI 1.16 timestamp selector and capability bit");
 _Static_assert(RDNA4N_INFO_READY == (1u << 8) && RDNA4N_INFO_DISPLAY_ACTIVE == (1u << 9) &&
                RDNA4N_INFO_KILL_SWITCH == (1u << 10), "ABI 1.14 info flags");
 _Static_assert(RDNA4N_HW_IP_COMPUTE == AMDGPU_HW_IP_COMPUTE, "compute ip_type");
@@ -103,6 +105,7 @@ struct acd_kext {
    atomic_bool submit_lost;
    atomic_int buffer_support;
    atomic_int vm_prt_support;
+   atomic_int timestamp_support;
 };
 
 /* G6: the service class of the RDNA4N open. A pointer to one of the two string literals below (never to the caller's buffer). */
@@ -145,6 +148,7 @@ acd_kext_create(const struct acd_kext_ops *ops, void *ctx)
    atomic_init(&k->submit_lost, false);
    atomic_init(&k->buffer_support, 0);
    atomic_init(&k->vm_prt_support, 0);
+   atomic_init(&k->timestamp_support, 0);
    return k;
 }
 
@@ -212,6 +216,7 @@ acd_kr_to_errno(uint32_t sel, int kr_signed)
       return -ENOENT;
    case ACD_KR_UNSUPPORTED:
       return sel == RDNA4N_SEL_BUFFER_COPY || sel == RDNA4N_SEL_BUFFER_COPY_APP || sel == RDNA4N_SEL_BUFFER_FILL ? -ENOSYS :
+             sel == ACD_SEL_QUERY_TIMESTAMP ? -ENOTSUP :
              sel == ACD_SEL_HELLO ? -ENODEV : -EINVAL;
    case ACD_KR_NO_MEMORY:
    case ACD_KR_NO_RESOURCES:
@@ -397,6 +402,7 @@ acd_kext_query_info(struct acd_kext *k, struct rdna4n_info *info)
    if (atomic_load(&k->abi_minor) == 0u && info->reserved[2] != 0u)
       atomic_store(&k->abi_minor, info->reserved[2]);
    atomic_store(&k->vm_prt_support, (info->flags & RDNA4N_CAP_VM_PRT) ? 1 : -1);
+   atomic_store(&k->timestamp_support, (info->flags & RDNA4N_CAP_TIMESTAMP) ? 1 : -1);
    return 0;
 }
 
@@ -566,6 +572,39 @@ acd_video_caps(const struct rdna4n_video_info *video, bool encode, struct drm_am
       }
    }
    return any;
+}
+
+bool
+acd_kext_has_timestamp(struct acd_kext *k)
+{
+   if (!k)
+      return false;
+   int support = atomic_load(&k->timestamp_support);
+   if (!support) {
+      struct rdna4n_info info;
+      if (acd_kext_query_info(k, &info) != 0)
+         return false;
+      support = atomic_load(&k->timestamp_support);
+   }
+   return support > 0;
+}
+
+int
+acd_kext_query_timestamp(struct acd_kext *k, uint64_t *ticks)
+{
+   if (!k || !ticks)
+      return -EINVAL;
+   if (!acd_kext_has_timestamp(k))
+      return -ENOTSUP;
+   uint64_t sout[1] = {0};
+   uint32_t nout = 1;
+   int r = kcall(k, ACD_SEL_QUERY_TIMESTAMP, NULL, 0, NULL, 0, sout, &nout, NULL, NULL);
+   if (r)
+      return r;
+   if (nout != 1)
+      return -EIO;
+   *ticks = sout[0];
+   return 0;
 }
 
 int

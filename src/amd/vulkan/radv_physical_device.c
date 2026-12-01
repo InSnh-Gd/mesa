@@ -51,6 +51,7 @@ typedef void *drmDevicePtr;
 #ifdef HAVE_AMDGPU_DARWIN
 struct acd_kext *ac_drm_darwin_kext(ac_drm_device *dev, uint32_t *abi_minor);
 bool ac_drm_darwin_has_vm_prt(ac_drm_device *dev);
+bool ac_drm_darwin_has_timestamp(ac_drm_device *dev);
 static void radv_create_drm_device_locked(struct radv_physical_device *pdev);
 #endif
 
@@ -58,7 +59,7 @@ static void radv_create_drm_device_locked(struct radv_physical_device *pdev);
 #include <llvm-c/Target.h>
 #endif
 
-#if defined(_WIN32) || defined(__APPLE__)
+#if defined(_WIN32) || (defined(__APPLE__) && !defined(HAVE_AMDGPU_DARWIN))
 #define RADV_SUPPORT_CALIBRATED_TIMESTAMPS 0
 #else
 #define RADV_SUPPORT_CALIBRATED_TIMESTAMPS 1
@@ -235,6 +236,21 @@ radv_vrs_attachment_enabled(const struct radv_physical_device *pdev)
 static bool
 radv_calibrated_timestamps_enabled(const struct radv_physical_device *pdev)
 {
+#ifdef HAVE_AMDGPU_DARWIN
+   /* Expose calibrated timestamps on Darwin only when the native kext advertises RDNA4N_CAP_TIMESTAMP
+    * (ABI 1.16+) and the hardware GPU clock query probe succeeded. */
+   if (pdev->drm_device_type == RADV_DRM_DEVICE_AMDGPU_DARWIN) {
+      struct radv_physical_device *mpdev = (struct radv_physical_device *)(uintptr_t)pdev;
+      bool has_timestamp = false;
+      simple_mtx_lock(&mpdev->drm_device_mtx);
+      radv_create_drm_device_locked(mpdev);
+      if (mpdev->drm_device)
+         has_timestamp = ac_drm_darwin_has_timestamp(mpdev->drm_device);
+      simple_mtx_unlock(&mpdev->drm_device_mtx);
+      if (!has_timestamp || !pdev->info.clock_crystal_freq)
+         return false;
+   }
+#endif
    return RADV_SUPPORT_CALIBRATED_TIMESTAMPS && !(pdev->info.family == CHIP_RAVEN || pdev->info.family == CHIP_RAVEN2);
 }
 

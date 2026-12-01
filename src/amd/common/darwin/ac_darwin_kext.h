@@ -52,8 +52,13 @@ enum acd_sel {
    /* ABI 1.14: WebKit-silent APP selector aliases */
    ACD_SEL_BO_CREATE_APP = 30,
    ACD_SEL_BO_IMPORT_HOST_APP = 31,
+   /* ABI 1.16: 64-bit hardware GPU timestamp counter (100 MHz SMUIO Golden TSC) */
+   ACD_SEL_QUERY_TIMESTAMP = 32,
    ACD_SEL_BUFFER_COPY_APP = 39,
 };
+
+/* The first ABI minor with RDNA4N_SEL_QUERY_TIMESTAMP / RDNA4N_CAP_TIMESTAMP. */
+#define ACD_ABI_MINOR_TIMESTAMP 16
 
 /* The first ABI minor with WebKit-silent APP selector aliases (30, 31, 39). */
 #define ACD_ABI_MINOR_WEBKIT_SAFE_APP 14
@@ -154,6 +159,8 @@ int acd_apply_chip_info(struct drm_amdgpu_info_device *dev, const struct acd_chi
                         uint32_t gb_addr_config);
 int acd_kext_query_video(struct acd_kext *k, struct rdna4n_video_info *info);
 bool acd_video_caps(const struct rdna4n_video_info *video, bool encode, struct drm_amdgpu_info_video_caps *caps);
+bool acd_kext_has_timestamp(struct acd_kext *k);
+int acd_kext_query_timestamp(struct acd_kext *k, uint64_t *ticks);
 int acd_kext_read_regs(struct acd_kext *k, uint32_t dword_offset, uint32_t count, uint32_t *vals);
 
 struct acd_bo_created {

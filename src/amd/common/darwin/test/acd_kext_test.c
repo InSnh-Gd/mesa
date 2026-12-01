@@ -53,6 +53,8 @@ struct fake {
    uint64_t bo_handle_override;
    uint32_t last_map_handle;
    bool last_map_wc;
+   uint64_t ts_ticks;
+   bool short_ts_out;
 };
 
 static int
@@ -133,6 +135,12 @@ fake_call(void *ctx, uint32_t sel, const uint64_t *sin, uint32_t nsin, const voi
       *stoutsz = sizeof(info) - (f->short_video_info ? 4 : 0);
       break;
    }
+   case ACD_SEL_QUERY_TIMESTAMP:
+      if (nsin != 0 || stinsz != 0 || !sout || !nsout || *nsout != 1 || stout || stoutsz)
+         return (int)ACD_KR_BAD_ARGUMENT;
+      sout[0] = f->ts_ticks;
+      *nsout = f->short_ts_out ? 0 : 1;
+      break;
    case ACD_SEL_BO_IMPORT_HOST_APP:
    case ACD_SEL_BO_IMPORT_HOST:
       sout[0] = f->has_bo_handle ? f->bo_handle_override : 5u;
@@ -182,6 +190,7 @@ test_errno_map(void)
    CHECK(acd_kr_to_errno(3, (int)ACD_KR_NOT_FOUND) == -ENOENT);
    CHECK(acd_kr_to_errno(5, (int)ACD_KR_UNSUPPORTED) == -EINVAL);
    CHECK(acd_kr_to_errno(ACD_SEL_HELLO, (int)ACD_KR_UNSUPPORTED) == -ENODEV);
+   CHECK(acd_kr_to_errno(ACD_SEL_QUERY_TIMESTAMP, (int)ACD_KR_UNSUPPORTED) == -ENOTSUP);
    CHECK(acd_kr_to_errno(3, (int)ACD_KR_NO_MEMORY) == -ENOMEM);
    CHECK(acd_kr_to_errno(3, (int)ACD_KR_NO_RESOURCES) == -ENOMEM);
    CHECK(acd_kr_to_errno(3, (int)ACD_KR_NOT_READY) == -ENODEV);
@@ -882,6 +891,57 @@ test_dynamic_max_bos(void)
    }
 }
 
+static void
+test_query_timestamp(void)
+{
+   CHECK(RDNA4N_ABI_MINOR >= ACD_ABI_MINOR_TIMESTAMP);
+   CHECK(RDNA4N_SEL_QUERY_TIMESTAMP == 32 && ACD_SEL_QUERY_TIMESTAMP == 32);
+   CHECK(RDNA4N_CAP_TIMESTAMP == (1u << 14));
+
+   /* Older ABI 1.15 kernel (no RDNA4N_CAP_TIMESTAMP): fail cleanly with -ENOTSUP before calling selector 32. */
+   struct fake f;
+   struct acd_kext *k = mk(&f);
+   f.abi_minor = 15;
+   f.info_flags = RDNA4N_INFO_S1B_POSITIVE | RDNA4N_INFO_NATIVE_BOOT;
+   CHECK(!acd_kext_has_timestamp(k));
+   f.ncalls = 0;
+   uint64_t ticks = 0xdeadbeefull;
+   CHECK(acd_kext_query_timestamp(k, &ticks) == -ENOTSUP);
+   CHECK(f.ncalls == 0 && ticks == 0xdeadbeefull);
+   acd_kext_destroy(k);
+
+   /* ABI 1.16 kernel (RDNA4N_CAP_TIMESTAMP advertised): queries selector 32 with shape(0, 1, 0, 0). */
+   k = mk(&f);
+   f.abi_minor = 16;
+   f.info_flags = RDNA4N_INFO_S1B_POSITIVE | RDNA4N_INFO_NATIVE_BOOT | RDNA4N_CAP_TIMESTAMP;
+   f.ts_ticks = 0x000000123456789aull;
+   CHECK(acd_kext_has_timestamp(k));
+   f.ncalls = 0;
+   ticks = 0;
+   CHECK(acd_kext_query_timestamp(k, &ticks) == 0);
+   CHECK(ticks == 0x000000123456789aull);
+   CHECK(f.ncalls == 1 && f.calls[0].sel == ACD_SEL_QUERY_TIMESTAMP &&
+         f.calls[0].nsin == 0 && f.calls[0].stinsz == 0);
+
+   /* Fail-closed checks: short output, kernel errors, and NULL arguments. */
+   f.short_ts_out = true;
+   ticks = 0x1111ull;
+   CHECK(acd_kext_query_timestamp(k, &ticks) == -EIO && ticks == 0x1111ull);
+   f.short_ts_out = false;
+
+   f.next_kr = (int)ACD_KR_UNSUPPORTED;
+   CHECK(acd_kext_query_timestamp(k, &ticks) == -ENOTSUP);
+   f.next_kr = (int)ACD_KR_TIMEOUT;
+   CHECK(acd_kext_query_timestamp(k, &ticks) == -ETIME);
+   f.next_kr = (int)ACD_KR_NOT_READY;
+   CHECK(acd_kext_query_timestamp(k, &ticks) == -ENODEV);
+   f.next_kr = 0;
+
+   CHECK(acd_kext_query_timestamp(NULL, &ticks) == -EINVAL);
+   CHECK(acd_kext_query_timestamp(k, NULL) == -EINVAL);
+   acd_kext_destroy(k);
+}
+
 int
 main(void)
 {
@@ -901,6 +961,7 @@ main(void)
    test_vcn_capabilities();
    test_bo_map_wc();
    test_dynamic_max_bos();
+   test_query_timestamp();
    printf("acd_kext_test: %d checks, %d failures\n", checks, failures);
    return failures != 0;
 }

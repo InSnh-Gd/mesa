@@ -75,6 +75,7 @@ struct acd_core {
    bool has_vm_prt; /* ABI 1.13+: rdna4n_info.flags & RDNA4N_CAP_VM_PRT */
    bool has_gfx12_dcc; /* rdna4n_info.flags & RDNA4N_CAP_GFX12_DCC */
    bool has_async_compute; /* rdna4n_info.flags & RDNA4N_CAP_ASYNC_COMPUTE */
+   bool has_timestamp; /* ABI 1.16+: rdna4n_info.flags & RDNA4N_CAP_TIMESTAMP and initial probe passed */
    uint64_t last_compute_seq; /* highest compute-tagged seqno submitted on this core (atomic) */
    struct rdna4n_video_info video;
    uint64_t last_vcn_seq;
@@ -229,6 +230,10 @@ acd_native_handshake(struct acd_core *c)
    c->has_vm_prt = (info.flags & RDNA4N_CAP_VM_PRT) != 0;
    c->has_gfx12_dcc = (info.flags & RDNA4N_CAP_GFX12_DCC) != 0;
    c->has_async_compute = (info.flags & RDNA4N_CAP_ASYNC_COMPUTE) != 0;
+   if (info.flags & RDNA4N_CAP_TIMESTAMP) {
+      uint64_t ts = 0;
+      c->has_timestamp = acd_kext_query_timestamp(kext, &ts) == 0;
+   }
    if (info.flags & RDNA4N_CAP_VCN_UNIFIED) {
       struct drm_amdgpu_info_video_caps caps;
       if (acd_kext_query_video(kext, &c->video) ||
@@ -700,6 +705,18 @@ acd_info(struct acd_device *dev, const struct drm_amdgpu_info *info)
          return -EINVAL;
       acd_video_caps(&dev->core->video, info->video_cap.type == AMDGPU_INFO_VIDEO_CAPS_ENCODE, out);
       return 0;
+   case AMDGPU_INFO_TIMESTAMP: {
+      if (info->return_size < sizeof(uint64_t) || !out)
+         return -EINVAL;
+      if (!dev->core->kext || !dev->core->has_timestamp)
+         return -ENOTSUP;
+      uint64_t ticks = 0;
+      int r = acd_kext_query_timestamp(dev->core->kext, &ticks);
+      if (r)
+         return r;
+      *(uint64_t *)out = ticks;
+      return 0;
+   }
    default:
       /* the drm-shim also answers -EINVAL here */
       return -EINVAL;
@@ -1171,6 +1188,13 @@ bool
 acd_device_has_vm_prt(acd_device_handle dev)
 {
    return dev && !dev->host_bo && dev->core && dev->core->kext && dev->core->has_vm_prt;
+}
+
+/* Hardware GPU timestamp query requires ABI 1.16+ RDNA4N_CAP_TIMESTAMP and a passing probe. */
+bool
+acd_device_has_timestamp(acd_device_handle dev)
+{
+   return dev && !dev->host_bo && dev->core && dev->core->kext && dev->core->has_timestamp;
 }
 
 int

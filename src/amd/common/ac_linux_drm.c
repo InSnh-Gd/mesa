@@ -82,6 +82,13 @@ bool ac_drm_darwin_has_vm_prt(ac_drm_device *dev)
 {
    return dev && dev->is_darwin && acd_device_has_vm_prt(dev->ddev);
 }
+
+/* Darwin-only: the kernel advertised RDNA4N_CAP_TIMESTAMP (ABI >= 1.16), so AMDGPU_INFO_TIMESTAMP works. */
+bool ac_drm_darwin_has_timestamp(ac_drm_device *dev);
+bool ac_drm_darwin_has_timestamp(ac_drm_device *dev)
+{
+   return dev && dev->is_darwin && acd_device_has_timestamp(dev->ddev);
+}
 #endif
 
 int ac_drm_device_initialize(int fd, bool is_virtio,
