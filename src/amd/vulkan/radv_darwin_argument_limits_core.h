@@ -76,6 +76,7 @@ radv_darwin_gc_for_device(uint32_t device_id, uint32_t *gc_version)
          *gc_version = 0x0c0000;
       return 1;
    case 0x7550:
+   case 0x7551:
       if (gc_version)
          *gc_version = 0x0c0001;
       return 1;
