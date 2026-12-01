@@ -85,6 +85,8 @@ enum acd_sel {
 #define ACD_TIMEOUT_INFINITE    0xffffffffffffffffull /* == AMDGPU_TIMEOUT_INFINITE */
 #define ACD_GB_ADDR_CONFIG_GFX1201 0x08200545u
 #define ACD_GB_ADDR_CONFIG_REG     0x263eu
+#define ACD_MIN_BOS                256u
+#define ACD_MAX_BOS_CAP            65536u
 
 struct acd_kext_ops {
    /* IOConnectCallMethod; returns the kern_return_t / IOReturn. */
@@ -133,6 +135,8 @@ bool acd_wait_expired(uint64_t abs_deadline_ns, uint64_t now_ns);
 uint32_t acd_canon_bits_ok(uint64_t va); /* 1 if bits 63..47 are all equal */
 bool acd_hello_vmid_ok(uint32_t vmid);
 bool acd_gb_addr_config_valid(uint32_t gb);
+bool acd_max_bos_valid(uint32_t max_bos);
+uint32_t acd_kext_max_bos(const struct acd_kext *k);
 
 struct acd_hello {
    uint32_t abi, build, max_ibs, vmid;

@@ -52,7 +52,8 @@ struct mock_map {
 struct mock {
    pthread_mutex_t lock;
    bool hello;
-   struct mock_bo bo[RDNA4N_MAX_BOS];
+   uint32_t max_bos;
+   struct mock_bo *bo; /* [max_bos], handles 1..max_bos-1 */
    struct mock_map maps[MOCK_MAX_MAPS];
    bool ctx[RDNA4N_MAX_CTX + 1];
    uint64_t vis_used, hi_used, gtt_used;
@@ -114,7 +115,7 @@ mock_trace(void)
 static struct mock_bo *
 find_bo(struct mock *m, uint32_t h)
 {
-   if (h == 0 || h >= RDNA4N_MAX_BOS || !m->bo[h].used)
+   if (h == 0 || h >= m->max_bos || !m->bo[h].used)
       return NULL;
    return &m->bo[h];
 }
@@ -161,9 +162,9 @@ do_bo_create(struct mock *m, const struct rdna4n_gem_create_in *in, uint64_t *so
    }
 
    uint32_t h = 1;
-   while (h < RDNA4N_MAX_BOS && m->bo[h].used)
+   while (h < m->max_bos && m->bo[h].used)
       h++;
-   if (h >= RDNA4N_MAX_BOS)
+   if (h >= m->max_bos)
       return ACD_KR_NO_RESOURCES;
 
    void *mem = NULL;
@@ -747,7 +748,7 @@ mock_call(void *ctx, uint32_t sel, const uint64_t *sin, uint32_t nsin, const voi
       inf.va_low_last = 0x7FFFFFFFFFFFull;
       inf.va_high_first = 0xFFFF800000000000ull;
       inf.va_high_last = 0xFFFFFFFFFFFFFFFFull;
-      inf.max_bos = RDNA4N_MAX_BOS;
+      inf.max_bos = m->max_bos;
       inf.fence_slots = RDNA4N_FENCE_SLOTS;
       memcpy(stout, &inf, sizeof(inf));
       *stoutsz = sizeof(inf);
@@ -890,9 +891,12 @@ static void
 mock_close(void *ctx)
 {
    struct mock *m = ctx;
-   for (uint32_t h = 1; h < RDNA4N_MAX_BOS; h++)
-      if (m->bo[h].used)
-         free(m->bo[h].mem);
+   if (m->bo) {
+      for (uint32_t h = 1; h < m->max_bos; h++)
+         if (m->bo[h].used)
+            free(m->bo[h].mem);
+      free(m->bo);
+   }
    fprintf(stderr, "radv-darwin: mock client closed: %llu submits, %llu seqs\n",
            (unsigned long long)m->submits, (unsigned long long)m->emitted);
    pthread_mutex_destroy(&m->lock);
@@ -921,6 +925,31 @@ acd_mock_open(struct acd_kext **out)
       pthread_mutex_unlock(&g_open_lock);
       return -ENOMEM;
    }
+   uint32_t max_bos = RDNA4N_MAX_BOS;
+   const char *max_bos_env = getenv("RADV_DARWIN_MOCK_MAX_BOS");
+   if (max_bos_env && max_bos_env[0]) {
+      char *end = NULL;
+      unsigned long v = strtoul(max_bos_env, &end, 10);
+      if (!end || *end != '\0' || v > UINT32_MAX || !acd_max_bos_valid((uint32_t)v)) {
+         fprintf(stderr, "radv-darwin: mock: invalid RADV_DARWIN_MOCK_MAX_BOS '%s' (expected %u..%u)\n",
+                 max_bos_env, ACD_MIN_BOS, ACD_MAX_BOS_CAP);
+         free(m);
+         pthread_mutex_lock(&g_open_lock);
+         g_open = false;
+         pthread_mutex_unlock(&g_open_lock);
+         return -EINVAL;
+      }
+      max_bos = (uint32_t)v;
+   }
+   m->max_bos = max_bos;
+   m->bo = calloc(m->max_bos, sizeof(*m->bo));
+   if (!m->bo) {
+      free(m);
+      pthread_mutex_lock(&g_open_lock);
+      g_open = false;
+      pthread_mutex_unlock(&g_open_lock);
+      return -ENOMEM;
+   }
    pthread_mutex_init(&m->lock, NULL);
    m->t0_ns = mnow();
    m->front = m->pending = -1;
@@ -935,7 +964,7 @@ acd_mock_open(struct acd_kext **out)
       .unmap = mock_unmap,
       .close = mock_close,
    };
-   fprintf(stderr, "radv-darwin: RADV_DARWIN_MOCK=1: in-process mock kext (no GPU)\n");
+   fprintf(stderr, "radv-darwin: RADV_DARWIN_MOCK=1: in-process mock kext (no GPU, max_bos=%u)\n", m->max_bos);
    *out = acd_kext_create(&ops, m);
    return *out ? 0 : -ENOMEM;
 }

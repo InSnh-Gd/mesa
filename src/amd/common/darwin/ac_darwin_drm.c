@@ -83,7 +83,8 @@ struct acd_core {
    struct amdgpu_va_manager *va_mgr;
    struct util_sync_provider *sync; /* master; every device holds a clone */
    pthread_mutex_t bo_lock;
-   struct amdgpu_bo *bos[RDNA4N_MAX_BOS]; /* by kext handle */
+   uint32_t max_bos;
+   struct amdgpu_bo **bos; /* [max_bos], indexed by kext handle (1..max_bos-1) */
 };
 
 struct acd_device {
@@ -219,6 +220,12 @@ acd_native_handshake(struct acd_core *c)
       fprintf(stderr, "radv-darwin: QueryInfo failed: %d\n", r);
       return r;
    }
+   if (!acd_max_bos_valid(info.max_bos)) {
+      fprintf(stderr, "radv-darwin: invalid kext max_bos %u (expected %u..%u)\n",
+              info.max_bos, ACD_MIN_BOS, ACD_MAX_BOS_CAP);
+      return -EIO;
+   }
+   c->max_bos = info.max_bos;
    c->has_vm_prt = (info.flags & RDNA4N_CAP_VM_PRT) != 0;
    c->has_gfx12_dcc = (info.flags & RDNA4N_CAP_GFX12_DCC) != 0;
    c->has_async_compute = (info.flags & RDNA4N_CAP_ASYNC_COMPUTE) != 0;
@@ -296,9 +303,9 @@ acd_native_handshake(struct acd_core *c)
    static bool logged;
    if (!logged) {
       logged = true;
-      fprintf(stderr, "radv-darwin: native kext: ABI %u.%u, build %u, VMID %u, max %u IBs/submit, GB_ADDR_CONFIG "
-                      "0x%08x, chip %s, GC 0x%06x, VRAM %llu MiB visible + %llu MiB hi, GTT cap %llu MiB\n",
-              h.abi, h.minor, h.build, h.vmid, h.max_ibs, gb, c->chip->name, info.gc_version,
+      fprintf(stderr, "radv-darwin: native kext: ABI %u.%u, build %u, VMID %u, max %u IBs/submit, max %u BOs, "
+                      "GB_ADDR_CONFIG 0x%08x, chip %s, GC 0x%06x, VRAM %llu MiB visible + %llu MiB hi, GTT cap %llu MiB\n",
+              h.abi, h.minor, h.build, h.vmid, h.max_ibs, c->max_bos, gb, c->chip->name, info.gc_version,
               (unsigned long long)(info.vram_vis_total >> 20),
               (unsigned long long)(info.vram_hi_total >> 20), (unsigned long long)(info.gtt_cap >> 20));
    }
@@ -325,13 +332,20 @@ acd_core_create(bool host_bo, struct acd_core **out)
 
    int r;
    if (host_bo) {
+      c->max_bos = RDNA4N_MAX_BOS;
       r = acd_select_chip(c, 0, false);
    } else {
       r = acd_kext_open(&c->kext);
       if (r == 0)
          r = acd_native_handshake(c);
+      if (r == 0) {
+         c->bos = calloc(c->max_bos, sizeof(*c->bos));
+         if (!c->bos)
+            r = -ENOMEM;
+      }
    }
    if (r) {
+      free(c->bos);
       acd_kext_destroy(c->kext);
       pthread_mutex_destroy(&c->bo_lock);
       free(c);
@@ -345,6 +359,7 @@ acd_core_create(bool host_bo, struct acd_core **out)
       free(c->va_mgr);
       if (c->sync)
          c->sync->finalize(c->sync);
+      free(c->bos);
       acd_kext_destroy(c->kext);
       pthread_mutex_destroy(&c->bo_lock);
       free(c);
@@ -365,8 +380,11 @@ acd_core_destroy(struct acd_core *c)
    amdgpu_va_manager_deinit(c->va_mgr);
    free(c->va_mgr);
    /* BOs RADV leaked: the kext frees them at close; only the Mesa side is released here. */
-   for (uint32_t i = 0; i < RDNA4N_MAX_BOS; i++)
-      free(c->bos[i]);
+   if (c->bos) {
+      for (uint32_t i = 0; i < c->max_bos; i++)
+         free(c->bos[i]);
+      free(c->bos);
+   }
    acd_kext_destroy(c->kext); /* IOServiceClose */
    c->sync->finalize(c->sync); /* clones keep the syncobj state alive as long as they need it */
    pthread_mutex_destroy(&c->bo_lock);
@@ -694,7 +712,7 @@ static struct amdgpu_bo *
 bo_lookup(struct acd_device *dev, uint32_t handle)
 {
    struct amdgpu_bo *b = NULL;
-   if (handle && handle < RDNA4N_MAX_BOS) {
+   if (handle && dev->core->bos && handle < dev->core->max_bos) {
       pthread_mutex_lock(&dev->core->bo_lock);
       b = dev->core->bos[handle];
       pthread_mutex_unlock(&dev->core->bo_lock);
@@ -1031,6 +1049,13 @@ acd_bo_alloc(acd_device_handle dev, struct amdgpu_bo_alloc_request *req, amdgpu_
       free(b);
       return r;
    }
+   if (c.handle == 0 || !dev->core->bos || c.handle >= dev->core->max_bos) {
+      fprintf(stderr, "radv-darwin: kext returned out-of-range BO handle %u (max %u)\n",
+              c.handle, dev->core->max_bos);
+      (void)acd_kext_bo_free(dev->core->kext, c.handle);
+      free(b);
+      return -EIO;
+   }
    b->handle = c.handle;
    b->size = c.size;
    b->placed_domain = c.domain;
@@ -1085,7 +1110,7 @@ acd_bo_free(acd_device_handle dev, amdgpu_bo_handle bo)
    }
    const uint32_t handle = bo->handle;
    pthread_mutex_lock(&dev->core->bo_lock);
-   if (handle < RDNA4N_MAX_BOS && dev->core->bos[handle] == bo)
+   if (dev->core->bos && handle < dev->core->max_bos && dev->core->bos[handle] == bo)
       dev->core->bos[handle] = NULL;
    pthread_mutex_unlock(&dev->core->bo_lock);
    int r2 = acd_kext_bo_free(dev->core->kext, handle);
@@ -1165,6 +1190,13 @@ acd_create_bo_from_user_mem(acd_device_handle dev, void *cpu, uint64_t size, amd
    if (r) {
       free(b);
       return r;
+   }
+   if (c.handle == 0 || !dev->core->bos || c.handle >= dev->core->max_bos) {
+      fprintf(stderr, "radv-darwin: kext returned out-of-range imported BO handle %u (max %u)\n",
+              c.handle, dev->core->max_bos);
+      (void)acd_kext_bo_free(dev->core->kext, c.handle);
+      free(b);
+      return -EIO;
    }
    b->handle = c.handle;
    b->size = c.size;

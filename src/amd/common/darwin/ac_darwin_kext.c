@@ -99,6 +99,7 @@ struct acd_kext {
    void *ctx;
    bool is_accel_route;
    atomic_uint abi_minor;
+   atomic_uint max_bos;
    atomic_bool submit_lost;
    atomic_int buffer_support;
    atomic_int vm_prt_support;
@@ -140,6 +141,7 @@ acd_kext_create(const struct acd_kext_ops *ops, void *ctx)
    k->ctx = ctx;
    k->is_accel_route = false;
    atomic_init(&k->abi_minor, 0u);
+   atomic_init(&k->max_bos, 0u);
    atomic_init(&k->submit_lost, false);
    atomic_init(&k->buffer_support, 0);
    atomic_init(&k->vm_prt_support, 0);
@@ -361,6 +363,21 @@ acd_kext_hello(struct acd_kext *k, struct acd_hello *out)
    return -EINVAL;
 }
 
+bool
+acd_max_bos_valid(uint32_t max_bos)
+{
+   return max_bos >= ACD_MIN_BOS && max_bos <= ACD_MAX_BOS_CAP;
+}
+
+uint32_t
+acd_kext_max_bos(const struct acd_kext *k)
+{
+   if (!k)
+      return RDNA4N_MAX_BOS;
+   const uint32_t m = atomic_load(&k->max_bos);
+   return m ? m : RDNA4N_MAX_BOS;
+}
+
 int
 acd_kext_query_info(struct acd_kext *k, struct rdna4n_info *info)
 {
@@ -370,6 +387,12 @@ acd_kext_query_info(struct acd_kext *k, struct rdna4n_info *info)
    if (r)
       return r;
    if (sz != sizeof(*info))
+      return -EIO;
+   if (!acd_max_bos_valid(info->max_bos))
+      return -EIO;
+   uint32_t expected = 0u;
+   if (!atomic_compare_exchange_strong(&k->max_bos, &expected, info->max_bos) &&
+       expected != info->max_bos)
       return -EIO;
    if (atomic_load(&k->abi_minor) == 0u && info->reserved[2] != 0u)
       atomic_store(&k->abi_minor, info->reserved[2]);
@@ -567,7 +590,8 @@ acd_kext_bo_create(struct acd_kext *k, const struct rdna4n_gem_create_in *in, st
    int r = kcall(k, sel, NULL, 0, in, sizeof(*in), sout, &nout, NULL, NULL);
    if (r)
       return r;
-   if (nout != 4 || sout[0] == 0 || sout[0] >= RDNA4N_MAX_BOS)
+   const uint32_t max_bos = acd_kext_max_bos(k);
+   if (nout != 4 || sout[0] == 0 || sout[0] >= max_bos)
       return -EIO;
    out->handle = (uint32_t)sout[0];
    out->size = sout[1];
@@ -596,7 +620,8 @@ acd_kext_bo_import_host(struct acd_kext *k, void *host, uint64_t size, struct ac
    int r = kcall(k, sel, sin, 4, NULL, 0, sout, &nout, NULL, NULL);
    if (r)
       return r;
-   if (nout != 4 || sout[0] == 0 || sout[0] >= RDNA4N_MAX_BOS)
+   const uint32_t max_bos = acd_kext_max_bos(k);
+   if (nout != 4 || sout[0] == 0 || sout[0] >= max_bos)
       return -EIO;
    out->handle = (uint32_t)sout[0];
    out->size = sout[1];
