@@ -1140,9 +1140,9 @@ int
 acd_kext_call(struct acd_kext *k, uint32_t sel, const uint64_t *sin, uint32_t nsin, const void *stin, size_t stinsz,
               uint64_t *sout, uint32_t *nsout, void *stout, size_t *stoutsz)
 {
-   if (sel < ACD_SEL_SCANX_ACQUIRE || sel > ACD_SEL_SCANX_RELEASE)
+   if (sel != ACD_SEL_SCAN_REGISTER && (sel < ACD_SEL_SCANX_ACQUIRE || sel > ACD_SEL_SCANX_RELEASE))
       return -EPERM;
-   if (sel == ACD_SEL_SCANX_REGISTER || sel == ACD_SEL_SCANX_PRESENT)
+   if (sel == ACD_SEL_SCAN_REGISTER || sel == ACD_SEL_SCANX_REGISTER || sel == ACD_SEL_SCANX_PRESENT)
       acd_sfence(); /* CPU-written (WC) scanout pixels must be visible before the flip */
    return kcall(k, sel, sin, nsin, stin, stinsz, sout, nsout, stout, stoutsz);
 }

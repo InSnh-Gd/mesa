@@ -465,11 +465,16 @@ test_scanx_call(void)
    nout = 2;
    CHECK(acd_kext_call(k, ACD_SEL_SCANX_REGISTER, one, 1, &reg, sizeof(reg), sout, &nout, NULL, NULL) == 0);
    CHECK(f.ncalls == 2 && f.calls[1].sel == 23 && f.calls[1].nsin == 1 && f.calls[1].stinsz == 32);
+   /* primary scanout registration with explicit format (e.g. ARGB2101010 HDR10) */
+   struct rdna4n_scan_reg reg10 = {.handle = 9, .pitch_bytes = 10240, .height = 1440, .width = 2560, .format = RDNA4N_SCAN_FMT_ARGB2101010};
+   nout = 2;
+   CHECK(acd_kext_call(k, ACD_SEL_SCAN_REGISTER, NULL, 0, &reg10, sizeof(reg10), sout, &nout, NULL, NULL) == 0);
+   CHECK(f.ncalls == 3 && f.calls[2].sel == 11 && f.calls[2].nsin == 0 && f.calls[2].stinsz == 32);
    /* anything else is refused BEFORE the kernel is asked */
-   const uint32_t bad[] = {0, 2, 3, 7, 9, 10, 14, 15, 16, 19, 20, 21, 27, 255};
+   const uint32_t bad[] = {0, 2, 3, 7, 9, 10, 12, 13, 14, 15, 16, 19, 20, 21, 27, 255};
    for (unsigned i = 0; i < sizeof(bad) / sizeof(bad[0]); i++)
       CHECK(acd_kext_call(k, bad[i], one, 1, NULL, 0, sout, &nout, NULL, NULL) == -EPERM);
-   CHECK(f.ncalls == 2);
+   CHECK(f.ncalls == 3);
    f.next_kr = (int)ACD_KR_UNSUPPORTED;
    CHECK(acd_kext_call(k, ACD_SEL_SCANX_ACQUIRE, one, 1, NULL, 0, sout, &nout, NULL, NULL) == -EINVAL); /* a latch OFF in the kernel */
    f.next_kr = (int)ACD_KR_BUSY;

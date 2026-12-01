@@ -260,7 +260,8 @@ struct rdna4n_video_info {
 /* ---- ABI 1.1: native scanout (kext 0.0.603) ------------------------------------------------------------------------------------ */
 #define RDNA4N_SCAN_MAX_SLOTS   3u
 #define RDNA4N_SCAN_NO_SLOT     0xFFFFFFFFu
-#define RDNA4N_SCAN_FMT_ARGB8888 8u          /* HUBP SURFACE_PIXEL_FORMAT 8: dword 0xAARRGGBB = VK_FORMAT_B8G8R8A8_UNORM memory order */
+#define RDNA4N_SCAN_FMT_ARGB8888    8u       /* HUBP SURFACE_PIXEL_FORMAT 8: dword 0xAARRGGBB = VK_FORMAT_B8G8R8A8_UNORM memory order */
+#define RDNA4N_SCAN_FMT_ARGB2101010 10u      /* HUBP SURFACE_PIXEL_FORMAT 10: ARGB2101010 = VK_FORMAT_A2R10G10B10_UNORM_PACK32 ('l10r') */
 /* rdna4n_scan_query.flags */
 #define RDNA4N_SCANQ_LIT        (1u << 0)    /* OTG0 is master-enabled */
 #define RDNA4N_SCANQ_NATIVE     (1u << 1)    /* native boot (S1b gate accepted) */
