@@ -47,6 +47,10 @@ struct fake {
    uint32_t chip_words;
    uint32_t abi_minor;
    bool short_video_info;
+   bool has_max_bos;
+   uint32_t max_bos;
+   bool has_bo_handle;
+   uint64_t bo_handle_override;
    uint32_t last_map_handle;
    bool last_map_wc;
 };
@@ -95,6 +99,7 @@ fake_call(void *ctx, uint32_t sel, const uint64_t *sin, uint32_t nsin, const voi
       memset(&inf, 0, sizeof(inf));
       inf.abi_version = RDNA4N_ABI_VERSION;
       inf.flags = f->info_flags;
+      inf.max_bos = f->has_max_bos ? f->max_bos : RDNA4N_MAX_BOS;
       memcpy(stout, &inf, sizeof(inf));
       *stoutsz = sizeof(inf);
       if (nsout && *nsout == 8) {
@@ -104,6 +109,16 @@ fake_call(void *ctx, uint32_t sel, const uint64_t *sin, uint32_t nsin, const voi
          memcpy(sout, chip, sizeof(chip));
          *nsout = f->chip_words;
       }
+      break;
+   }
+   case ACD_SEL_BO_CREATE_APP:
+   case ACD_SEL_BO_CREATE: {
+      const struct rdna4n_gem_create_in *in = stin;
+      sout[0] = f->has_bo_handle ? f->bo_handle_override : 1u;
+      sout[1] = in ? in->bo_size : 4096u;
+      sout[2] = RDNA4N_GEM_DOMAIN_VRAM;
+      sout[3] = RDNA4N_PLACED_CPU_MAPPABLE;
+      *nsout = 4;
       break;
    }
    case ACD_SEL_QUERY_VIDEO: {
@@ -118,8 +133,10 @@ fake_call(void *ctx, uint32_t sel, const uint64_t *sin, uint32_t nsin, const voi
       *stoutsz = sizeof(info) - (f->short_video_info ? 4 : 0);
       break;
    }
+   case ACD_SEL_BO_IMPORT_HOST_APP:
    case ACD_SEL_BO_IMPORT_HOST:
-      sout[0] = 5; sout[1] = sin[1]; sout[2] = 0; sout[3] = RDNA4N_PLACED_HOST_IMPORT;
+      sout[0] = f->has_bo_handle ? f->bo_handle_override : 5u;
+      sout[1] = sin[1]; sout[2] = 0; sout[3] = RDNA4N_PLACED_HOST_IMPORT;
       *nsout = 4;
       break;
    case ACD_SEL_CTX:
@@ -785,6 +802,81 @@ test_multi_sku_topology_and_vmid(void)
    CHECK(acd_apply_chip_info(&dev, &bad, ACD_GB_ADDR_CONFIG_GFX1201) == -EINVAL);
 }
 
+static void
+test_dynamic_max_bos(void)
+{
+   CHECK(!acd_max_bos_valid(0));
+   CHECK(!acd_max_bos_valid(1));
+   CHECK(!acd_max_bos_valid(ACD_MIN_BOS - 1));
+   CHECK(acd_max_bos_valid(ACD_MIN_BOS));
+   CHECK(acd_max_bos_valid(4096));
+   CHECK(acd_max_bos_valid(16384));
+   CHECK(acd_max_bos_valid(ACD_MAX_BOS_CAP));
+   CHECK(!acd_max_bos_valid(ACD_MAX_BOS_CAP + 1));
+   CHECK(!acd_max_bos_valid(UINT32_MAX));
+
+   /* Legacy kernel reporting max_bos = 4096: accepts 1..4095, rejects >= 4096. */
+   struct fake f;
+   struct acd_kext *k = mk(&f);
+   struct rdna4n_info info;
+   struct rdna4n_gem_create_in req = {.bo_size = 4096, .alignment = 4096, .domains = RDNA4N_GEM_DOMAIN_VRAM};
+   struct acd_bo_created bo;
+   struct acd_bo_imported imp;
+   void *host = (void *)(uintptr_t)0x1000000;
+
+   f.has_max_bos = true;
+   f.max_bos = 4096;
+   f.has_bo_handle = true;
+   CHECK(acd_kext_query_info(k, &info) == 0 && info.max_bos == 4096 && acd_kext_max_bos(k) == 4096);
+   f.bo_handle_override = 0;
+   CHECK(acd_kext_bo_create(k, &req, &bo) == -EIO);
+   CHECK(acd_kext_bo_import_host(k, host, 4096, &imp) == -EIO);
+   f.bo_handle_override = 4095;
+   CHECK(acd_kext_bo_create(k, &req, &bo) == 0 && bo.handle == 4095);
+   CHECK(acd_kext_bo_import_host(k, host, 4096, &imp) == 0 && imp.handle == 4095);
+   f.bo_handle_override = 4096;
+   CHECK(acd_kext_bo_create(k, &req, &bo) == -EIO);
+   CHECK(acd_kext_bo_import_host(k, host, 4096, &imp) == -EIO);
+   f.bo_handle_override = 8192;
+   CHECK(acd_kext_bo_create(k, &req, &bo) == -EIO);
+   /* Mid-session max_bos change is refused fail-closed. */
+   f.max_bos = 16384;
+   CHECK(acd_kext_query_info(k, &info) == -EIO);
+   acd_kext_destroy(k);
+
+   /* Extended kernel reporting max_bos = 16384: accepts 8192 and 16383, rejects 0 and >= 16384. */
+   k = mk(&f);
+   f.has_max_bos = true;
+   f.max_bos = 16384;
+   f.has_bo_handle = true;
+   CHECK(acd_kext_query_info(k, &info) == 0 && info.max_bos == 16384 && acd_kext_max_bos(k) == 16384);
+   f.bo_handle_override = 0;
+   CHECK(acd_kext_bo_create(k, &req, &bo) == -EIO);
+   CHECK(acd_kext_bo_import_host(k, host, 4096, &imp) == -EIO);
+   f.bo_handle_override = 8192;
+   CHECK(acd_kext_bo_create(k, &req, &bo) == 0 && bo.handle == 8192);
+   CHECK(acd_kext_bo_import_host(k, host, 4096, &imp) == 0 && imp.handle == 8192);
+   f.bo_handle_override = 16383;
+   CHECK(acd_kext_bo_create(k, &req, &bo) == 0 && bo.handle == 16383);
+   CHECK(acd_kext_bo_import_host(k, host, 4096, &imp) == 0 && imp.handle == 16383);
+   f.bo_handle_override = 16384;
+   CHECK(acd_kext_bo_create(k, &req, &bo) == -EIO);
+   CHECK(acd_kext_bo_import_host(k, host, 4096, &imp) == -EIO);
+   f.bo_handle_override = 16385;
+   CHECK(acd_kext_bo_create(k, &req, &bo) == -EIO);
+   acd_kext_destroy(k);
+
+   /* Fail-closed rejection of out-of-range kernel max_bos values. */
+   const uint32_t bad_caps[] = {0, 1, ACD_MIN_BOS - 1, ACD_MAX_BOS_CAP + 1, UINT32_MAX};
+   for (unsigned i = 0; i < sizeof(bad_caps) / sizeof(bad_caps[0]); i++) {
+      k = mk(&f);
+      f.has_max_bos = true;
+      f.max_bos = bad_caps[i];
+      CHECK(acd_kext_query_info(k, &info) == -EIO);
+      acd_kext_destroy(k);
+   }
+}
+
 int
 main(void)
 {
@@ -803,6 +895,7 @@ main(void)
    test_vcn_abi();
    test_vcn_capabilities();
    test_bo_map_wc();
+   test_dynamic_max_bos();
    printf("acd_kext_test: %d checks, %d failures\n", checks, failures);
    return failures != 0;
 }
