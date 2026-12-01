@@ -70,6 +70,7 @@ struct acd_core {
    struct drm_amdgpu_info_device device_info;
    const char *marketing;
    uint64_t vram_bytes;
+   uint32_t gb_addr_config; /* live GB_ADDR_CONFIG from kext QueryInfo/ReadRegs */
    uint32_t minor; /* ABI minor the kernel reported */
    bool has_vm_prt; /* ABI 1.13+: rdna4n_info.flags & RDNA4N_CAP_VM_PRT */
    bool has_gfx12_dcc; /* rdna4n_info.flags & RDNA4N_CAP_GFX12_DCC */
@@ -241,9 +242,21 @@ acd_native_handshake(struct acd_core *c)
       c->device_info.pci_rev = chip.pci_rev;
       c->device_info.cu_active_number = chip.cu_count;
       memset(c->device_info.cu_bitmap, 0, sizeof(c->device_info.cu_bitmap));
+      unsigned active_ses = 0;
       for (unsigned se = 0; se < 4; ++se) {
          c->device_info.cu_bitmap[se][0] = (uint32_t)chip.se_masks[se];
          c->device_info.cu_bitmap[se][1] = (uint32_t)(chip.se_masks[se] >> 32);
+         if (chip.se_masks[se])
+            active_ses++;
+      }
+      if (chip.device_id == 0x7550 && chip.pci_rev == 0xc2) {
+         /* RX 9070 GRE: 192-bit bus, 48 MiB MALL, 6 MiB GL2 (24/32 TCCs), 12 RBs. */
+         c->device_info.vram_bit_width = 192;
+         c->device_info.mall_size = UINT64_C(48) * 1024 * 1024;
+         c->device_info.tcc_disabled_mask = UINT64_C(0xff000000);
+         c->device_info.gl2c_cache_size = 6144;
+         if (active_ses == 4)
+            c->device_info.enabled_rb_pipes_mask = 0x7777;
       }
    }
 
@@ -267,12 +280,14 @@ acd_native_handshake(struct acd_core *c)
          return r;
       }
    }
-   if (gb != canned_gb && !env_is_1("RADV_DARWIN_ALLOW_ADDRCFG")) {
+   const bool accept_live_gb = (info.flags & RDNA4N_CAP_CHIP_INFO) && gb != 0 && gb != 0xffffffffu;
+   if (gb != canned_gb && !accept_live_gb && !env_is_1("RADV_DARWIN_ALLOW_ADDRCFG")) {
       fprintf(stderr, "radv-darwin: live GB_ADDR_CONFIG 0x%08x != canned %s 0x%08x (set "
                       "RADV_DARWIN_ALLOW_ADDRCFG=1 to override)\n",
               gb, c->canned->name, canned_gb);
       return -ENODEV;
    }
+   c->gb_addr_config = gb;
 
    /* The canned VA ranges must lie inside the kernel's. */
    const struct drm_amdgpu_info_device *di = &c->canned->dev;
@@ -617,6 +632,12 @@ acd_info(struct acd_device *dev, const struct drm_amdgpu_info *info)
    case AMDGPU_INFO_READ_MMR_REG:
       info_read_mmr_reg(d, info->read_mmr_reg.dword_offset, info->read_mmr_reg.count,
                         info->read_mmr_reg.instance, out);
+      if (dev->core && dev->core->gb_addr_config &&
+          info->read_mmr_reg.dword_offset <= ACD_GB_ADDR_CONFIG_REG &&
+          info->read_mmr_reg.count > ACD_GB_ADDR_CONFIG_REG - info->read_mmr_reg.dword_offset) {
+         ((uint32_t *)out)[ACD_GB_ADDR_CONFIG_REG - info->read_mmr_reg.dword_offset] =
+            dev->core->gb_addr_config;
+      }
       return 0;
    case AMDGPU_INFO_DEV_INFO:
       *(struct drm_amdgpu_info_device *)out = dev->core->device_info;
