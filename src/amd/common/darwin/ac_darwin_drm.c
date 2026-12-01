@@ -163,7 +163,11 @@ acd_pci_marketing_name(uint32_t device_id, uint32_t rev)
       default: return "AMD Radeon RX 9060 XT";
       }
    case 0x7551:
-      return rev == 0xc1 ? "AMD Radeon AI PRO R9700S" : "AMD Radeon AI PRO R9700";
+      switch (rev) {
+      case 0xc1: return "AMD Radeon AI PRO R9700S";
+      case 0xc8: return "AMD Radeon AI PRO R9600D";
+      default: return "AMD Radeon AI PRO R9700";
+      }
    default:
       return "AMD Radeon RDNA 4";
    }
@@ -205,9 +209,9 @@ acd_native_handshake(struct acd_core *c)
       fprintf(stderr, "radv-darwin: kext ABI %u != Mesa ABI %u\n", h.abi, RDNA4N_ABI_VERSION);
       return -ENODEV;
    }
-   if (h.max_ibs != RDNA4N_MAX_IBS || h.vmid != 8)
-      fprintf(stderr, "radv-darwin: note: kext reports max_ibs %u vmid %u (contract: %u / 8)\n", h.max_ibs, h.vmid,
-              RDNA4N_MAX_IBS);
+   if (h.max_ibs != RDNA4N_MAX_IBS || !acd_hello_vmid_ok(h.vmid))
+      fprintf(stderr, "radv-darwin: note: kext reports max_ibs %u vmid %u (contract: %u / 0 or 8..15)\n",
+              h.max_ibs, h.vmid, RDNA4N_MAX_IBS);
 
    struct rdna4n_info info;
    r = acd_kext_query_info(kext, &info);
@@ -229,37 +233,6 @@ acd_native_handshake(struct acd_core *c)
    if (r)
       return r;
 
-   if (info.flags & RDNA4N_CAP_CHIP_INFO) {
-      struct acd_chip_info chip;
-      r = acd_kext_query_chip_info(kext, &chip);
-      if (r) {
-         fprintf(stderr, "radv-darwin: QueryInfo chip geometry failed: %d\n", r);
-         return r;
-      }
-      c->marketing = acd_pci_marketing_name(chip.device_id, chip.pci_rev);
-      c->vram_bytes = chip.vram_bytes;
-      c->device_info.device_id = chip.device_id;
-      c->device_info.pci_rev = chip.pci_rev;
-      c->device_info.cu_active_number = chip.cu_count;
-      memset(c->device_info.cu_bitmap, 0, sizeof(c->device_info.cu_bitmap));
-      unsigned active_ses = 0;
-      for (unsigned se = 0; se < 4; ++se) {
-         c->device_info.cu_bitmap[se][0] = (uint32_t)chip.se_masks[se];
-         c->device_info.cu_bitmap[se][1] = (uint32_t)(chip.se_masks[se] >> 32);
-         if (chip.se_masks[se])
-            active_ses++;
-      }
-      if (chip.device_id == 0x7550 && chip.pci_rev == 0xc2) {
-         /* RX 9070 GRE: 192-bit bus, 48 MiB MALL, 6 MiB GL2 (24/32 TCCs), 12 RBs. */
-         c->device_info.vram_bit_width = 192;
-         c->device_info.mall_size = UINT64_C(48) * 1024 * 1024;
-         c->device_info.tcc_disabled_mask = UINT64_C(0xff000000);
-         c->device_info.gl2c_cache_size = 6144;
-         if (active_ses == 4)
-            c->device_info.enabled_rb_pipes_mask = 0x7777;
-      }
-   }
-
    uint32_t canned_gb = 0;
    for (uint32_t i = 0; i < c->canned->mmr_reg_count; i++) {
       const uint32_t *triple = &c->canned->mmr_regs[i * 3];
@@ -280,7 +253,7 @@ acd_native_handshake(struct acd_core *c)
          return r;
       }
    }
-   const bool accept_live_gb = (info.flags & RDNA4N_CAP_CHIP_INFO) && gb != 0 && gb != 0xffffffffu;
+   const bool accept_live_gb = (info.flags & RDNA4N_CAP_CHIP_INFO) && acd_gb_addr_config_valid(gb);
    if (gb != canned_gb && !accept_live_gb && !env_is_1("RADV_DARWIN_ALLOW_ADDRCFG")) {
       fprintf(stderr, "radv-darwin: live GB_ADDR_CONFIG 0x%08x != canned %s 0x%08x (set "
                       "RADV_DARWIN_ALLOW_ADDRCFG=1 to override)\n",
@@ -288,6 +261,23 @@ acd_native_handshake(struct acd_core *c)
       return -ENODEV;
    }
    c->gb_addr_config = gb;
+
+   if (info.flags & RDNA4N_CAP_CHIP_INFO) {
+      struct acd_chip_info chip;
+      r = acd_kext_query_chip_info(kext, &chip);
+      if (r) {
+         fprintf(stderr, "radv-darwin: QueryInfo chip geometry failed: %d\n", r);
+         return r;
+      }
+      r = acd_apply_chip_info(&c->device_info, &chip, gb);
+      if (r) {
+         fprintf(stderr, "radv-darwin: invalid chip geometry (device 0x%04x rev 0x%02x cus %u): %d\n",
+                 chip.device_id, chip.pci_rev, chip.cu_count, r);
+         return r;
+      }
+      c->marketing = acd_pci_marketing_name(chip.device_id, chip.pci_rev);
+      c->vram_bytes = chip.vram_bytes;
+   }
 
    /* The canned VA ranges must lie inside the kernel's. */
    const struct drm_amdgpu_info_device *di = &c->canned->dev;

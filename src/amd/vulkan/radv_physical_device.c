@@ -509,8 +509,16 @@ radv_get_max_allocation_size(struct radv_physical_device *pdev)
    if (pdev->drm_device_type == RADV_DRM_DEVICE_AMDGPU_DARWIN) {
       simple_mtx_lock(&pdev->drm_device_mtx);
       radv_create_drm_device_locked(pdev);
-      if (pdev->drm_device && ac_drm_darwin_kext(pdev->drm_device, NULL))
-         size = radv_darwin_max_allocation_size_from_native_vram((uint64_t)pdev->info.vram_size_kb * 1024);
+      if (pdev->drm_device && ac_drm_darwin_kext(pdev->drm_device, NULL)) {
+         /* Use usable_heap_size (visible + high pool) to match GarnetMetal's pre-open
+          * argument-limit snapshot fact across 8/12/16/32 GiB GPUs. */
+         uint64_t vram_bytes = (uint64_t)pdev->info.vram_size_kb * 1024;
+         struct drm_amdgpu_memory_info meminfo;
+         if (ac_drm_query_info(pdev->drm_device, AMDGPU_INFO_MEMORY, sizeof(meminfo), &meminfo) == 0 &&
+             meminfo.vram.usable_heap_size)
+            vram_bytes = meminfo.vram.usable_heap_size;
+         size = radv_darwin_max_allocation_size_from_native_vram(vram_bytes);
+      }
       simple_mtx_unlock(&pdev->drm_device_mtx);
    }
 #endif
@@ -3113,15 +3121,29 @@ radv_darwin_enumerate_physical_devices(struct vk_instance *vk_instance)
    struct radv_instance *instance = (struct radv_instance *)vk_instance;
    struct radv_physical_device *pdev = NULL;
 
-   /* Fake PCI identity of the RX 9070 XT (vendor 0x1002, device 0x7550). */
-   static char *nodes[DRM_NODE_MAX];
-   static drmPciBusInfo bus_info;
-   static drmPciDeviceInfo device_info = {
-      .vendor_id = 0x1002,
-      .device_id = 0x7550,
-      .subvendor_id = 0x1002,
+   uint32_t drm_major = 0, drm_minor = 0;
+   ac_drm_device *probe_dev = NULL;
+   int r = ac_drm_device_initialize(-1, false, &drm_major, &drm_minor, &probe_dev);
+   if (r) {
+      /* The backend already said why on stderr (kext missing, Hello refused, ...): no device. */
+      return r == -ENOMEM ? VK_ERROR_OUT_OF_HOST_MEMORY : VK_SUCCESS;
+   }
+
+   struct drm_amdgpu_info_device dev_info = {0};
+   r = ac_drm_query_info(probe_dev, AMDGPU_INFO_DEV_INFO, sizeof(dev_info), &dev_info);
+   if (r || !dev_info.device_id || dev_info.device_id > UINT16_MAX || dev_info.pci_rev > UINT8_MAX) {
+      ac_drm_device_deinitialize(probe_dev);
+      return VK_SUCCESS;
+   }
+
+   char *nodes[DRM_NODE_MAX] = {0};
+   drmPciBusInfo bus_info = {0};
+   drmPciDeviceInfo device_info = {
+      .vendor_id = ATI_VENDOR_ID,
+      .device_id = (uint16_t)dev_info.device_id,
+      .subvendor_id = ATI_VENDOR_ID,
       .subdevice_id = 0x0000,
-      .revision_id = 0xC0,
+      .revision_id = (uint8_t)dev_info.pci_rev,
    };
    drmDevice drm_device = {
       .nodes = nodes,
@@ -3132,6 +3154,7 @@ radv_darwin_enumerate_physical_devices(struct vk_instance *vk_instance)
    };
 
    VkResult result = radv_physical_device_try_create(instance, &drm_device, &pdev);
+   ac_drm_device_deinitialize(probe_dev);
    if (result != VK_SUCCESS) {
       /* The backend already said why on stderr (kext missing, Hello refused, ...): no device. */
       return result == VK_ERROR_OUT_OF_HOST_MEMORY ? result : VK_SUCCESS;

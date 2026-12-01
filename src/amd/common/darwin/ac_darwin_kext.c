@@ -290,6 +290,25 @@ acd_canon_bits_ok(uint64_t va)
 }
 
 bool
+acd_hello_vmid_ok(uint32_t vmid)
+{
+   /* 0 = unbound multi-session / legacy handshake; 8 = WindowServer; 9..15 = app sessions. */
+   return vmid == 0u || (vmid >= 8u && vmid < 16u);
+}
+
+bool
+acd_gb_addr_config_valid(uint32_t gb)
+{
+   if (gb == 0u || gb == 0xffffffffu)
+      return false;
+   /* ac_fill_tiling_info() asserts 256 << PIPE_INTERLEAVE_SIZE == AMD_MEMCHANNEL_INTERLEAVE_BYTES (256). */
+   const unsigned num_pipes_log2 = gb & 7u;
+   const unsigned pipe_interleave = (gb >> 3) & 7u;
+   const unsigned num_pkrs_log2 = (gb >> 8) & 7u;
+   return pipe_interleave == 0u && num_pipes_log2 <= 5u && num_pkrs_log2 <= 5u;
+}
+
+bool
 acd_wait_expired(uint64_t abs_deadline_ns, uint64_t now_ns)
 {
    return abs_deadline_ns != ACD_TIMEOUT_INFINITE && now_ns >= abs_deadline_ns;
@@ -381,6 +400,98 @@ acd_kext_query_chip_info(struct acd_kext *k, struct acd_chip_info *chip)
    *chip = (struct acd_chip_info){.device_id = words[0], .pci_rev = words[1],
                                   .cu_count = cu_count, .vram_bytes = words[3]};
    memcpy(chip->se_masks, words + 4, sizeof(chip->se_masks));
+   return 0;
+}
+
+int
+acd_apply_chip_info(struct drm_amdgpu_info_device *dev, const struct acd_chip_info *chip,
+                    uint32_t gb_addr_config)
+{
+   if (!dev || !chip || !chip->device_id || chip->device_id > UINT16_MAX ||
+       chip->pci_rev > UINT8_MAX || !chip->cu_count)
+      return -EINVAL;
+
+   const unsigned max_se = dev->num_shader_engines;
+   const unsigned max_sa = dev->num_shader_arrays_per_engine;
+   const unsigned max_rb = dev->num_rb_pipes;
+   if (!max_se || max_se > 4u || !max_sa || max_sa > 2u || !max_rb || max_rb > 32u ||
+       (max_rb % (max_se * max_sa)) != 0u)
+      return -EINVAL;
+
+   unsigned cu_sum = 0;
+   for (unsigned se = 0; se < 4u; ++se) {
+      if (se >= max_se && chip->se_masks[se])
+         return -EINVAL;
+      cu_sum += (unsigned)__builtin_popcountll(chip->se_masks[se]);
+   }
+   if (cu_sum != chip->cu_count)
+      return -EINVAL;
+
+   const unsigned rbs_per_se = max_rb / max_se;
+   const unsigned rbs_per_sa = rbs_per_se / max_sa;
+   const uint32_t sa_rb_bits = (1u << rbs_per_sa) - 1u;
+
+   uint32_t rb_mask = 0;
+   unsigned active_ses = 0;
+   unsigned active_sas = 0;
+   for (unsigned se = 0; se < max_se; ++se) {
+      const uint32_t sa_masks[2] = {(uint32_t)chip->se_masks[se], (uint32_t)(chip->se_masks[se] >> 32)};
+      bool se_active = false;
+      for (unsigned sa = 0; sa < max_sa; ++sa) {
+         if (sa_masks[sa]) {
+            se_active = true;
+            active_sas++;
+            rb_mask |= sa_rb_bits << ((se * max_sa + sa) * rbs_per_sa);
+         }
+      }
+      if (se_active)
+         active_ses++;
+   }
+   if (!rb_mask)
+      return -EIO;
+
+   /* If live GB_ADDR_CONFIG advertises fewer RBs/SE than the full die (e.g. 2 vs 4),
+    * trim each active SA proportionally while preserving physical SA bit positions. */
+   if (acd_gb_addr_config_valid(gb_addr_config)) {
+      const unsigned gb_rb_per_se = 1u << ((gb_addr_config >> 26) & 3u);
+      if (gb_rb_per_se < rbs_per_se && (gb_rb_per_se % max_sa) == 0u) {
+         const unsigned active_rbs_per_sa = gb_rb_per_se / max_sa;
+         const uint32_t trimmed_sa_bits = (1u << active_rbs_per_sa) - 1u;
+         uint32_t trimmed = 0;
+         for (unsigned se = 0; se < max_se; ++se) {
+            const uint32_t sa_masks[2] = {(uint32_t)chip->se_masks[se], (uint32_t)(chip->se_masks[se] >> 32)};
+            for (unsigned sa = 0; sa < max_sa; ++sa) {
+               if (sa_masks[sa])
+                  trimmed |= trimmed_sa_bits << ((se * max_sa + sa) * rbs_per_sa);
+            }
+         }
+         rb_mask &= trimmed;
+      }
+   }
+
+   dev->device_id = chip->device_id;
+   dev->pci_rev = chip->pci_rev;
+   dev->cu_active_number = chip->cu_count;
+   memset(dev->cu_bitmap, 0, sizeof(dev->cu_bitmap));
+   for (unsigned se = 0; se < 4u; ++se) {
+      dev->cu_bitmap[se][0] = (uint32_t)chip->se_masks[se];
+      dev->cu_bitmap[se][1] = (uint32_t)(chip->se_masks[se] >> 32);
+   }
+
+   if (chip->device_id == 0x7550u && chip->pci_rev == 0xc2u) {
+      /* RX 9070 GRE: 192-bit bus, 48 MiB MALL, 6 MiB GL2 (24/32 TCCs), 12 RBs.
+       * 3-SE (6 active SAs) and 4-SE/6-SA variants already derive 12 RB bits from se_masks;
+       * only a 4-SE/8-SA variant trims 1 RB per SE (0x7777) to match the 12-RB budget. */
+      dev->vram_bit_width = 192u;
+      dev->mall_size = UINT64_C(48) * 1024 * 1024;
+      dev->tcc_disabled_mask = UINT64_C(0xff000000);
+      dev->gl2c_cache_size = 6144u;
+      if (active_ses == 4u && active_sas == 8u && __builtin_popcount(rb_mask) > 12)
+         rb_mask &= 0x7777u;
+   }
+
+   dev->enabled_rb_pipes_mask = rb_mask;
+   dev->enabled_rb_pipes_mask_hi = 0u;
    return 0;
 }
 

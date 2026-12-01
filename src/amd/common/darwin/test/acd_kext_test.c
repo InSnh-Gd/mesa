@@ -661,10 +661,135 @@ test_bo_map_wc(void)
    acd_kext_destroy(k);
 }
 
+static void
+test_multi_sku_topology_and_vmid(void)
+{
+   /* Valid VMIDs are 0 (unbound/legacy) and 8..15 (WindowServer + app sessions). */
+   CHECK(acd_hello_vmid_ok(0));
+   for (uint32_t v = 1; v < 8; ++v)
+      CHECK(!acd_hello_vmid_ok(v));
+   for (uint32_t v = 8; v < 16; ++v)
+      CHECK(acd_hello_vmid_ok(v));
+   CHECK(!acd_hello_vmid_ok(16) && !acd_hello_vmid_ok(255));
+
+   /* GB_ADDR_CONFIG sanity gate: 256B pipe interleave (bits 5:3 == 0), <= 32 pipes/pkrs. */
+   CHECK(acd_gb_addr_config_valid(ACD_GB_ADDR_CONFIG_GFX1201));
+   CHECK(acd_gb_addr_config_valid(0x08200444u));
+   CHECK(!acd_gb_addr_config_valid(0u) && !acd_gb_addr_config_valid(0xffffffffu));
+   CHECK(!acd_gb_addr_config_valid(ACD_GB_ADDR_CONFIG_GFX1201 | (1u << 3))); /* 512B interleave */
+   CHECK(!acd_gb_addr_config_valid(0x08200546u)); /* 64 pipes */
+   CHECK(!acd_gb_addr_config_valid(0x08200645u)); /* 64 pkrs */
+
+   const struct drm_amdgpu_info_device n48_base = {
+      .device_id = 0x7550, .pci_rev = 0xc0, .num_shader_engines = 4, .num_shader_arrays_per_engine = 2,
+      .num_rb_pipes = 16, .enabled_rb_pipes_mask = 0xffff, .vram_bit_width = 256,
+      .mall_size = UINT64_C(64) * 1024 * 1024, .gl2c_cache_size = 8192, .tcc_disabled_mask = 0,
+   };
+   const struct drm_amdgpu_info_device n44_base = {
+      .device_id = 0x7590, .pci_rev = 0xc0, .num_shader_engines = 2, .num_shader_arrays_per_engine = 2,
+      .num_rb_pipes = 8, .enabled_rb_pipes_mask = 0xff, .vram_bit_width = 128,
+      .mall_size = UINT64_C(32) * 1024 * 1024, .gl2c_cache_size = 4096, .tcc_disabled_mask = 0,
+   };
+   struct drm_amdgpu_info_device dev;
+
+   /* RX 9070 GRE 3-SE variant (SE1 disabled): exact 12 active RBs without 0x7777 guess. */
+   dev = n48_base;
+   const struct acd_chip_info gre_3se = {
+      .device_id = 0x7550, .pci_rev = 0xc2, .cu_count = 48, .vram_bytes = 12ull << 30,
+      .se_masks = {0xff000000ffull, 0, 0xff000000ffull, 0xff000000ffull},
+   };
+   CHECK(acd_apply_chip_info(&dev, &gre_3se, ACD_GB_ADDR_CONFIG_GFX1201) == 0);
+   CHECK(dev.device_id == 0x7550 && dev.pci_rev == 0xc2 && dev.vram_bit_width == 192 &&
+         dev.mall_size == (UINT64_C(48) << 20) && dev.tcc_disabled_mask == UINT64_C(0xff000000) &&
+         dev.gl2c_cache_size == 6144 && dev.enabled_rb_pipes_mask == 0xff0fu &&
+         __builtin_popcount(dev.enabled_rb_pipes_mask) == 12);
+
+   /* RX 9070 GRE 4-SE / 6-SA variant (2 SAs disabled): preserves exact SA-derived 12 RBs. */
+   dev = n48_base;
+   const struct acd_chip_info gre_4se_6sa = {
+      .device_id = 0x7550, .pci_rev = 0xc2, .cu_count = 48, .vram_bytes = 12ull << 30,
+      .se_masks = {0xff000000ffull, 0xff000000ffull, 0x00000000ffull, 0x00000000ffull},
+   };
+   CHECK(acd_apply_chip_info(&dev, &gre_4se_6sa, ACD_GB_ADDR_CONFIG_GFX1201) == 0);
+   CHECK(dev.enabled_rb_pipes_mask == 0x33ffu && __builtin_popcount(dev.enabled_rb_pipes_mask) == 12);
+
+   /* RX 9070 GRE 4-SE / 8-SA variant: trims 1 RB per SE -> 0x7777 (12 RBs). */
+   dev = n48_base;
+   const struct acd_chip_info gre_4se_8sa = {
+      .device_id = 0x7550, .pci_rev = 0xc2, .cu_count = 48, .vram_bytes = 12ull << 30,
+      .se_masks = {0x3f000000f3ull, 0xfc0000003full, 0xf3000000fcull, 0xcf0000003full},
+   };
+   CHECK(acd_apply_chip_info(&dev, &gre_4se_8sa, ACD_GB_ADDR_CONFIG_GFX1201) == 0);
+   CHECK(dev.enabled_rb_pipes_mask == 0x7777u && __builtin_popcount(dev.enabled_rb_pipes_mask) == 12);
+
+   /* RX 9070 non-XT (56 CU): 8 active SAs -> 16 RBs; harvested SA -> 14 RBs. */
+   dev = n48_base;
+   const struct acd_chip_info rx9070 = {
+      .device_id = 0x7550, .pci_rev = 0xc3, .cu_count = 56, .vram_bytes = 16ull << 30,
+      .se_masks = {0x3f000000ffull, 0x3f000000ffull, 0x3f000000ffull, 0x3f000000ffull},
+   };
+   CHECK(acd_apply_chip_info(&dev, &rx9070, ACD_GB_ADDR_CONFIG_GFX1201) == 0);
+   CHECK(dev.device_id == 0x7550 && dev.pci_rev == 0xc3 && dev.vram_bit_width == 256 &&
+         dev.tcc_disabled_mask == 0 && dev.enabled_rb_pipes_mask == 0xffffu);
+
+   dev = n48_base;
+   const struct acd_chip_info rx9070_7sa = {
+      .device_id = 0x7550, .pci_rev = 0xc3, .cu_count = 56, .vram_bytes = 16ull << 30,
+      .se_masks = {0xff000000ffull, 0xff000000ffull, 0xff000000ffull, 0x00000000ffull},
+   };
+   CHECK(acd_apply_chip_info(&dev, &rx9070_7sa, ACD_GB_ADDR_CONFIG_GFX1201) == 0);
+   CHECK(dev.enabled_rb_pipes_mask == 0x3fffu && __builtin_popcount(dev.enabled_rb_pipes_mask) == 14);
+
+   /* Radeon AI PRO R9700 32 GiB (0x7551 rev 0xc0): full 16 RBs, 256-bit, 32 TCCs. */
+   dev = n48_base;
+   const struct acd_chip_info r9700 = {
+      .device_id = 0x7551, .pci_rev = 0xc0, .cu_count = 64, .vram_bytes = 32ull << 30,
+      .se_masks = {0xff000000ffull, 0xff000000ffull, 0xff000000ffull, 0xff000000ffull},
+   };
+   CHECK(acd_apply_chip_info(&dev, &r9700, ACD_GB_ADDR_CONFIG_GFX1201) == 0);
+   CHECK(dev.device_id == 0x7551 && dev.pci_rev == 0xc0 && dev.vram_bit_width == 256 &&
+         dev.tcc_disabled_mask == 0 && dev.enabled_rb_pipes_mask == 0xffffu);
+
+   /* RX 9060 (0x7590 rev 0xc7, 28 CU): 4 active SAs -> 0xff (8 RBs); 3 SAs -> 0x3f (6 RBs). */
+   dev = n44_base;
+   const struct acd_chip_info rx9060 = {
+      .device_id = 0x7590, .pci_rev = 0xc7, .cu_count = 28, .vram_bytes = 8ull << 30,
+      .se_masks = {0x3f000000ffull, 0x3f000000ffull, 0, 0},
+   };
+   CHECK(acd_apply_chip_info(&dev, &rx9060, ACD_GB_ADDR_CONFIG_GFX1201) == 0);
+   CHECK(dev.device_id == 0x7590 && dev.pci_rev == 0xc7 && dev.vram_bit_width == 128 &&
+         dev.tcc_disabled_mask == 0 && dev.enabled_rb_pipes_mask == 0x00ffu);
+
+   dev = n44_base;
+   const struct acd_chip_info rx9060_3sa = {
+      .device_id = 0x7590, .pci_rev = 0xc7, .cu_count = 24, .vram_bytes = 8ull << 30,
+      .se_masks = {0xff000000ffull, 0x00000000ffull, 0, 0},
+   };
+   CHECK(acd_apply_chip_info(&dev, &rx9060_3sa, ACD_GB_ADDR_CONFIG_GFX1201) == 0);
+   CHECK(dev.enabled_rb_pipes_mask == 0x003fu && __builtin_popcount(dev.enabled_rb_pipes_mask) == 6);
+
+   /* GB_ADDR_CONFIG with NUM_RB_PER_SE=1 (2 RBs/SE) trims active SAs to 1 RB/SA. */
+   dev = n48_base;
+   const uint32_t gb_2rb_per_se = (ACD_GB_ADDR_CONFIG_GFX1201 & ~(3u << 26)) | (1u << 26);
+   CHECK(acd_apply_chip_info(&dev, &r9700, gb_2rb_per_se) == 0);
+   CHECK(dev.enabled_rb_pipes_mask == 0x5555u && __builtin_popcount(dev.enabled_rb_pipes_mask) == 8);
+
+   /* Fail-closed rejections: out-of-range SE mask on Navi 44, CU count mismatch. */
+   dev = n44_base;
+   struct acd_chip_info bad = rx9060;
+   bad.se_masks[2] = 0x3;
+   bad.cu_count = 30;
+   CHECK(acd_apply_chip_info(&dev, &bad, ACD_GB_ADDR_CONFIG_GFX1201) == -EINVAL);
+   bad = rx9060;
+   bad.cu_count = 32; /* disagrees with se_masks popcount (28) */
+   CHECK(acd_apply_chip_info(&dev, &bad, ACD_GB_ADDR_CONFIG_GFX1201) == -EINVAL);
+}
+
 int
 main(void)
 {
    test_chip_info();
+   test_multi_sku_topology_and_vmid();
    test_errno_map();
    test_timeouts();
    test_chunks();

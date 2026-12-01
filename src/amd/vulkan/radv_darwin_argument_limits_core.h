@@ -34,11 +34,13 @@ radv_darwin_max_descriptor_set_size(void)
    return numerator / denominator;
 }
 
-/* vram_bytes must be the native vram.total_heap_size input. */
+/* vram_bytes must be the native usable VRAM pool size (vram.usable_heap_size). */
 static inline uint64_t
 radv_darwin_max_allocation_size_from_vram(uint64_t vram_bytes)
 {
-   const uint64_t ceiling = UINT64_C(8) << 30;
+   /* 32 GiB ceiling matches RDNA 4's max VRAM SKU (Radeon AI PRO R9700) while keeping
+    * hardware 32-bit SRD range (maxStorageBufferRange = UINT32_MAX) untouched. */
+   const uint64_t ceiling = UINT64_C(32) << 30;
    const uint64_t bounded = vram_bytes < ceiling ? vram_bytes : ceiling;
    return bounded > RADV_MAX_MEMORY_ALLOCATION_SIZE ? bounded : RADV_MAX_MEMORY_ALLOCATION_SIZE;
 }
