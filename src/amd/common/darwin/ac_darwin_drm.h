@@ -71,6 +71,8 @@ int acd_create_bo_from_user_mem(acd_device_handle dev, void *cpu, uint64_t size,
 bool acd_device_has_userptr(acd_device_handle dev);
 /* True when the native kernel advertised RDNA4N_CAP_VM_PRT (ABI >= 1.13 CLEAR/REPLACE/PRT); RADV's sparse support follows it. */
 bool acd_device_has_vm_prt(acd_device_handle dev);
+/* True when the native kernel advertised RDNA4N_CAP_TIMESTAMP (ABI >= 1.16) and timestamp query succeeded. */
+bool acd_device_has_timestamp(acd_device_handle dev);
 
 /* Userspace sync provider (ac_darwin_sync.c). */
 struct acd_sync_backend {

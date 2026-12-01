@@ -727,7 +727,10 @@ mock_call(void *ctx, uint32_t sel, const uint64_t *sin, uint32_t nsin, const voi
       inf.abi_version = RDNA4N_ABI_VERSION;
       inf.kext_build = 603;
       inf.reserved[2] = RDNA4N_ABI_MINOR;
-      inf.flags = RDNA4N_INFO_S1B_POSITIVE | RDNA4N_INFO_NATIVE_BOOT | RDNA4N_CAP_VM_PRT;
+      const char *no_ts = getenv("RADV_DARWIN_MOCK_NO_TIMESTAMP");
+      const bool has_ts = !(no_ts && no_ts[0] == '1');
+      inf.flags = RDNA4N_INFO_S1B_POSITIVE | RDNA4N_INFO_NATIVE_BOOT | RDNA4N_CAP_VM_PRT |
+                  (has_ts ? RDNA4N_CAP_TIMESTAMP : 0u);
       inf.vmid = 8;
       inf.gb_addr_config = ACD_GB_ADDR_CONFIG_GFX1201;
       const char *gc = getenv("RADV_DARWIN_MOCK_GC");
@@ -752,6 +755,18 @@ mock_call(void *ctx, uint32_t sel, const uint64_t *sin, uint32_t nsin, const voi
       inf.fence_slots = RDNA4N_FENCE_SLOTS;
       memcpy(stout, &inf, sizeof(inf));
       *stoutsz = sizeof(inf);
+      break;
+   }
+   case ACD_SEL_QUERY_TIMESTAMP: {
+      NEED(shape(0, 1, 0, 0));
+      const char *no_ts = getenv("RADV_DARWIN_MOCK_NO_TIMESTAMP");
+      if (no_ts && no_ts[0] == '1') {
+         kr = ACD_KR_UNSUPPORTED;
+         goto out;
+      }
+      /* 100 MHz REFCLK / Golden TSC: 1 tick per 10 ns. */
+      sout[0] = (mnow() - m->t0_ns) / 10ull;
+      *nsout = 1;
       break;
    }
    case ACD_SEL_READ_REGS: {

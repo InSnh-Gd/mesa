@@ -26,7 +26,7 @@
 
 #define RDNA4N_UC_TYPE       0x47524E54u      /* 'GRNT' */
 #define RDNA4N_ABI_VERSION   1u            /* the MAJOR: unchanged, so every v1.0 client (Mesa, rdna4native, s1d-replay) still handshakes */
-#define RDNA4N_ABI_MINOR     15u
+#define RDNA4N_ABI_MINOR     16u
 #define RDNA4N_HELLO_F_MINOR (1u << 8)     /* Hello flags bit 8: "report the minor": out[0] = ABI | (MINOR << 16). Without it out[0] is exactly the major, as in v1.0. Bit 8, not 0: flags = 1, which T1 leg 1 sends and expects refused, still is. */
 #define RDNA4N_MAX_IBS       64u
 #define RDNA4N_MAX_BOS       4096u            /* handles 1..4095; 0 is never valid */
@@ -88,6 +88,7 @@ enum {
     /* ---- ABI 1.14: WebKit-silent APP selector aliases (match com.apple.WebKit.GPUProcess.sb IOAccelerator allow-list). ---- */
     RDNA4N_SEL_BOCREATE_APP       = 30, /* alias of RDNA4N_SEL_BOCREATE (3) */
     RDNA4N_SEL_BO_IMPORT_HOST_APP = 31, /* alias of RDNA4N_SEL_BO_IMPORT_HOST (21) */
+    RDNA4N_SEL_QUERY_TIMESTAMP    = 32, /* ABI 1.16: in: none   out: [0] 64-bit hardware GPU timestamp counter (100 MHz REFCLK / Golden TSC) */
     RDNA4N_SEL_BUFFER_COPY_APP    = 39, /* alias of RDNA4N_SEL_BUFFER_COPY (27) */
     RDNA4N_SEL_COUNT_1_14         = 40
 };
@@ -221,6 +222,7 @@ struct rdna4n_info {                 /* 192 B */
 #define RDNA4N_INFO_DISPLAY_ACTIVE (1u << 9)  /* ABI 1.14: primary display pipe armed (isHeadless == NO) */
 #define RDNA4N_INFO_KILL_SWITCH   (1u << 10)  /* ABI 1.14: kernel kill switch active (synced with /private/tmp/garnet-off) */
 #define RDNA4N_CAP_CHIP_INFO      (1u << 11)
+#define RDNA4N_CAP_TIMESTAMP      (1u << 14)  /* ABI 1.16: RDNA4N_SEL_QUERY_TIMESTAMP supported (64-bit hardware GPU clock counter) */
 #define RDNA4N_CHIP_INFO_WORDS    8u
 
 struct rdna4n_video_info {

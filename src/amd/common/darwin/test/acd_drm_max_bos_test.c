@@ -148,6 +148,85 @@ run_capacity_case(uint32_t max_bos, const uint32_t *probe_handles, unsigned n_pr
    acd_device_deinitialize(dev);
 }
 
+static void
+test_timestamp_info(void)
+{
+   const char *chips[] = {"gfx1201", "gfx1200"};
+   for (unsigned i = 0; i < 2; i++) {
+      CHECK(setenv("RADV_DARWIN_MOCK", "1", 1) == 0);
+      CHECK(setenv("RADV_DARWIN_MOCK_MAX_BOS", "4096", 1) == 0);
+      CHECK(setenv("RADV_DARWIN_MOCK_GC", chips[i], 1) == 0);
+      CHECK(unsetenv("RADV_DARWIN_MOCK_NO_TIMESTAMP") == 0);
+
+      uint32_t maj = 0, min = 0;
+      acd_device_handle dev = NULL;
+      CHECK(acd_device_initialize(&maj, &min, &dev) == 0 && dev != NULL);
+      if (!dev)
+         continue;
+
+      CHECK(acd_device_has_timestamp(dev));
+
+      struct drm_amdgpu_info_device dinfo;
+      memset(&dinfo, 0, sizeof(dinfo));
+      struct drm_amdgpu_info req = {
+         .return_pointer = (uintptr_t)&dinfo,
+         .return_size = sizeof(dinfo),
+         .query = AMDGPU_INFO_DEV_INFO,
+      };
+      CHECK(acd_ioctl(dev, DRM_AMDGPU_INFO, &req, sizeof(req)) == 0);
+      /* 100 MHz SMUIO Golden TSC -> 100,000 kHz -> timestampPeriod = 10.0 ns. */
+      CHECK(dinfo.gpu_counter_freq == 100000u);
+
+      uint64_t ts1 = 0, ts2 = 0;
+      req = (struct drm_amdgpu_info){
+         .return_pointer = (uintptr_t)&ts1,
+         .return_size = sizeof(ts1),
+         .query = AMDGPU_INFO_TIMESTAMP,
+      };
+      CHECK(acd_ioctl(dev, DRM_AMDGPU_INFO, &req, sizeof(req)) == 0);
+      req.return_pointer = (uintptr_t)&ts2;
+      CHECK(acd_ioctl(dev, DRM_AMDGPU_INFO, &req, sizeof(req)) == 0);
+      CHECK(ts2 >= ts1);
+
+      /* Reject undersized buffer or NULL output pointer. */
+      req.return_size = 4;
+      CHECK(acd_ioctl(dev, DRM_AMDGPU_INFO, &req, sizeof(req)) == -EINVAL);
+      req.return_size = sizeof(ts2);
+      req.return_pointer = 0;
+      CHECK(acd_ioctl(dev, DRM_AMDGPU_INFO, &req, sizeof(req)) == -EINVAL);
+
+      struct util_sync_provider *sync = acd_device_get_sync_provider(dev);
+      if (sync)
+         sync->finalize(sync);
+      acd_device_deinitialize(dev);
+   }
+
+   /* Older ABI 1.15 kernel (no RDNA4N_CAP_TIMESTAMP): initializes cleanly, disables timestamps with -ENOTSUP. */
+   CHECK(setenv("RADV_DARWIN_MOCK", "1", 1) == 0);
+   CHECK(setenv("RADV_DARWIN_MOCK_MAX_BOS", "4096", 1) == 0);
+   CHECK(setenv("RADV_DARWIN_MOCK_NO_TIMESTAMP", "1", 1) == 0);
+   CHECK(unsetenv("RADV_DARWIN_MOCK_GC") == 0);
+   uint32_t maj = 0, min = 0;
+   acd_device_handle dev = NULL;
+   CHECK(acd_device_initialize(&maj, &min, &dev) == 0 && dev != NULL);
+   if (dev) {
+      CHECK(!acd_device_has_timestamp(dev));
+      uint64_t ts = 0xfeedfaceull;
+      struct drm_amdgpu_info req = {
+         .return_pointer = (uintptr_t)&ts,
+         .return_size = sizeof(ts),
+         .query = AMDGPU_INFO_TIMESTAMP,
+      };
+      CHECK(acd_ioctl(dev, DRM_AMDGPU_INFO, &req, sizeof(req)) == -ENOTSUP);
+      CHECK(ts == 0xfeedfaceull);
+      struct util_sync_provider *sync = acd_device_get_sync_provider(dev);
+      if (sync)
+         sync->finalize(sync);
+      acd_device_deinitialize(dev);
+   }
+   CHECK(unsetenv("RADV_DARWIN_MOCK_NO_TIMESTAMP") == 0);
+}
+
 int
 main(void)
 {
@@ -167,6 +246,8 @@ main(void)
    CHECK(acd_device_initialize(&maj, &min, &dev) == -EINVAL && dev == NULL);
    CHECK(setenv("RADV_DARWIN_MOCK_MAX_BOS", "65537", 1) == 0);
    CHECK(acd_device_initialize(&maj, &min, &dev) == -EINVAL && dev == NULL);
+
+   test_timestamp_info();
 
    printf("acd_drm_max_bos_test: %d checks, %d failures\n", checks, failures);
    return failures != 0;
