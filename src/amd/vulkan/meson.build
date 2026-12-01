@@ -317,9 +317,10 @@ libvulkan_radeon = shared_library(
   c_args : [no_override_init_args, radv_flags, c_msvc_compat_args],
   cpp_args : [radv_flags, cpp_msvc_compat_args],
   link_args : [
-    ld_args_build_id, ld_args_bsymbolic, ld_args_gc_sections, vulkan_icd_link_args,
+    ld_args_build_id, ld_args_bsymbolic, ld_args_gc_sections, ld_args_nodelete, vulkan_icd_link_args,
     # macOS: the weak entrypoint layers (annotate/wsi/ctx_roll) are undefined by
-    # design; same flag as KosmicKrisp.
+    # design; same flag as KosmicKrisp. Apple ld64 has no -nodelete flag, so
+    # Darwin self-pins via RTLD_NODELETE in radv_instance.c.
     with_amdgpu_darwin ? ['-Wl,-undefined,dynamic_lookup', '-framework', 'IOKit', '-framework', 'CoreFoundation'] : [],
   ],
   link_depends : vulkan_icd_link_depends,

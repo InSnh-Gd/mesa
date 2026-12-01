@@ -34,6 +34,29 @@
 #include "ac_devdriver.h"
 #endif
 
+#ifdef __APPLE__
+#include <dlfcn.h>
+#include <pthread.h>
+
+/* Apple ld64 has no -z nodelete flag; pin libvulkan_radeon with RTLD_NODELETE
+ * on first Vulkan entry (outside dyld initializers) so dlclose() after
+ * vkDestroyInstance never unmaps Mesa's registered atexit() handlers. */
+static void
+radv_darwin_pin_self_once(void)
+{
+   Dl_info info;
+   if (dladdr((const void *)&radv_darwin_pin_self_once, &info) && info.dli_fname)
+      (void)dlopen(info.dli_fname, RTLD_LAZY | RTLD_NOLOAD | RTLD_NODELETE);
+}
+
+static void
+radv_darwin_pin_self(void)
+{
+   static pthread_once_t once = PTHREAD_ONCE_INIT;
+   pthread_once(&once, radv_darwin_pin_self_once);
+}
+#endif
+
 static const struct debug_control_bitset radv_debug_options[] = {
 #define OPT1(name, bit)                                                                                                \
    {                                                                                                                   \
@@ -336,6 +359,10 @@ radv_CreateInstance(const VkInstanceCreateInfo *pCreateInfo, const VkAllocationC
    struct radv_instance *instance;
    VkResult result;
 
+#ifdef __APPLE__
+   radv_darwin_pin_self();
+#endif
+
    if (!pAllocator)
       pAllocator = vk_default_allocator();
 
@@ -483,6 +510,9 @@ radv_EnumerateInstanceLayerProperties(uint32_t *pPropertyCount, VkLayerPropertie
 VKAPI_ATTR PFN_vkVoidFunction VKAPI_CALL
 radv_GetInstanceProcAddr(VkInstance _instance, const char *pName)
 {
+#ifdef __APPLE__
+   radv_darwin_pin_self();
+#endif
    VK_FROM_HANDLE(vk_instance, instance, _instance);
    return vk_instance_get_proc_addr(instance, &radv_instance_entrypoints, pName);
 }

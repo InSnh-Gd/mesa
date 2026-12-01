@@ -337,6 +337,7 @@ wsi_metal_surface_get_present_rectangles(VkIcdSurfaceBase *surface,
 struct wsi_metal_image {
    struct wsi_image base;
    CAMetalDrawable *drawable;
+   struct wsi_metal_pending_blit pending_blit;
 };
 
 struct wsi_metal_present_info {
@@ -619,6 +620,8 @@ wsi_metal_swapchain_acquire_next_image(struct wsi_swapchain *wsi_chain,
       if (drawable) {
          uint32_t i = (chain->current_image_index++) % chain->base.image_count;
          struct wsi_metal_image *image = &chain->images[i];
+         if (chain->cpu_present)
+            wsi_metal_layer_wait_blit(&image->pending_blit);
          *image_index = i;
          image->drawable = drawable;
          if (!chain->cpu_present) {
@@ -741,6 +744,7 @@ wsi_metal_swapchain_queue_present(struct wsi_swapchain *wsi_chain,
    if (chain->cpu_present) {
       wsi_metal_layer_blit_and_present(chain->blit_context,
          &image->drawable,
+         &image->pending_blit,
          image->base.cpu_map,
          chain->extent.width, chain->extent.height,
          image->base.row_pitches[0]);
@@ -880,6 +884,8 @@ wsi_metal_swapchain_destroy(struct wsi_swapchain *wsi_chain,
 
    for (uint32_t i = 0; i < chain->base.image_count; i++) {
       struct wsi_metal_image *image = &chain->images[i];
+      if (chain->cpu_present)
+         wsi_metal_layer_wait_blit(&image->pending_blit);
       if (image->drawable) {
          wsi_metal_release_drawable(image->drawable);
          image->drawable = NULL;
