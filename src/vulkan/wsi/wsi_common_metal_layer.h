@@ -52,6 +52,11 @@ wsi_metal_layer_add_presented_handler(CAMetalDrawable *drawable_ptr,
 
 struct wsi_metal_layer_blit_context;
 
+struct wsi_metal_pending_blit {
+   void *command_buffer;
+   void *staging_buffer;
+};
+
 struct wsi_metal_layer_blit_context *
 wsi_create_metal_layer_blit_context(const CAMetalLayer *metal_layer, VkResult *result);
 
@@ -59,9 +64,12 @@ void
 wsi_destroy_metal_layer_blit_context(struct wsi_metal_layer_blit_context *context);
 
 void
+wsi_metal_layer_wait_blit(struct wsi_metal_pending_blit *pending);
+
+void
 wsi_metal_layer_blit_and_present(struct wsi_metal_layer_blit_context *context,
-   CAMetalDrawable **drawable_ptr, void *buffer,
-   uint32_t width, uint32_t height, uint32_t row_pitch);
+   CAMetalDrawable **drawable_ptr, struct wsi_metal_pending_blit *pending,
+   void *buffer, uint32_t width, uint32_t height, uint32_t row_pitch);
 void
 wsi_metal_layer_present(CAMetalDrawable **drawable_ptr);
 

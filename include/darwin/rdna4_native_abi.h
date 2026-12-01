@@ -267,6 +267,7 @@ struct rdna4n_video_info {
 #define RDNA4N_SCANQ_ACQUIRED   (1u << 2)    /* the plane is taken (by this or an earlier call of this client) */
 #define RDNA4N_SCANQ_GEOM_OK    (1u << 3)    /* linear ARGB8888, no DCC, plausible viewport/pitch: Acquire would proceed */
 #define RDNA4N_SCANQ_DTO_VALID  (1u << 4)    /* refresh derived from the DP DTO; else from the EDID row matching the raster, else 0 */
+#define RDNA4N_SCANQ_HDR10      (1u << 8)    /* live plane is signaling HDR10 (PQ + VSC/HDR SMD SDP active); hdr_ref_white_nits carries SDR white nits */
 #define RDNA4N_SCANQ_M6FLIP     (1u << 6)    /* 0.0.661 (M6 Stage 1b): boot-arg garnet-m6flip=1 is latched ON as well as garnet-m6=1: ABI 1.11's selectors 22..26 (instance 2) are live; a flag bit in an existing word */
 #define RDNA4N_SCANQ_M6         (1u << 5)    /* 0.0.659 (M6 Stage 1a): boot-arg garnet-m6=1 is latched ON: the bundle presents only surfaces the kernel maps to instance 0 (property RDNA4,M6Surf of the Metal nub); ABI minor unchanged (a flag bit in an existing word) */
 /* rdna4n_scan_slot.flags */
@@ -286,7 +287,7 @@ struct rdna4n_scan_query {           /* 96 B, ScanoutQuery out */
     uint64_t console_mc;                                  /* 56: the console plane address (recorded at Acquire; the live one before) */
     uint64_t plane_mc;                                    /* 64: HUBP0's programmed primary surface address now */
     uint64_t earliest_mc;                                 /* 72: HUBP0's EARLIEST_INUSE address now */
-    uint32_t acquired, plane_w, plane_h, reserved;        /* 80: HUBP0's viewport (what ScanoutRegister's width / height must equal); reserved 0 */
+    uint32_t acquired, plane_w, plane_h, hdr_ref_white_nits; /* 80: HUBP0's viewport; offset 92: SDR reference white in nits when RDNA4N_SCANQ_HDR10 set (0 in SDR) */
 };
 struct rdna4n_scan_reg {             /* 32 B, ScanoutRegister in. width/height/format must equal the live plane; reserved0 must be 0 */
     uint32_t handle, reserved0;                           /*  0: BO handle from BoCreate (visible-pool VRAM only) */
@@ -580,6 +581,7 @@ RDNA4N_STATIC_ASSERT(sizeof(struct rdna4n_scan_slot) == 32, "rdna4n_scan_slot is
 RDNA4N_STATIC_ASSERT(sizeof(struct rdna4n_scan_status) == 256, "rdna4n_scan_status is 256 B");
 RDNA4N_STATIC_ASSERT(__builtin_offsetof(struct rdna4n_scan_query, frame_count) == 48, "scan_query.frame_count at 48");
 RDNA4N_STATIC_ASSERT(__builtin_offsetof(struct rdna4n_scan_query, acquired) == 80, "scan_query.acquired at 80");
+RDNA4N_STATIC_ASSERT(__builtin_offsetof(struct rdna4n_scan_query, hdr_ref_white_nits) == 92, "scan_query.hdr_ref_white_nits at 92");
 RDNA4N_STATIC_ASSERT(__builtin_offsetof(struct rdna4n_scan_reg, offset) == 8, "scan_reg.offset at 8");
 RDNA4N_STATIC_ASSERT(__builtin_offsetof(struct rdna4n_scan_reg, width) == 24, "scan_reg.width at 24");
 RDNA4N_STATIC_ASSERT(__builtin_offsetof(struct rdna4n_scan_status, frame_count) == 16, "scan_status.frame_count at 16");

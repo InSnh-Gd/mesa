@@ -364,11 +364,35 @@ wsi_destroy_metal_layer_blit_context(struct wsi_metal_layer_blit_context *contex
 }
 
 void
+wsi_metal_layer_wait_blit(struct wsi_metal_pending_blit *pending)
+{
+   if (!pending)
+      return;
+
+   @autoreleasepool {
+      id<MTLCommandBuffer> commandBuffer = (id<MTLCommandBuffer>)pending->command_buffer;
+      id<MTLBuffer> stagingBuffer = (id<MTLBuffer>)pending->staging_buffer;
+      pending->command_buffer = NULL;
+      pending->staging_buffer = NULL;
+
+      if (commandBuffer != nil) {
+         [commandBuffer waitUntilCompleted];
+         [commandBuffer release];
+      }
+      if (stagingBuffer != nil)
+         [stagingBuffer release];
+   }
+}
+
+void
 wsi_metal_layer_blit_and_present(struct wsi_metal_layer_blit_context *context,
-   CAMetalDrawable **drawable_ptr, void *buffer,
-   uint32_t width, uint32_t height, uint32_t row_pitch)
+   CAMetalDrawable **drawable_ptr, struct wsi_metal_pending_blit *pending,
+   void *buffer, uint32_t width, uint32_t height, uint32_t row_pitch)
 {
    @autoreleasepool {
+      if (pending && (pending->command_buffer || pending->staging_buffer))
+         wsi_metal_layer_wait_blit(pending);
+
       if (!drawable_ptr || !*drawable_ptr)
          return;
 
@@ -393,29 +417,38 @@ wsi_metal_layer_blit_and_present(struct wsi_metal_layer_blit_context *context,
 
       if (image_buffer != nil) {
          id<MTLCommandBuffer> commandBuffer = [context->commandQueue commandBuffer];
-         id<MTLBlitCommandEncoder> commandEncoder = [commandBuffer blitCommandEncoder];
-
-         [commandEncoder copyFromBuffer:image_buffer
-            sourceOffset:0
-            sourceBytesPerRow:row_pitch
-            sourceBytesPerImage:image_size
-            sourceSize:MTLSizeMake(copy_w, copy_h, 1)
-            toTexture:drawable.texture
-            destinationSlice:0
-            destinationLevel:0
-            destinationOrigin:MTLOriginMake(0, 0, 0)];
-         [commandEncoder endEncoding];
-         [commandBuffer presentDrawable:drawable];
-         [commandBuffer commit];
-         [commandBuffer waitUntilCompleted];
-      } else {
-         /* Fallback for non-importable IOKit mappings or >64 MiB surfaces (framebufferOnly == NO). */
-         [drawable.texture replaceRegion:MTLRegionMake2D(0, 0, copy_w, copy_h)
-                             mipmapLevel:0
-                               withBytes:buffer
-                             bytesPerRow:row_pitch];
-         [drawable present];
+         id<MTLBlitCommandEncoder> commandEncoder = commandBuffer ? [commandBuffer blitCommandEncoder] : nil;
+         if (commandEncoder != nil) {
+            [commandEncoder copyFromBuffer:image_buffer
+               sourceOffset:0
+               sourceBytesPerRow:row_pitch
+               sourceBytesPerImage:image_size
+               sourceSize:MTLSizeMake(copy_w, copy_h, 1)
+               toTexture:drawable.texture
+               destinationSlice:0
+               destinationLevel:0
+               destinationOrigin:MTLOriginMake(0, 0, 0)];
+            [commandEncoder endEncoding];
+            [commandBuffer presentDrawable:drawable];
+            [commandBuffer commit];
+            if (pending) {
+               /* Keep commandBuffer and its no-copy staging wrapper alive until this
+                * swapchain image is re-acquired or destroyed so present never stalls. */
+               pending->command_buffer = (void *)[commandBuffer retain];
+               pending->staging_buffer = (void *)[image_buffer retain];
+            } else {
+               [commandBuffer waitUntilCompleted];
+            }
+            return;
+         }
       }
+
+      /* Fallback for non-importable IOKit mappings or >64 MiB surfaces (framebufferOnly == NO). */
+      [drawable.texture replaceRegion:MTLRegionMake2D(0, 0, copy_w, copy_h)
+                          mipmapLevel:0
+                            withBytes:buffer
+                          bytesPerRow:row_pitch];
+      [drawable present];
    }
 }
 
