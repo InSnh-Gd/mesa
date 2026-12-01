@@ -131,6 +131,8 @@ int acd_kr_to_errno(uint32_t sel, int kr);
 uint64_t acd_wait_slice_ns(uint64_t abs_deadline_ns, uint64_t now_ns);
 bool acd_wait_expired(uint64_t abs_deadline_ns, uint64_t now_ns);
 uint32_t acd_canon_bits_ok(uint64_t va); /* 1 if bits 63..47 are all equal */
+bool acd_hello_vmid_ok(uint32_t vmid);
+bool acd_gb_addr_config_valid(uint32_t gb);
 
 struct acd_hello {
    uint32_t abi, build, max_ibs, vmid;
@@ -144,6 +146,8 @@ struct acd_chip_info {
    uint64_t vram_bytes, se_masks[4];
 };
 int acd_kext_query_chip_info(struct acd_kext *k, struct acd_chip_info *chip);
+int acd_apply_chip_info(struct drm_amdgpu_info_device *dev, const struct acd_chip_info *chip,
+                        uint32_t gb_addr_config);
 int acd_kext_query_video(struct acd_kext *k, struct rdna4n_video_info *info);
 bool acd_video_caps(const struct rdna4n_video_info *video, bool encode, struct drm_amdgpu_info_video_caps *caps);
 int acd_kext_read_regs(struct acd_kext *k, uint32_t dword_offset, uint32_t count, uint32_t *vals);
