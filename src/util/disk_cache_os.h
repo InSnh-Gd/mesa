@@ -136,6 +136,12 @@ disk_cache_generate_cache_dir(void *mem_ctx, const char *gpu_name,
                               enum disk_cache_type cache_type,
                               bool mkdir);
 
+#ifdef MESA_DISK_CACHE_TEST_DARWIN
+void
+disk_cache_darwin_set_user_cache_dir_fn_for_test(
+   size_t (*fn)(char *buf, size_t size));
+#endif
+
 bool
 disk_cache_evict_lru_item(struct disk_cache *cache);
 
