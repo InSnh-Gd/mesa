@@ -88,6 +88,7 @@ disk_cache_get_function_identifier(void *ptr, blake3_hasher *ctx)
 
 #include <dirent.h>
 #include <errno.h>
+#include <limits.h>
 #include <pwd.h>
 #include <stdio.h>
 #include <string.h>
@@ -104,6 +105,12 @@ disk_cache_get_function_identifier(void *ptr, blake3_hasher *ctx)
 #include "util/u_debug.h"
 #include "util/ralloc.h"
 #include "util/rand_xor.h"
+
+#if DETECT_OS_APPLE || defined(MESA_DISK_CACHE_TEST_DARWIN)
+#define DISK_CACHE_O_NOFOLLOW O_NOFOLLOW
+#else
+#define DISK_CACHE_O_NOFOLLOW 0
+#endif
 
 /* Check if directory exists or if mkdir_if_needed param is set create a
  * directory named 'path' if it does not already exist.
@@ -183,6 +190,7 @@ find_or_create_dir(const char *path, bool mkdir_with_parents_if_needed)
    return 0;
 }
 
+#if !DETECT_OS_APPLE && !defined(MESA_DISK_CACHE_TEST_DARWIN)
 /* Concatenate an existing path and a new name to form a new path.  If the new
  * path does not exist as a directory, create it if the mkdir param is set
  * then return the resulting name of the new path (ralloc'ed off of 'ctx').
@@ -206,6 +214,7 @@ concatenate_and_mkdir(void *ctx, const char *path, const char *name,
 
    return NULL;
 }
+#endif
 
 struct lru_file {
    struct list_head node;
@@ -448,7 +457,8 @@ make_cache_file_directory(struct disk_cache *cache, const cache_key key)
    if (asprintf(&dir, "%s/%c%c", cache->path, buf[0], buf[1]) == -1)
       return;
 
-   find_or_create_dir(dir, true);
+   if (mkdir(dir, 0700) == -1 && errno != EEXIST)
+      find_or_create_dir(dir, true);
    free(dir);
 }
 
@@ -861,7 +871,7 @@ disk_cache_write_item_to_disk(struct disk_cache_put_job *dc_job,
    if (asprintf(&filename_tmp, "%s.tmp", filename) == -1)
       goto done;
 
-   fd = open(filename_tmp, O_WRONLY | O_CLOEXEC | O_CREAT, 0644);
+   fd = open(filename_tmp, O_WRONLY | O_CLOEXEC | O_CREAT | DISK_CACHE_O_NOFOLLOW, 0644);
 
    /* Make the two-character subdirectory within the cache as needed. */
    if (fd == -1) {
@@ -870,7 +880,7 @@ disk_cache_write_item_to_disk(struct disk_cache_put_job *dc_job,
 
       make_cache_file_directory(dc_job->cache, dc_job->key);
 
-      fd = open(filename_tmp, O_WRONLY | O_CLOEXEC | O_CREAT, 0644);
+      fd = open(filename_tmp, O_WRONLY | O_CLOEXEC | O_CREAT | DISK_CACHE_O_NOFOLLOW, 0644);
       if (fd == -1)
          goto done;
    }
@@ -900,7 +910,7 @@ disk_cache_write_item_to_disk(struct disk_cache_put_job *dc_job,
     * didn't exist and now. In this case, we don't do anything more,
     * (to ensure the size accounting of the cache doesn't get off).
     */
-   fd_final = open(filename, O_RDONLY | O_CLOEXEC);
+   fd_final = open(filename, O_RDONLY | O_CLOEXEC | DISK_CACHE_O_NOFOLLOW);
    if (fd_final != -1) {
       unlink(filename_tmp);
       goto done;
@@ -952,12 +962,312 @@ disk_cache_write_item_to_disk(struct disk_cache_put_job *dc_job,
    blob_finish(&cache_blob);
 }
 
+#if DETECT_OS_APPLE || defined(MESA_DISK_CACHE_TEST_DARWIN)
+
+static size_t
+darwin_default_user_cache_dir(char *buf, size_t size)
+{
+#if DETECT_OS_APPLE
+   return confstr(_CS_DARWIN_USER_CACHE_DIR, buf, size);
+#else
+   (void)buf;
+   (void)size;
+   return 0;
+#endif
+}
+
+#ifdef MESA_DISK_CACHE_TEST_DARWIN
+static size_t (*darwin_user_cache_dir_fn)(char *buf, size_t size) =
+   darwin_default_user_cache_dir;
+
+void
+disk_cache_darwin_set_user_cache_dir_fn_for_test(
+   size_t (*fn)(char *buf, size_t size))
+{
+   darwin_user_cache_dir_fn = fn ? fn : darwin_default_user_cache_dir;
+}
+#else
+#define darwin_user_cache_dir_fn darwin_default_user_cache_dir
+#endif
+
+static bool
+darwin_path_is_shared_tmp(const char *path)
+{
+   static const char *const prefixes[] = {
+      "/tmp",
+      "/private/tmp",
+      "/var/tmp",
+      "/private/var/tmp",
+   };
+
+   for (size_t i = 0; i < ARRAY_SIZE(prefixes); i++) {
+      size_t len = strlen(prefixes[i]);
+      if (strncmp(path, prefixes[i], len) == 0 &&
+          (path[len] == '\0' || path[len] == '/'))
+         return true;
+   }
+
+   return false;
+}
+
+static bool
+darwin_dir_fd_is_safe(int fd, const char *path, bool require_write,
+                      bool disallow_group_write)
+{
+   struct stat sb;
+   if (fstat(fd, &sb) != 0 || !S_ISDIR(sb.st_mode))
+      return false;
+
+   if (sb.st_uid != geteuid())
+      return false;
+
+   mode_t forbidden = disallow_group_write ? (S_IWGRP | S_IWOTH) : S_IWOTH;
+   if ((sb.st_mode & forbidden) != 0)
+      return false;
+
+   mode_t needed_mode = require_write ? (S_IRUSR | S_IWUSR | S_IXUSR)
+                                      : (S_IRUSR | S_IXUSR);
+   if ((sb.st_mode & needed_mode) != needed_mode)
+      return false;
+
+   int needed_access = require_write ? (R_OK | W_OK | X_OK) : (R_OK | X_OK);
+   if (access(path, needed_access) != 0)
+      return false;
+
+   return true;
+}
+
+/* Open a directory directly with O_NOFOLLOW without walking from "/" so
+ * sandboxed macOS processes that lack metadata access on ancestor directories
+ * can still open permitted cache roots.
+ */
+static int
+darwin_open_safe_dir(const char *dir, bool create, bool create_parents,
+                     bool require_write, bool disallow_group_write)
+{
+   if (!dir || dir[0] == '\0')
+      return -1;
+
+   int fd = open(dir, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
+   if (fd == -1 && create && errno == ENOENT) {
+      if (mkdir(dir, 0700) == 0 || errno == EEXIST) {
+         fd = open(dir, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
+      } else if (create_parents && errno == ENOENT) {
+         if (find_or_create_dir(dir, true) == 0)
+            fd = open(dir, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
+      }
+   }
+   if (fd == -1)
+      return -1;
+
+   if (!darwin_dir_fd_is_safe(fd, dir, require_write, disallow_group_write)) {
+      close(fd);
+      return -1;
+   }
+
+   return fd;
+}
+
+static char *
+darwin_resolve_subdir(void *mem_ctx, const char *base, const char *sub,
+                      bool create_base, bool create_base_parents,
+                      bool create_sub, bool reject_shared_tmp)
+{
+   if (!base || base[0] == '\0' || !sub || sub[0] == '\0' ||
+       strchr(sub, '/') != NULL || strcmp(sub, ".") == 0 ||
+       strcmp(sub, "..") == 0)
+      return NULL;
+
+   size_t base_len = strlen(base);
+   while (base_len > 1 && base[base_len - 1] == '/')
+      base_len--;
+
+   char *clean_base = ralloc_strndup(mem_ctx, base, base_len);
+   if (!clean_base)
+      return NULL;
+
+   if (reject_shared_tmp &&
+       (clean_base[0] != '/' || strcmp(clean_base, "/") == 0 ||
+        darwin_path_is_shared_tmp(clean_base))) {
+      ralloc_free(clean_base);
+      return NULL;
+   }
+
+   int base_fd = darwin_open_safe_dir(clean_base, create_base,
+                                      create_base_parents,
+                                      create_sub, false);
+   if (base_fd == -1) {
+      ralloc_free(clean_base);
+      return NULL;
+   }
+
+   char *full_path = ralloc_asprintf(mem_ctx, "%s/%s", clean_base, sub);
+   ralloc_free(clean_base);
+   if (!full_path) {
+      close(base_fd);
+      return NULL;
+   }
+
+   int sub_fd = openat(base_fd, sub, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
+   if (sub_fd == -1 && create_sub && errno == ENOENT) {
+      if (mkdirat(base_fd, sub, 0700) == 0 || errno == EEXIST)
+         sub_fd = openat(base_fd, sub, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
+   }
+   close(base_fd);
+
+   if (sub_fd == -1) {
+      ralloc_free(full_path);
+      return NULL;
+   }
+
+   bool ok = darwin_dir_fd_is_safe(sub_fd, full_path, create_sub, true);
+   close(sub_fd);
+
+   if (!ok) {
+      ralloc_free(full_path);
+      return NULL;
+   }
+
+   return full_path;
+}
+
+static char *
+darwin_resolve_home_cache_dir(void *mem_ctx, const char *home_dir,
+                              const char *cache_dir_name, bool create)
+{
+   if (!home_dir || home_dir[0] == '\0' || strcmp(home_dir, "/") == 0)
+      return NULL;
+
+   size_t len = strlen(home_dir);
+   while (len > 1 && home_dir[len - 1] == '/')
+      len--;
+   if (len == 1 && home_dir[0] == '/')
+      return NULL;
+
+   char *dot_cache = ralloc_asprintf(mem_ctx, "%.*s/.cache", (int)len, home_dir);
+   if (!dot_cache)
+      return NULL;
+
+   char *resolved = darwin_resolve_subdir(mem_ctx, dot_cache, cache_dir_name,
+                                          create, false, create, false);
+   ralloc_free(dot_cache);
+   return resolved;
+}
+
+static const char *
+darwin_generate_cache_dir(void *mem_ctx, const char *gpu_name,
+                          const char *driver_id,
+                          const char *cache_dir_name,
+                          enum disk_cache_type cache_type,
+                          bool create)
+{
+   if (!disk_cache_enabled())
+      return NULL;
+
+   const char *explicit_dir = os_get_option_secure("MESA_SHADER_CACHE_DIR");
+   if (!explicit_dir) {
+      explicit_dir = os_get_option_secure("MESA_GLSL_CACHE_DIR");
+      if (explicit_dir)
+         fprintf(stderr,
+                 "*** MESA_GLSL_CACHE_DIR is deprecated; "
+                 "use MESA_SHADER_CACHE_DIR instead ***\n");
+   }
+
+   const char *path = NULL;
+   if (explicit_dir) {
+      path = darwin_resolve_subdir(mem_ctx, explicit_dir, cache_dir_name,
+                                   create, create, create, false);
+      if (!path)
+         return NULL;
+   }
+
+   if (!path) {
+      const char *xdg_cache_home = os_get_option_secure("XDG_CACHE_HOME");
+      if (xdg_cache_home && xdg_cache_home[0] != '\0') {
+         path = darwin_resolve_subdir(mem_ctx, xdg_cache_home, cache_dir_name,
+                                      create, create, create, false);
+      }
+   }
+
+   if (!path) {
+      const char *home = os_get_option("HOME");
+      if (home && home[0] != '\0') {
+         path = darwin_resolve_home_cache_dir(mem_ctx, home, cache_dir_name,
+                                              create);
+      } else {
+         char *buf = NULL;
+         long sc = sysconf(_SC_GETPW_R_SIZE_MAX);
+         size_t buf_size = sc > 0 ? (size_t)sc : 512;
+         struct passwd pwd, *result = NULL;
+
+         while (1) {
+            buf = ralloc_size(mem_ctx, buf_size);
+            if (!buf)
+               break;
+
+            int pw_err = getpwuid_r(getuid(), &pwd, buf, buf_size, &result);
+            if (result)
+               break;
+
+            if (pw_err == ERANGE || errno == ERANGE) {
+               ralloc_free(buf);
+               buf = NULL;
+               buf_size *= 2;
+            } else {
+               ralloc_free(buf);
+               buf = NULL;
+               break;
+            }
+         }
+
+         if (result && pwd.pw_dir && pwd.pw_dir[0] != '\0') {
+            path = darwin_resolve_home_cache_dir(mem_ctx, pwd.pw_dir,
+                                                 cache_dir_name, create);
+         }
+         ralloc_free(buf);
+      }
+   }
+
+   /* App Sandbox and WebKit GPU processes cannot write to $HOME/.cache; fall
+    * back to confstr(_CS_DARWIN_USER_CACHE_DIR) and fail closed otherwise.
+    */
+   if (!path) {
+      char darwin_cache_dir[PATH_MAX];
+      size_t len = darwin_user_cache_dir_fn(darwin_cache_dir,
+                                            sizeof(darwin_cache_dir));
+      if (len > 0 && len <= sizeof(darwin_cache_dir) &&
+          darwin_cache_dir[0] == '/' && darwin_cache_dir[len - 1] == '\0') {
+         path = darwin_resolve_subdir(mem_ctx, darwin_cache_dir, cache_dir_name,
+                                      false, false, create, true);
+      }
+   }
+
+   if (!path)
+      return NULL;
+
+   if (cache_type == DISK_CACHE_SINGLE_FILE) {
+      path = darwin_resolve_subdir(mem_ctx, path, driver_id,
+                                   false, false, create, false);
+      if (!path)
+         return NULL;
+
+      path = darwin_resolve_subdir(mem_ctx, path, gpu_name,
+                                   false, false, create, false);
+      if (!path)
+         return NULL;
+   }
+
+   return path;
+}
+#endif
+
 /* Determine path for cache based on the first defined name as follows:
  *
  *   $MESA_SHADER_CACHE_DIR/mesa_shader_cache*
  *   $XDG_CACHE_HOME/mesa_shader_cache*
  *   $HOME/.cache/mesa_shader_cache*
  *   <pwd.pw_dir>/.cache/mesa_shader_cache*
+ *   <confstr(_CS_DARWIN_USER_CACHE_DIR)>/mesa_shader_cache* (Darwin fallback)
  *
  * The directory 'mesa_shader_cache*' is named depending of cache type:
  *  - For DISK_CACHE_MULTI_FILE: mesa_shader_cache
@@ -987,6 +1297,10 @@ disk_cache_generate_cache_dir(void *mem_ctx, const char *gpu_name,
          cache_dir_name = CACHE_DIR_NAME_DB;
    }
 
+#if DETECT_OS_APPLE || defined(MESA_DISK_CACHE_TEST_DARWIN)
+   return darwin_generate_cache_dir(mem_ctx, gpu_name, driver_id,
+                                    cache_dir_name, cache_type, mkdir);
+#else
    const char *path = os_get_option_secure("MESA_SHADER_CACHE_DIR");
 
    if (!path) {
@@ -1074,6 +1388,7 @@ disk_cache_generate_cache_dir(void *mem_ctx, const char *gpu_name,
    }
 
    return path;
+#endif
 }
 
 bool
@@ -1168,7 +1483,7 @@ disk_cache_touch_cache_user_marker(char *path)
 
    struct stat attr;
    if (stat(marker_path, &attr) == -1) {
-      int fd = open(marker_path, O_WRONLY | O_CREAT | O_CLOEXEC, 0644);
+      int fd = open(marker_path, O_WRONLY | O_CREAT | O_CLOEXEC | DISK_CACHE_O_NOFOLLOW, 0644);
       if (fd != -1) {
          close(fd);
       }
@@ -1188,7 +1503,7 @@ disk_cache_mmap_cache_index(void *mem_ctx, struct disk_cache *cache)
    if (path == NULL)
       goto path_fail;
 
-   fd = open(path, O_RDWR | O_CREAT | O_CLOEXEC, 0644);
+   fd = open(path, O_RDWR | O_CREAT | O_CLOEXEC | DISK_CACHE_O_NOFOLLOW, 0644);
    if (fd == -1)
       goto path_fail;
 
