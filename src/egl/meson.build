@@ -122,6 +122,13 @@ if with_dri
     deps_for_egl += [dep_android, idep_u_gralloc]
     files_egl += files('drivers/dri2/platform_android.c')
   endif
+  if with_platform_macos
+    files_egl += files('drivers/dri2/platform_macos.m')
+    deps_for_egl += [
+      dependency('appleframeworks', modules : ['AppKit', 'QuartzCore', 'CoreGraphics']),
+      idep_vulkan_wsi_defines,
+    ]
+  endif
 elif with_platform_haiku
   c_args_for_egl += [
     '-D_EGL_BUILT_IN_DRIVER_HAIKU',
@@ -229,6 +236,9 @@ libegl = shared_library(
   egl_lib_name,
   files_egl,
   c_args : [
+    c_args_for_egl,
+  ],
+  objc_args : [
     c_args_for_egl,
   ],
   cpp_args : [cpp_args_for_egl],

@@ -377,6 +377,13 @@ struct dri2_egl_surface {
    uint32_t gralloc_usage;
 #endif
 
+#ifdef HAVE_MACOS_PLATFORM
+   void *macos_metal_layer;
+   void *macos_parent_layer;
+   bool macos_owns_sublayer;
+   bool macos_present_opaque;
+#endif
+
    /* surfaceless and device */
    struct dri_image *front;
    enum pipe_format visual;
@@ -559,6 +566,23 @@ static inline EGLBoolean
 dri2_initialize_android(struct _egl_display *disp)
 {
    return _eglError(EGL_NOT_INITIALIZED, "Android platform not built");
+}
+#endif
+
+#ifdef HAVE_MACOS_PLATFORM
+EGLBoolean
+dri2_initialize_macos(struct _egl_display *disp);
+void
+dri2_teardown_macos(struct dri2_egl_display *dri2_dpy);
+#else
+static inline EGLBoolean
+dri2_initialize_macos(struct _egl_display *disp)
+{
+   return _eglError(EGL_NOT_INITIALIZED, "macOS platform not built");
+}
+static inline void
+dri2_teardown_macos(struct dri2_egl_display *dri2_dpy)
+{
 }
 #endif
 

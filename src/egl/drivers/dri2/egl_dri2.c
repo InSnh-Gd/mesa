@@ -932,6 +932,9 @@ dri2_initialize(struct _egl_display *disp)
    case _EGL_PLATFORM_ANDROID:
       ret = dri2_initialize_android(disp);
       break;
+   case _EGL_PLATFORM_MACOS:
+      ret = dri2_initialize_macos(disp);
+      break;
    default:
       UNREACHABLE("Callers ensure we cannot get here.");
       return EGL_FALSE;
@@ -1018,6 +1021,9 @@ dri2_display_destroy(struct _egl_display *disp)
 #ifdef HAVE_ANDROID_PLATFORM
       u_gralloc_destroy(&dri2_dpy->gralloc);
 #endif
+      break;
+   case _EGL_PLATFORM_MACOS:
+      dri2_teardown_macos(dri2_dpy);
       break;
    case _EGL_PLATFORM_SURFACELESS:
       break;
