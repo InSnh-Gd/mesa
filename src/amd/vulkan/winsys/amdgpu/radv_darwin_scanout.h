@@ -38,6 +38,8 @@ int radv_darwin_scanout_release(VkDevice dev, uint64_t out[2]);
 int radv_darwin_rdna4n_call(VkDevice dev, uint32_t sel, const uint64_t *sin, uint32_t nsin, const void *stin, size_t stinsz,
                           uint64_t *sout, uint32_t *nsout, void *stout, size_t *stoutsz);
 int radv_darwin_rdna4n_bo_handle(VkDevice dev, VkDeviceMemory mem, uint32_t *handle);
+/* Borrowed 'GRNT' IOKit io_connect_t behind VkDevice (never closed by caller; 0 on success, -errno on error). */
+int radv_darwin_rdna4n_get_conn(VkDevice dev, uint32_t *out_conn);
 
 /* G6 (sandboxed applications): choose the IOService the 'GRNT' connection is opened on. cls is "GarnetDriver" (the default: WindowServer, root tools,
  * command-line programs) or "GarnetAccelerator" (the aux kext's IOAccelerator, the only service a sandboxed application's profile lets it open a user client

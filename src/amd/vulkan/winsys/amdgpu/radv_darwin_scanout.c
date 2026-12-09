@@ -74,6 +74,21 @@ radv_darwin_rdna4n_bo_handle(VkDevice dev, VkDeviceMemory _mem, uint32_t *handle
 }
 
 API int
+radv_darwin_rdna4n_get_conn(VkDevice _dev, uint32_t *out_conn)
+{
+   if (!out_conn)
+      return -EINVAL;
+   *out_conn = 0u;
+   VK_FROM_HANDLE(radv_device, device, _dev);
+   if (!device)
+      return -EINVAL;
+   struct acd_kext *k = ac_drm_darwin_kext(radv_amdgpu_winsys(device->ws)->dev, NULL);
+   if (!k)
+      return -ENOSYS;
+   return acd_kext_get_conn(k, out_conn);
+}
+
+API int
 radv_darwin_set_service_class(const char *cls)
 {
    return acd_kext_set_service_class(cls);

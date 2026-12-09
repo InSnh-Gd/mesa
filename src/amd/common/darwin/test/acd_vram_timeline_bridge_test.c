@@ -53,9 +53,17 @@ struct fake_k {
    struct rdna4n_timeline_dep last_sigs[8];
    uint64_t seq;
    uint64_t now;
+   uint32_t conn;
 };
 
 static struct fake_k g_fk;
+
+static uint32_t
+fk_get_conn(void *ctx)
+{
+   struct fake_k *f = ctx;
+   return f->conn;
+}
 
 static uint64_t
 fk_now(void *ctx)
@@ -245,7 +253,7 @@ fk_call(void *ctx, uint32_t sel, const uint64_t *sin, uint32_t nsin, const void 
 int
 acd_kext_open_iokit(struct acd_kext **out)
 {
-   static const struct acd_kext_ops ops = {.call = fk_call, .now_ns = fk_now};
+   static const struct acd_kext_ops ops = {.call = fk_call, .now_ns = fk_now, .get_conn = fk_get_conn};
    *out = acd_kext_create(&ops, &g_fk);
    return *out ? 0 : -ENOMEM;
 }
@@ -387,6 +395,20 @@ test_timeline_syncobj_bridge(acd_device_handle dev)
    CHECK(sync->destroy(sync, h_imp) == 0);
    CHECK(sync->destroy(sync, h_prod) == 0);
    CHECK(g_fk.n_tl_destroyed == 2u && g_fk.tl_destroyed[0] == 200u && g_fk.tl_destroyed[1] == 101u);
+
+   /* 8. Borrowed io_connect_t getter & session-reuse sel 0/1/46..50/52..53/55..56 passthrough. */
+   uint32_t conn = 0u;
+   g_fk.conn = 0u;
+   CHECK(acd_kext_get_conn(k, &conn) == -ENODEV && conn == 0u);
+   g_fk.conn = 0x1a03u;
+   CHECK(acd_kext_get_conn(k, &conn) == 0 && conn == 0x1a03u);
+   struct rdna4n_info qinf = {0};
+   size_t qsz = sizeof(qinf);
+   CHECK(acd_kext_call(k, ACD_SEL_QUERY_INFO, NULL, 0, NULL, 0, NULL, NULL, &qinf, &qsz) == 0 &&
+         qsz == sizeof(qinf) && (qinf.flags & RDNA4N_CAP_IOACCEL_RES));
+   uint64_t bad_in[1] = {1u};
+   CHECK(acd_kext_call(k, ACD_SEL_TIMELINE_WAIT_ASYNC, bad_in, 1, NULL, 0, NULL, NULL, NULL, NULL) == -EPERM);
+   CHECK(acd_kext_call(k, ACD_SEL_SUBMIT_TIMELINE, NULL, 0, NULL, 0, NULL, NULL, NULL, NULL) == -EPERM);
 }
 
 int

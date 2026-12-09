@@ -72,7 +72,15 @@ iokit_close(void *ctx)
 {
    struct iokit_ctx *c = ctx;
    IOServiceClose(c->conn);
+   c->conn = 0;
    free(c);
+}
+
+static uint32_t
+iokit_get_conn(void *ctx)
+{
+   struct iokit_ctx *c = ctx;
+   return c ? (uint32_t)c->conn : 0u;
 }
 
 static kern_return_t
@@ -149,6 +157,7 @@ acd_kext_open_iokit(struct acd_kext **out)
       .map = iokit_map,
       .unmap = iokit_unmap,
       .close = iokit_close,
+      .get_conn = iokit_get_conn,
    };
    *out = acd_kext_create(&ops, c);
    if (*out && !strcmp(svc_class, ACD_SERVICE_ACCELERATOR))
