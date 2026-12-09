@@ -1249,6 +1249,29 @@ radv_amdgpu_cs_submit_zero(struct radv_amdgpu_ctx *ctx, enum amd_ip_type ip_type
       return VK_ERROR_OUT_OF_HOST_MEMORY;
 
    if (sem_info->wait.syncobj_count || sem_info->wait.timeline_syncobj_count) {
+#if defined(__APPLE__)
+      ret = ac_drm_cs_syncobj_wait(ctx->ws->dev, &queue_syncobj, 1, INT64_MAX,
+                                   DRM_SYNCOBJ_WAIT_FLAGS_WAIT_ALL |
+                                   DRM_SYNCOBJ_WAIT_FLAGS_WAIT_FOR_SUBMIT, NULL);
+      if (ret < 0)
+         return VK_ERROR_DEVICE_LOST;
+      if (sem_info->wait.syncobj_count) {
+         ret = ac_drm_cs_syncobj_wait(ctx->ws->dev, sem_info->wait.syncobj,
+                                      sem_info->wait.syncobj_count, INT64_MAX,
+                                      DRM_SYNCOBJ_WAIT_FLAGS_WAIT_ALL |
+                                      DRM_SYNCOBJ_WAIT_FLAGS_WAIT_FOR_SUBMIT, NULL);
+         if (ret < 0)
+            return VK_ERROR_DEVICE_LOST;
+      }
+      if (sem_info->wait.timeline_syncobj_count) {
+         ret = ac_drm_cs_syncobj_timeline_wait(
+            ctx->ws->dev, sem_info->wait.syncobj + sem_info->wait.syncobj_count,
+            sem_info->wait.points, sem_info->wait.timeline_syncobj_count, INT64_MAX,
+            DRM_SYNCOBJ_WAIT_FLAGS_WAIT_ALL | DRM_SYNCOBJ_WAIT_FLAGS_WAIT_FOR_SUBMIT, NULL);
+         if (ret < 0)
+            return VK_ERROR_DEVICE_LOST;
+      }
+#else
       int fd;
       ret = ac_drm_cs_syncobj_export_sync_file(ctx->ws->dev, queue_syncobj, &fd);
       if (ret < 0)
@@ -1293,6 +1316,7 @@ radv_amdgpu_cs_submit_zero(struct radv_amdgpu_ctx *ctx, enum amd_ip_type ip_type
          return VK_ERROR_DEVICE_LOST;
 
       ctx->queue_syncobj_wait[hw_ip][queue_idx] = true;
+#endif
    }
 
    for (unsigned i = 0; i < sem_info->signal.syncobj_count; ++i) {
