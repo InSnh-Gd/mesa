@@ -21,10 +21,10 @@
                           AMDGPU_VM_PAGE_EXECUTABLE | AMDGPU_VM_MTYPE_UC)
 
 static inline void
-umq_sfence(void)
+umq_mfence(void)
 {
 #if defined(__x86_64__) || defined(__i386__)
-   __builtin_ia32_sfence();
+   __builtin_ia32_mfence();
 #else
    __atomic_thread_fence(__ATOMIC_SEQ_CST);
 #endif
@@ -101,13 +101,35 @@ acd_umq_build_submit_dwords(uint32_t *out, uint32_t cap, uint32_t queue_type,
    if (has_user_fence && (user_fence_va == 0ull || (user_fence_va & 7ull) != 0ull))
       return 0u;
 
-   const uint32_t raw_dw = n_ibs * 4u + (has_user_fence ? 8u : 0u) + 8u;
+   const bool is_compute = (queue_type == RDNA4N_UMQ_TYPE_COMPUTE);
+   const uint32_t preamble_dw = 2u /* HDP_FLUSH */ + (is_compute ? 8u : 10u) /* ACQUIRE_MEM [+ PFP_SYNC_ME] */;
+   const uint32_t raw_dw = preamble_dw + n_ibs * 4u + (has_user_fence ? 8u : 0u) + 8u;
    const uint32_t aligned_dw = (raw_dw + (ACD_UMQ_RPTR_BLOCK_DWORDS - 1u)) & ~(ACD_UMQ_RPTR_BLOCK_DWORDS - 1u);
    if (cap < aligned_dw)
       return 0u;
 
-   const uint32_t ib_valid = (queue_type == RDNA4N_UMQ_TYPE_COMPUTE) ? ACD_PM4_IB_VALID : 0u;
+   /* GFX12 ring-level INDIRECT_BUFFER must inherit the MES-assigned queue VMID
+    * (PFP bit 22, MEC bit 30); leaving inherit_vmid=0 faults on VMID 0. */
+   const uint32_t ib_flags = is_compute ? (ACD_PM4_IB_VALID | ACD_PM4_IB_INHERIT_VMID_MEC)
+                                        : ACD_PM4_IB_INHERIT_VMID_PFP;
    uint32_t k = 0u;
+
+   /* Flush BAR0 WC writes from NBIF HDP and invalidate GL2/GLV/GLK/GLI caches before IB fetch. */
+   out[k++] = ACD_PM4_HDP_FLUSH;
+   out[k++] = 0u;
+   out[k++] = ACD_PM4_ACQUIRE_MEM;
+   out[k++] = 0u;
+   out[k++] = 0xFFFFFFFFu;
+   out[k++] = is_compute ? 0x000000FFu : 0x00FFFFFFu;
+   out[k++] = 0u;
+   out[k++] = 0u;
+   out[k++] = 10u;
+   out[k++] = ACD_PM4_GFX12_GCR_CNTL;
+   if (!is_compute) {
+      out[k++] = ACD_PM4_PFP_SYNC_ME;
+      out[k++] = 0u;
+   }
+
    for (uint32_t i = 0u; i < n_ibs; i++) {
       if (ibs[i].va_start == 0ull || (ibs[i].va_start & 3ull) != 0ull || !acd_canon_bits_ok(ibs[i].va_start))
          return 0u;
@@ -116,7 +138,7 @@ acd_umq_build_submit_dwords(uint32_t *out, uint32_t cap, uint32_t queue_type,
       out[k++] = ACD_PM4_INDIRECT_BUFFER;
       out[k++] = (uint32_t)(ibs[i].va_start & 0xFFFFFFFCull);
       out[k++] = (uint32_t)(ibs[i].va_start >> 32);
-      out[k++] = ib_valid | (ibs[i].ib_bytes >> 2);
+      out[k++] = ib_flags | (ibs[i].ib_bytes >> 2);
    }
 
    if (has_user_fence)
@@ -497,7 +519,7 @@ acd_umq_submit(struct acd_umq_mgr *m, uint32_t queue_type, const struct rdna4n_c
       return -ECANCELED;
    }
 
-   uint32_t pkt[RDNA4N_MAX_IBS * 4u + 24u];
+   uint32_t pkt[RDNA4N_MAX_IBS * 4u + 40u];
    uint64_t last_tagged = 0;
 
    for (uint32_t off = 0; off < n_ibs; off += RDNA4N_MAX_IBS) {
@@ -528,9 +550,9 @@ acd_umq_submit(struct acd_umq_mgr *m, uint32_t queue_type, const struct rdna4n_c
       }
 
       /* Order ring writes -> sysmem wptr write -> BAR2 doorbell MMIO write. */
-      umq_sfence();
+      umq_mfence();
       *q->wptr_cpu = q->wptr;
-      umq_sfence();
+      umq_mfence();
       *(volatile uint64_t *)((uint8_t *)m->doorbell_page + q->doorbell_in_page_offset) = q->wptr;
 
       __atomic_store_n(&q->emitted_seq, next_raw, __ATOMIC_RELEASE);

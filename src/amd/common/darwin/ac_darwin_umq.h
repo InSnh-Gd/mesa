@@ -38,12 +38,18 @@ extern "C" {
 #define ACD_SEQ_RING_UMQ          (1ull << 59)
 
 /* GFX12 PM4 Type-3 packet encodings for unprivileged UMQ rings. */
-#define ACD_PM4_NOP1              0xFFFF1000u
-#define ACD_PM4_INDIRECT_BUFFER   0xC0023F00u
-#define ACD_PM4_IB_VALID          (1u << 23)
-#define ACD_PM4_RELEASE_MEM       0xC0064900u
-#define ACD_PM4_RM_DW1            (0x14u | (5u << 8) | (1u << 21) | (1u << 22) | (3u << 25))
-#define ACD_PM4_RM_DW2_64         (2u << 29)
+#define ACD_PM4_NOP1                  0xFFFF1000u
+#define ACD_PM4_HDP_FLUSH             0xC0009500u
+#define ACD_PM4_ACQUIRE_MEM           0xC0065800u
+#define ACD_PM4_GFX12_GCR_CNTL        0x0001C181u
+#define ACD_PM4_PFP_SYNC_ME           0xC0004200u
+#define ACD_PM4_INDIRECT_BUFFER       0xC0023F00u
+#define ACD_PM4_IB_INHERIT_VMID_PFP   (1u << 22)
+#define ACD_PM4_IB_VALID              (1u << 23)
+#define ACD_PM4_IB_INHERIT_VMID_MEC   (1u << 30)
+#define ACD_PM4_RELEASE_MEM           0xC0064900u
+#define ACD_PM4_RM_DW1                (0x14u | (5u << 8) | (1u << 21) | (1u << 22) | (3u << 25))
+#define ACD_PM4_RM_DW2_64             (2u << 29)
 
 struct acd_umq_bo {
    uint32_t handle;
