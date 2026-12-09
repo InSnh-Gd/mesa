@@ -443,6 +443,8 @@ bool ac_drm_darwin_has_userptr(ac_drm_device *dev);
 bool ac_drm_darwin_has_vm_prt(ac_drm_device *dev);
 /* Darwin only: the kernel advertised RDNA4N_CAP_TIMESTAMP (native ABI >= 1.16) and AMDGPU_INFO_TIMESTAMP works. */
 bool ac_drm_darwin_has_timestamp(ac_drm_device *dev);
+/* Darwin only (ABI 2.2): wrap an already-allocated 'GRNT' session VRAM BO handle into Mesa's BO table. */
+int ac_drm_darwin_bo_import_handle(ac_drm_device *dev, uint32_t bo_handle, uint64_t bo_size, ac_drm_bo *bo);
 #endif
 MESAPROC int ac_drm_bo_free(ac_drm_device *dev, ac_drm_bo bo) TAIL;
 MESAPROC int ac_drm_bo_cpu_map(ac_drm_device *dev, ac_drm_bo bo, void **cpu) TAIL;

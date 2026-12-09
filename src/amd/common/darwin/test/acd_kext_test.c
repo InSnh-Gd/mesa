@@ -137,6 +137,46 @@ fake_call(void *ctx, uint32_t sel, const uint64_t *sin, uint32_t nsin, const voi
       *stoutsz = sizeof(info) - (f->short_video_info ? 4 : 0);
       break;
    }
+   case ACD_SEL_TIMELINE_CREATE: {
+      const struct rdna4n_timeline_create_in *in = stin;
+      struct rdna4n_timeline_create_out out = {.handle = 77u, .status = 0u, .value = in ? in->initial_value : 0ull};
+      memcpy(stout, &out, sizeof(out));
+      *stoutsz = sizeof(out);
+      break;
+   }
+   case ACD_SEL_TIMELINE_DESTROY:
+      break;
+   case ACD_SEL_TIMELINE_QUERY:
+      sout[0] = 42ull;
+      sout[1] = RDNA4N_TIMELINE_STATE_SHARED;
+      *nsout = 2;
+      break;
+   case ACD_SEL_TIMELINE_SIGNAL:
+      sout[0] = sin[1];
+      *nsout = 1;
+      break;
+   case ACD_SEL_TIMELINE_WAIT: {
+      const struct rdna4n_timeline_wait_in *in = stin;
+      struct rdna4n_timeline_wait_out out = {
+         .current_value = in ? in->target_value : 0ull,
+         .satisfied = 1u,
+         .status = 0u,
+      };
+      memcpy(stout, &out, sizeof(out));
+      *stoutsz = sizeof(out);
+      break;
+   }
+   case ACD_SEL_TIMELINE_IMPORT:
+      sout[0] = 88u;
+      sout[1] = 19ull;
+      *nsout = 2;
+      break;
+   case ACD_SEL_SUBMIT_TIMELINE: {
+      struct rdna4n_cs_timeline_out out = {.seqno = ++f->seq, .flags = RDNA4N_CS_TL_OUT_GPU_WAIT};
+      memcpy(stout, &out, sizeof(out));
+      *stoutsz = sizeof(out);
+      break;
+   }
    case ACD_SEL_QUERY_TIMESTAMP:
       if (nsin != 0 || stinsz != 0 || !sout || !nsout || *nsout != 1 || stout || stoutsz)
          return (int)ACD_KR_BAD_ARGUMENT;
@@ -483,11 +523,19 @@ test_scanx_call(void)
    nout = 2;
    CHECK(acd_kext_call(k, ACD_SEL_SCAN_REGISTER, NULL, 0, &reg10, sizeof(reg10), sout, &nout, NULL, NULL) == 0);
    CHECK(f.ncalls == 3 && f.calls[2].sel == 11 && f.calls[2].nsin == 0 && f.calls[2].stinsz == 32);
+   /* ABI 2.2 IOAccelResource2 import (59) and sync state (60) pass through on RADV's GRNT session */
+   uint8_t dummy_in[40] = {0}, dummy_out[40] = {0};
+   size_t dummy_out_sz = 40;
+   CHECK(acd_kext_call(k, ACD_SEL_IOACCEL_RES_IMPORT, NULL, 0, dummy_in, 32, NULL, NULL, dummy_out, &dummy_out_sz) == 0);
+   CHECK(f.ncalls == 4 && f.calls[3].sel == 59 && f.calls[3].stinsz == 32);
+   dummy_out_sz = 32;
+   CHECK(acd_kext_call(k, ACD_SEL_IOACCEL_RES_SYNC_STATE, NULL, 0, dummy_in, 40, NULL, NULL, dummy_out, &dummy_out_sz) == 0);
+   CHECK(f.ncalls == 5 && f.calls[4].sel == 60 && f.calls[4].stinsz == 40);
    /* anything else is refused BEFORE the kernel is asked */
-   const uint32_t bad[] = {0, 2, 3, 7, 9, 10, 12, 13, 14, 15, 16, 19, 20, 21, 27, 255};
+   const uint32_t bad[] = {0, 2, 3, 7, 9, 10, 12, 13, 14, 15, 16, 19, 20, 21, 27, 58, 61, 255};
    for (unsigned i = 0; i < sizeof(bad) / sizeof(bad[0]); i++)
       CHECK(acd_kext_call(k, bad[i], one, 1, NULL, 0, sout, &nout, NULL, NULL) == -EPERM);
-   CHECK(f.ncalls == 3);
+   CHECK(f.ncalls == 5);
    f.next_kr = (int)ACD_KR_UNSUPPORTED;
    CHECK(acd_kext_call(k, ACD_SEL_SCANX_ACQUIRE, one, 1, NULL, 0, sout, &nout, NULL, NULL) == -EINVAL); /* a latch OFF in the kernel */
    f.next_kr = (int)ACD_KR_BUSY;
@@ -955,6 +1003,68 @@ test_query_timestamp(void)
    acd_kext_destroy(k);
 }
 
+static void
+test_timeline_marshallers(void)
+{
+   struct fake f;
+   struct acd_kext *k = mk(&f);
+   struct acd_hello h;
+   uint32_t kh = 0;
+   uint64_t val = 0, flags = 0;
+
+   /* ABI < 2.0 refuses timeline create/import/submit cleanly with -ENOSYS. */
+   f.abi_major = 1u;
+   f.abi_minor = 16u;
+   CHECK(acd_kext_hello(k, &h) == 0);
+   CHECK(acd_kext_timeline_create(k, 0, RDNA4N_TIMELINE_CREATE_F_SHARED, &kh) == -ENOSYS);
+   CHECK(acd_kext_timeline_import(k, 0x1234ull, &kh, &val) == -ENOSYS);
+
+   /* ABI 2.2 succeeds across create/import/query/signal/wait/submit/destroy. */
+   f.abi_major = 2u;
+   f.abi_minor = 2u;
+   CHECK(acd_kext_hello(k, &h) == 0);
+   f.ncalls = 0;
+
+   CHECK(acd_kext_timeline_create(k, 5ull, RDNA4N_TIMELINE_CREATE_F_SHARED, &kh) == 0 && kh == 77u);
+   CHECK(f.calls[0].sel == ACD_SEL_TIMELINE_CREATE && f.calls[0].stinsz == sizeof(struct rdna4n_timeline_create_in));
+
+   CHECK(acd_kext_timeline_import(k, 0xCAFEBABEull, &kh, &val) == 0 && kh == 88u && val == 19ull);
+   CHECK(f.calls[1].sel == ACD_SEL_TIMELINE_IMPORT && f.calls[1].nsin == 1 && f.calls[1].sin[0] == 0xCAFEBABEull);
+
+   CHECK(acd_kext_timeline_query(k, 88u, &val, &flags) == 0 && val == 42ull && flags == RDNA4N_TIMELINE_STATE_SHARED);
+   CHECK(acd_kext_timeline_signal(k, 88u, 55ull, &val) == 0 && val == 55ull);
+
+   bool sat = false;
+   CHECK(acd_kext_timeline_wait(k, 88u, 55ull, 1000000ull, &sat, &val) == 0 && sat && val == 55ull);
+
+   /* Normal wait timeout (ACD_KR_TIMEOUT -> -ETIME) returns 0 with sat == false (NOT device loss). */
+   f.next_kr = (int)ACD_KR_TIMEOUT;
+   sat = true;
+   CHECK(acd_kext_timeline_wait(k, 88u, 99ull, 1000ull, &sat, &val) == 0 && !sat);
+   /* Poisoned / hung GPU (ACD_KR_ABORTED -> -ECANCELED) returns -ECANCELED. */
+   f.next_kr = (int)ACD_KR_ABORTED;
+   CHECK(acd_kext_timeline_wait(k, 88u, 99ull, 1000ull, &sat, &val) == -ECANCELED);
+   f.next_kr = 0;
+
+   /* Submit timeline wire layout: header + waits + signals + IBs. */
+   struct rdna4n_cs_ib ib = {.va_start = 0x200000ull, .ib_bytes = 32u, .ip_type = AMDGPU_HW_IP_GFX};
+   struct rdna4n_timeline_dep w = {.handle = 88u, .flags = 0u, .value = 19ull};
+   struct rdna4n_timeline_dep s = {.handle = 77u, .flags = 0u, .value = 6ull};
+   struct rdna4n_cs_timeline_out tl_out = {0};
+   const unsigned idx = f.ncalls;
+   CHECK(acd_kext_submit_timeline(k, 1u, &ib, 1u, false, 0u, 0u, &w, 1u, &s, 1u, 0ull, &tl_out) == 0);
+   CHECK(tl_out.seqno == 1ull && (tl_out.flags & RDNA4N_CS_TL_OUT_GPU_WAIT));
+   CHECK(f.calls[idx].sel == ACD_SEL_SUBMIT_TIMELINE);
+   CHECK(f.calls[idx].stinsz ==
+         sizeof(struct rdna4n_cs_timeline_in) + 2u * sizeof(struct rdna4n_timeline_dep) + sizeof(struct rdna4n_cs_ib));
+   struct rdna4n_cs_timeline_in hdr;
+   memcpy(&hdr, f.calls[idx].stin, sizeof(hdr));
+   CHECK(hdr.abi == RDNA4N_ABI_VERSION && hdr.num_ibs == 1u && hdr.num_waits == 1u && hdr.num_signals == 1u);
+
+   CHECK(acd_kext_timeline_destroy(k, 88u) == 0);
+   acd_kext_destroy(k);
+}
+
 int
 main(void)
 {
@@ -975,6 +1085,7 @@ main(void)
    test_bo_map_wc();
    test_dynamic_max_bos();
    test_query_timestamp();
+   test_timeline_marshallers();
    printf("acd_kext_test: %d checks, %d failures\n", checks, failures);
    return failures != 0;
 }

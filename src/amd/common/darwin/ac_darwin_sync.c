@@ -41,6 +41,7 @@ struct acd_syncobj {
    uint64_t point;                     /* highest signalled timeline point (CPU, or retired seqno(s) folded in) */
    struct acd_tl_entry *tl;            /* timeline points pending on kernel seqnos */
    uint32_t tl_n, tl_cap;
+   uint32_t khandle;                   /* non-zero: kernel ABI 2.0 timeline syncobj handle */
 };
 
 /* State shared by a provider and its clones (vk_device owns a clone; the handle space is common). */
@@ -308,13 +309,17 @@ static int
 sync_destroy(struct util_sync_provider *p, uint32_t handle)
 {
    struct acd_sync *s = to_sync(p);
+   uint32_t khandle = 0;
    pthread_mutex_lock(&s->mtx);
    struct acd_syncobj *o = lookup(s, handle);
    if (o) {
+      khandle = o->khandle;
       free(o->tl);
       *o = (struct acd_syncobj){0};
    }
    pthread_mutex_unlock(&s->mtx);
+   if (khandle && s->be.tl_destroy)
+      (void)s->be.tl_destroy(s->be.ctx, khandle);
    return o ? 0 : SYNC_FAIL(EINVAL);
 }
 
@@ -351,11 +356,15 @@ wait_generic(struct acd_sync *s, uint32_t *handles, const uint64_t *points, unsi
    const uint64_t deadline = infinite ? UINT64_MAX : timeout_nsec < 0 ? 0 : (uint64_t)timeout_nsec;
    bool final_poll = false;
    uint32_t rr = 0;
+   uint32_t krr = 0;
 
    for (;;) {
       unsigned done = 0;
       int first = -1;
       uint64_t pend_min[ACD_NUM_RINGS] = {0};
+      uint32_t k_wait_h = 0, k_wait_kh = 0;
+      uint64_t k_wait_pt = 0;
+      unsigned k_pend_n = 0;
 
       pthread_mutex_lock(&s->mtx);
       for (unsigned i = 0; i < n; i++) {
@@ -364,8 +373,25 @@ wait_generic(struct acd_sync *s, uint32_t *handles, const uint64_t *points, unsi
             pthread_mutex_unlock(&s->mtx);
             return SYNC_FAIL(EINVAL);
          }
+         const uint64_t pt = points ? points[i] : 0;
+         if (o->khandle && pt > 0) {
+            fold(s, o);
+            if (o->point >= pt) {
+               done++;
+               if (first < 0)
+                  first = i;
+            } else {
+               if (k_pend_n == 0 || k_pend_n == (krr % (k_pend_n + 1))) {
+                  k_wait_h = handles[i];
+                  k_wait_kh = o->khandle;
+                  k_wait_pt = pt;
+               }
+               k_pend_n++;
+            }
+            continue;
+         }
          uint64_t seq[ACD_NUM_RINGS];
-         enum pstate st = point_state(s, o, points ? points[i] : 0, seq);
+         enum pstate st = point_state(s, o, pt, seq);
          if (st == P_DONE) {
             done++;
             if (first < 0)
@@ -387,26 +413,83 @@ wait_generic(struct acd_sync *s, uint32_t *handles, const uint64_t *points, unsi
 
       const uint64_t now = now_mono_ns();
       if (!infinite && now >= deadline) {
-         pthread_mutex_unlock(&s->mtx);
-         if (pending_mask(pend_min) && s->be.wait_seq && !final_poll) {
-            /* Expired (e.g. a zero-timeout status query): poll each active ring once, then re-evaluate. */
+         const bool can_poll_ring = pending_mask(pend_min) && s->be.wait_seq;
+         const bool can_poll_k = k_pend_n > 0 && s->be.tl_wait;
+         if ((can_poll_ring || can_poll_k) && !final_poll) {
+            /* Expired (e.g. a zero-timeout status query): poll active rings & kernel timelines once, then re-evaluate. */
             final_poll = true;
-            for (uint32_t ring = 0; ring < ACD_NUM_RINGS; ring++) {
-               if (!pend_min[ring])
-                  continue;
-               int r = backend_wait(s, pend_min[ring], 0);
+            uint32_t poll_h[16];
+            uint32_t poll_kh[16];
+            uint64_t poll_pt[16];
+            unsigned poll_n = 0;
+            if (can_poll_k) {
+               for (unsigned i = 0; i < n && poll_n < 16; i++) {
+                  struct acd_syncobj *o = lookup(s, handles[i]);
+                  const uint64_t pt = points ? points[i] : 0;
+                  if (o && o->khandle && pt > 0 && o->point < pt) {
+                     poll_h[poll_n] = handles[i];
+                     poll_kh[poll_n] = o->khandle;
+                     poll_pt[poll_n] = pt;
+                     poll_n++;
+                  }
+               }
+            }
+            pthread_mutex_unlock(&s->mtx);
+            if (can_poll_ring) {
+               for (uint32_t ring = 0; ring < ACD_NUM_RINGS; ring++) {
+                  if (!pend_min[ring])
+                     continue;
+                  int r = backend_wait(s, pend_min[ring], 0);
+                  if (r)
+                     return SYNC_FAIL(-r);
+               }
+            }
+            for (unsigned i = 0; i < poll_n; i++) {
+               bool sat = false;
+               uint64_t cur_val = 0;
+               int r = s->be.tl_wait(s->be.ctx, poll_kh[i], poll_pt[i], 0, &sat, &cur_val);
                if (r)
                   return SYNC_FAIL(-r);
+               pthread_mutex_lock(&s->mtx);
+               struct acd_syncobj *o = lookup(s, poll_h[i]);
+               if (o && o->khandle == poll_kh[i]) {
+                  if (cur_val > o->point)
+                     o->point = cur_val;
+                  if (sat && poll_pt[i] > o->point)
+                     o->point = poll_pt[i];
+               }
+               pthread_mutex_unlock(&s->mtx);
             }
             continue;
          }
+         pthread_mutex_unlock(&s->mtx);
          return SYNC_FAIL(ETIME);
       }
       uint64_t slice = infinite ? ACD_SYNC_POLL_NS : deadline - now;
       if (slice > ACD_SYNC_POLL_NS)
          slice = ACD_SYNC_POLL_NS;
+      if ((k_pend_n > 1 || (k_pend_n > 0 && pending_mask(pend_min))) && slice > 1000000ull)
+         slice = 1000000ull;
 
-      if (pending_mask(pend_min) && s->be.wait_seq) {
+      const bool wait_k = k_wait_kh != 0 && s->be.tl_wait && (!pending_mask(pend_min) || !s->be.wait_seq || (krr & 1u) == 0u);
+      krr++;
+      if (wait_k) {
+         pthread_mutex_unlock(&s->mtx);
+         bool sat = false;
+         uint64_t cur_val = 0;
+         int r = s->be.tl_wait(s->be.ctx, k_wait_kh, k_wait_pt, slice, &sat, &cur_val);
+         if (r)
+            return SYNC_FAIL(-r);
+         pthread_mutex_lock(&s->mtx);
+         struct acd_syncobj *o = lookup(s, k_wait_h);
+         if (o && o->khandle == k_wait_kh) {
+            if (cur_val > o->point)
+               o->point = cur_val;
+            if (sat && k_wait_pt > o->point)
+               o->point = k_wait_pt;
+         }
+         pthread_mutex_unlock(&s->mtx);
+      } else if (pending_mask(pend_min) && s->be.wait_seq) {
          /* Wait on the kernel for the earliest pending seqno, without our lock.
           * When both rings are active, alternate short slices so WAIT_ANY wakes promptly on either ring. */
          const uint64_t wait_seq = next_pending_seq(pend_min, &rr, &slice);
@@ -483,19 +566,66 @@ sync_timeline_signal(struct util_sync_provider *p, const uint32_t *handles, uint
                      uint32_t handle_count)
 {
    struct acd_sync *s = to_sync(p);
+   uint32_t *khs = NULL;
+   uint32_t kh_stack[16];
+   bool any_kh = false;
+
+   if (handle_count > 16) {
+      khs = calloc(handle_count, sizeof(*khs));
+      if (!khs)
+         return SYNC_FAIL(ENOMEM);
+   } else if (handle_count > 0) {
+      memset(kh_stack, 0, handle_count * sizeof(*kh_stack));
+      khs = kh_stack;
+   }
+
    pthread_mutex_lock(&s->mtx);
    for (uint32_t i = 0; i < handle_count; i++) {
       struct acd_syncobj *o = lookup(s, handles[i]);
       if (!o) {
          pthread_mutex_unlock(&s->mtx);
+         if (khs && khs != kh_stack)
+            free(khs);
          return SYNC_FAIL(EINVAL);
       }
-      if (points[i] > o->point)
+      if (o->khandle && s->be.tl_signal) {
+         khs[i] = o->khandle;
+         any_kh = true;
+      } else if (points[i] > o->point) {
+         o->point = points[i];
+      }
+   }
+   if (!any_kh) {
+      pthread_cond_broadcast(&s->cond);
+      pthread_mutex_unlock(&s->mtx);
+      if (khs && khs != kh_stack)
+         free(khs);
+      return 0;
+   }
+   pthread_mutex_unlock(&s->mtx);
+
+   int err = 0;
+   for (uint32_t i = 0; i < handle_count; i++) {
+      if (!khs[i])
+         continue;
+      int r = s->be.tl_signal(s->be.ctx, khs[i], points[i]);
+      if (r && !err)
+         err = r;
+   }
+
+   pthread_mutex_lock(&s->mtx);
+   for (uint32_t i = 0; i < handle_count; i++) {
+      if (!khs[i])
+         continue;
+      struct acd_syncobj *o = lookup(s, handles[i]);
+      if (o && o->khandle == khs[i] && points[i] > o->point)
          o->point = points[i];
    }
    pthread_cond_broadcast(&s->cond);
    pthread_mutex_unlock(&s->mtx);
-   return 0;
+   if (khs && khs != kh_stack)
+      free(khs);
+   return err ? SYNC_FAIL(-err) : 0;
 }
 
 static int
@@ -503,15 +633,31 @@ sync_query(struct util_sync_provider *p, uint32_t *handles, uint64_t *points, ui
            uint32_t flags)
 {
    struct acd_sync *s = to_sync(p);
+   uint32_t kh_stack[16];
+   uint32_t *khs = NULL;
+   bool any_kh = false;
 
-   /* Refresh the retired seqno once (zero-timeout WaitSeq on the newest pending one). */
-   if (s->be.wait_seq) {
-      uint64_t newest[ACD_NUM_RINGS] = {0};
-      pthread_mutex_lock(&s->mtx);
-      for (uint32_t i = 0; i < handle_count; i++) {
-         struct acd_syncobj *o = lookup(s, handles[i]);
-         if (!o)
-            continue;
+   if (handle_count > 16) {
+      khs = calloc(handle_count, sizeof(*khs));
+      if (!khs)
+         return SYNC_FAIL(ENOMEM);
+   } else if (handle_count > 0) {
+      memset(kh_stack, 0, handle_count * sizeof(*kh_stack));
+      khs = kh_stack;
+   }
+
+   /* Refresh the retired seqno once (zero-timeout WaitSeq on the newest pending one) and collect kernel timelines. */
+   uint64_t newest[ACD_NUM_RINGS] = {0};
+   pthread_mutex_lock(&s->mtx);
+   for (uint32_t i = 0; i < handle_count; i++) {
+      struct acd_syncobj *o = lookup(s, handles[i]);
+      if (!o)
+         continue;
+      if (o->khandle && s->be.tl_query) {
+         khs[i] = o->khandle;
+         any_kh = true;
+      }
+      if (s->be.wait_seq) {
          for (uint32_t j = 0; j < o->tl_n; j++) {
             for (uint32_t ring = 0; ring < ACD_NUM_RINGS; ring++) {
                const uint64_t q = o->tl[j].seq[ring];
@@ -520,15 +666,48 @@ sync_query(struct util_sync_provider *p, uint32_t *handles, uint64_t *points, ui
             }
          }
       }
-      pthread_mutex_unlock(&s->mtx);
+   }
+   pthread_mutex_unlock(&s->mtx);
+
+   if (s->be.wait_seq) {
       for (uint32_t ring = 0; ring < ACD_NUM_RINGS; ring++) {
          if (newest[ring]) {
             int r = backend_wait(s, newest[ring], 0);
-            if (r)
+            if (r) {
+               if (khs && khs != kh_stack)
+                  free(khs);
                return SYNC_FAIL(-r);
+            }
          }
       }
    }
+
+   if (any_kh) {
+      for (uint32_t i = 0; i < handle_count; i++) {
+         if (!khs[i])
+            continue;
+         uint64_t kval = 0, kflags = 0;
+         int r = s->be.tl_query(s->be.ctx, khs[i], &kval, &kflags);
+         if (r) {
+            if (khs && khs != kh_stack)
+               free(khs);
+            return SYNC_FAIL(-r);
+         }
+         if (kflags & RDNA4N_TIMELINE_STATE_POISONED) {
+            if (khs && khs != kh_stack)
+               free(khs);
+            return SYNC_FAIL(ECANCELED);
+         }
+         pthread_mutex_lock(&s->mtx);
+         struct acd_syncobj *o = lookup(s, handles[i]);
+         if (o && o->khandle == khs[i] && kval > o->point)
+            o->point = kval;
+         pthread_mutex_unlock(&s->mtx);
+      }
+   }
+
+   if (khs && khs != kh_stack)
+      free(khs);
 
    pthread_mutex_lock(&s->mtx);
    for (uint32_t i = 0; i < handle_count; i++) {
@@ -604,6 +783,8 @@ sync_finalize(struct util_sync_provider *p)
    free(h);
    if (__atomic_sub_fetch(&s->refcount, 1, __ATOMIC_ACQ_REL) != 0)
       return;
+   /* Note: acd_core_destroy closes the kext connection (which drains kernel timeline
+    * handles for the session) BEFORE finalizing s, so do not invoke s->be.tl_destroy here. */
    for (uint32_t i = 0; i < s->count; i++)
       free(s->objs[i].tl);
    pthread_cond_destroy(&s->cond);
@@ -641,6 +822,59 @@ acd_sync_cs_wait_ready(struct util_sync_provider *p, uint32_t target_ring_mask, 
       if (!o) {
          pthread_mutex_unlock(&s->mtx);
          return -EINVAL;
+      }
+      if (o->khandle && point > 0) {
+         fold(s, o);
+         if (o->point >= point) {
+            pthread_mutex_unlock(&s->mtx);
+            return 0;
+         }
+         if (!s->be.tl_wait) {
+            pthread_mutex_unlock(&s->mtx);
+            return -ENOSYS;
+         }
+         const uint32_t kh = o->khandle;
+         const uint64_t now = now_mono_ns();
+         if (now >= deadline) {
+            if (final_poll) {
+               pthread_mutex_unlock(&s->mtx);
+               return -ETIME;
+            }
+            final_poll = true;
+            pthread_mutex_unlock(&s->mtx);
+            bool sat = false;
+            uint64_t cur_val = 0;
+            int r = s->be.tl_wait(s->be.ctx, kh, point, 0, &sat, &cur_val);
+            if (r)
+               return r;
+            pthread_mutex_lock(&s->mtx);
+            struct acd_syncobj *o2 = lookup(s, handle);
+            if (o2 && o2->khandle == kh) {
+               if (cur_val > o2->point)
+                  o2->point = cur_val;
+               if (sat && point > o2->point)
+                  o2->point = point;
+            }
+            continue;
+         }
+         uint64_t slice = deadline - now;
+         if (slice > ACD_SYNC_POLL_NS)
+            slice = ACD_SYNC_POLL_NS;
+         pthread_mutex_unlock(&s->mtx);
+         bool sat = false;
+         uint64_t cur_val = 0;
+         int r = s->be.tl_wait(s->be.ctx, kh, point, slice, &sat, &cur_val);
+         if (r)
+            return r;
+         pthread_mutex_lock(&s->mtx);
+         struct acd_syncobj *o2 = lookup(s, handle);
+         if (o2 && o2->khandle == kh) {
+            if (cur_val > o2->point)
+               o2->point = cur_val;
+            if (sat && point > o2->point)
+               o2->point = point;
+         }
+         continue;
       }
       uint64_t seq[ACD_NUM_RINGS];
       enum pstate st = point_state(s, o, point, seq);
@@ -754,6 +988,114 @@ int
 acd_sync_cs_attach(struct util_sync_provider *p, uint32_t handle, uint64_t point, uint64_t seq)
 {
    return acd_sync_cs_attach_pair(p, handle, point, seq, 0);
+}
+
+int
+acd_sync_register_khandle(struct util_sync_provider *p, uint32_t khandle, uint64_t initial_value,
+                          uint32_t *out_handle)
+{
+   if (!p || !khandle || !out_handle)
+      return -EINVAL;
+   *out_handle = 0u;
+   struct acd_sync *s = to_sync(p);
+   pthread_mutex_lock(&s->mtx);
+   uint32_t i;
+   for (i = 0; i < s->count && s->objs[i].in_use; i++)
+      ;
+   if (i == s->count) {
+      struct acd_syncobj *n = realloc(s->objs, (s->count + 16) * sizeof(*n));
+      if (!n) {
+         pthread_mutex_unlock(&s->mtx);
+         return -ENOMEM;
+      }
+      memset(n + s->count, 0, 16 * sizeof(*n));
+      s->objs = n;
+      s->count += 16;
+   }
+   free(s->objs[i].tl);
+   s->objs[i] = (struct acd_syncobj){
+      .in_use = true,
+      .point = initial_value,
+      .khandle = khandle,
+   };
+   *out_handle = i + 1;
+   pthread_mutex_unlock(&s->mtx);
+   return 0;
+}
+
+int
+acd_sync_export_khandle(struct util_sync_provider *p, uint32_t handle, uint32_t *out_khandle)
+{
+   if (!p || !handle || !out_khandle)
+      return -EINVAL;
+   *out_khandle = 0u;
+   struct acd_sync *s = to_sync(p);
+
+   pthread_mutex_lock(&s->mtx);
+   struct acd_syncobj *o = lookup(s, handle);
+   if (!o) {
+      pthread_mutex_unlock(&s->mtx);
+      return -EINVAL;
+   }
+   if (o->khandle) {
+      *out_khandle = o->khandle;
+      pthread_mutex_unlock(&s->mtx);
+      return 0;
+   }
+   if (!s->be.tl_create) {
+      pthread_mutex_unlock(&s->mtx);
+      return -ENOSYS;
+   }
+   fold(s, o);
+   const uint64_t init_val = o->point;
+   pthread_mutex_unlock(&s->mtx);
+
+   uint32_t kh = 0u;
+   int r = s->be.tl_create(s->be.ctx, init_val, RDNA4N_TIMELINE_CREATE_F_SHARED, &kh);
+   if (r)
+      return r;
+
+   uint64_t catchup_val = 0ull;
+   bool destroy_dup = false;
+   pthread_mutex_lock(&s->mtx);
+   o = lookup(s, handle);
+   if (!o) {
+      destroy_dup = true;
+      r = -EINVAL;
+   } else if (o->khandle) {
+      destroy_dup = true;
+      *out_khandle = o->khandle;
+      r = 0;
+   } else {
+      o->khandle = kh;
+      *out_khandle = kh;
+      if (o->point > init_val)
+         catchup_val = o->point;
+      r = 0;
+   }
+   pthread_mutex_unlock(&s->mtx);
+
+   if (destroy_dup) {
+      if (s->be.tl_destroy)
+         (void)s->be.tl_destroy(s->be.ctx, kh);
+      return r;
+   }
+   if (catchup_val > init_val && s->be.tl_signal)
+      (void)s->be.tl_signal(s->be.ctx, kh, catchup_val);
+   return 0;
+}
+
+uint32_t
+acd_sync_get_khandle(struct util_sync_provider *p, uint32_t handle)
+{
+   if (!p || !handle)
+      return 0u;
+   struct acd_sync *s = to_sync(p);
+   pthread_mutex_lock(&s->mtx);
+   struct acd_syncobj *o = lookup(s, handle);
+   const uint32_t kh = o ? o->khandle : 0u;
+   pthread_mutex_unlock(&s->mtx);
+   return kh;
 }
 
 static struct util_sync_provider *

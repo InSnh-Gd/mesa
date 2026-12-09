@@ -69,6 +69,10 @@ int acd_bo_cpu_map(acd_device_handle dev, amdgpu_bo_handle bo, void **cpu);
 int acd_bo_cpu_unmap(acd_device_handle dev, amdgpu_bo_handle bo);
 int acd_create_bo_from_user_mem(acd_device_handle dev, void *cpu, uint64_t size,
                                 amdgpu_bo_handle *bo);
+/* ABI 2.2: wrap an already-allocated 'GRNT' session VRAM BO handle (1..max_bos-1) into Mesa's BO table.
+ * Caller transfers handle ownership on success (acd_bo_free unmaps/frees it via RDNA4N_SEL_BOFREE). */
+int acd_bo_import_handle(acd_device_handle dev, uint32_t bo_handle, uint64_t bo_size,
+                         amdgpu_bo_handle *bo);
 /* True when the kernel reported ABI >= 1.9 (BoImportHost); RADV's has_userptr / EXT_external_memory_host follow it. */
 bool acd_device_has_userptr(acd_device_handle dev);
 /* True when the native kernel advertised RDNA4N_CAP_VM_PRT (ABI >= 1.13 CLEAR/REPLACE/PRT); RADV's sparse support follows it. */
@@ -81,9 +85,23 @@ struct acd_sync_backend {
    /* Waits for kernel seqno `seq` to retire, at most rel_ns; returns 0 with *busy 0/1 and the
     * retired seqno, or -errno (device lost: -ETIME / -ECANCELED). */
    int (*wait_seq)(void *ctx, uint64_t seq, uint64_t rel_ns, bool *busy, uint64_t *retired);
+   /* Optional ABI 2.0 kernel timeline syncobj ops (NULL when unavailable / mock). */
+   int (*tl_create)(void *ctx, uint64_t initial_value, uint32_t flags, uint32_t *out_khandle);
+   int (*tl_destroy)(void *ctx, uint32_t khandle);
+   int (*tl_query)(void *ctx, uint32_t khandle, uint64_t *out_value, uint64_t *out_flags);
+   int (*tl_signal)(void *ctx, uint32_t khandle, uint64_t value);
+   int (*tl_wait)(void *ctx, uint32_t khandle, uint64_t target_value, uint64_t rel_ns, bool *satisfied,
+                  uint64_t *current_value);
    void *ctx;
 };
 struct util_sync_provider *acd_sync_provider_create(const struct acd_sync_backend *be);
+/* Register an already-imported kernel timeline handle (selector 53) in this sync provider. */
+int acd_sync_register_khandle(struct util_sync_provider *p, uint32_t khandle, uint64_t initial_value,
+                              uint32_t *out_handle);
+/* Return (lazily promoting via selector 46 if needed) the kernel timeline handle behind a syncobj. */
+int acd_sync_export_khandle(struct util_sync_provider *p, uint32_t handle, uint32_t *out_khandle);
+/* Returns the kernel timeline handle if already backed by one, else 0. */
+uint32_t acd_sync_get_khandle(struct util_sync_provider *p, uint32_t handle);
 /* CS path: blocks until (handle, point) is CPU-signalled or attached to a seqno
  * (WAIT_FOR_SUBMIT semantics). A point pending on the SAME single ring (target_ring_mask == 1u << ring)
  * is FIFO-ordered in hardware and needs no wait; a point pending on another ring (or before a gang

@@ -196,6 +196,42 @@ acd_backend_wait_seq(void *ctx, uint64_t seq, uint64_t rel_ns, bool *busy, uint6
    return r;
 }
 
+static int
+acd_backend_tl_create(void *ctx, uint64_t initial_value, uint32_t flags, uint32_t *out_khandle)
+{
+   struct acd_core *c = ctx;
+   return acd_kext_timeline_create(c->kext, initial_value, flags, out_khandle);
+}
+
+static int
+acd_backend_tl_destroy(void *ctx, uint32_t khandle)
+{
+   struct acd_core *c = ctx;
+   return acd_kext_timeline_destroy(c->kext, khandle);
+}
+
+static int
+acd_backend_tl_query(void *ctx, uint32_t khandle, uint64_t *out_value, uint64_t *out_flags)
+{
+   struct acd_core *c = ctx;
+   return acd_kext_timeline_query(c->kext, khandle, out_value, out_flags);
+}
+
+static int
+acd_backend_tl_signal(void *ctx, uint32_t khandle, uint64_t value)
+{
+   struct acd_core *c = ctx;
+   return acd_kext_timeline_signal(c->kext, khandle, value, NULL);
+}
+
+static int
+acd_backend_tl_wait(void *ctx, uint32_t khandle, uint64_t target_value, uint64_t rel_ns, bool *satisfied,
+                    uint64_t *current_value)
+{
+   struct acd_core *c = ctx;
+   return acd_kext_timeline_wait(c->kext, khandle, target_value, rel_ns, satisfied, current_value);
+}
+
 static bool
 env_is_1(const char *name)
 {
@@ -393,7 +429,14 @@ acd_core_create(bool host_bo, struct acd_core **out)
       return r;
    }
 
-   const struct acd_sync_backend be = {.wait_seq = acd_backend_wait_seq, .ctx = c};
+   struct acd_sync_backend be = {.wait_seq = acd_backend_wait_seq, .ctx = c};
+   if (c->kext && (c->info_flags & RDNA4N_CAP_TIMELINE_SYNCOBJ)) {
+      be.tl_create = acd_backend_tl_create;
+      be.tl_destroy = acd_backend_tl_destroy;
+      be.tl_query = acd_backend_tl_query;
+      be.tl_signal = acd_backend_tl_signal;
+      be.tl_wait = acd_backend_tl_wait;
+   }
    c->sync = acd_sync_provider_create(c->kext ? &be : NULL);
    c->va_mgr = amdgpu_va_manager_alloc();
    if (!c->sync || !c->va_mgr) {
@@ -860,6 +903,23 @@ bo_resolve_fence_va(struct acd_device *dev, uint32_t handle, uint32_t offset, ui
 }
 
 static int
+acd_wait_ktl_deadline(struct acd_kext *k, uint32_t khandle, uint64_t target_value, uint64_t abs_deadline_ns)
+{
+   for (;;) {
+      const uint64_t now = acd_kext_now_ns(k);
+      const uint64_t slice = acd_wait_slice_ns(abs_deadline_ns, now);
+      bool sat = false;
+      int r = acd_kext_timeline_wait(k, khandle, target_value, slice, &sat, NULL);
+      if (r)
+         return r;
+      if (sat)
+         return 0;
+      if (acd_wait_expired(abs_deadline_ns, acd_kext_now_ns(k)))
+         return -ETIME;
+   }
+}
+
+static int
 acd_cmd_cs(struct acd_device *dev, union drm_amdgpu_cs *cs)
 {
    const uint32_t ctx_id = cs->in.ctx_id, bo_list = cs->in.bo_list_handle, num_chunks = cs->in.num_chunks;
@@ -885,9 +945,50 @@ acd_cmd_cs(struct acd_device *dev, union drm_amdgpu_cs *cs)
       }
    }
 
+   struct rdna4n_timeline_dep kwaits[RDNA4N_TIMELINE_MAX_DEPS];
+   struct rdna4n_timeline_dep ksignals[RDNA4N_TIMELINE_MAX_DEPS];
+   uint32_t n_kwaits = 0, n_ksignals = 0;
+   uint32_t n_local_signals = 0;
+   bool kdep_overflow = false;
+   if (dev->core->info_flags & RDNA4N_CAP_TIMELINE_SYNCOBJ) {
+      for (uint32_t i = 0; i < plan.n_waits; i++) {
+         const uint32_t kh = acd_sync_get_khandle(dev->sync, plan.waits[i].handle);
+         if (kh && plan.waits[i].point > 0) {
+            if (n_kwaits < RDNA4N_TIMELINE_MAX_DEPS) {
+               kwaits[n_kwaits++] = (struct rdna4n_timeline_dep){
+                  .handle = kh,
+                  .flags = 0u,
+                  .value = plan.waits[i].point,
+               };
+            } else {
+               kdep_overflow = true;
+            }
+         }
+      }
+      for (uint32_t i = 0; i < plan.n_signals; i++) {
+         const uint32_t kh = acd_sync_get_khandle(dev->sync, plan.signals[i].handle);
+         if (kh && plan.signals[i].point > 0) {
+            if (n_ksignals < RDNA4N_TIMELINE_MAX_DEPS) {
+               ksignals[n_ksignals++] = (struct rdna4n_timeline_dep){
+                  .handle = kh,
+                  .flags = 0u,
+                  .value = plan.signals[i].point,
+               };
+            } else {
+               kdep_overflow = true;
+            }
+         } else {
+            n_local_signals++;
+         }
+      }
+   }
+
+   const bool use_tl_submit = (n_kwaits > 0 || n_ksignals > 0) && !kdep_overflow &&
+                              n_video == 0 && (n_gfx == plan.n_ibs || n_comp == plan.n_ibs);
+
    uint64_t user_fence_va = 0;
    const bool fence_va_ok = !plan.has_fence || bo_resolve_fence_va(dev, plan.fence_handle, plan.fence_offset, &user_fence_va);
-   const bool umq_candidate = (n_video == 0) && dev->core->umq.enabled;
+   const bool umq_candidate = !use_tl_submit && (n_video == 0) && dev->core->umq.enabled;
    const bool use_umq_gfx = umq_candidate && n_gfx > 0 && fence_va_ok &&
                             acd_umq_ensure_queue(&dev->core->umq, RDNA4N_UMQ_TYPE_GFX) == 0;
    const bool use_umq_comp = umq_candidate && n_comp > 0 && (n_gfx > 0 || fence_va_ok) &&
@@ -902,13 +1003,60 @@ acd_cmd_cs(struct acd_device *dev, union drm_amdgpu_cs *cs)
       target_ring_mask |= 1u << (use_umq_comp ? ACD_RING_UMQ_COMPUTE : ACD_RING_COMPUTE);
 
    /* SYNCOBJ_IN / TIMELINE_WAIT: same-ring dependencies are FIFO-ordered in hardware; cross-ring
-    * (or gang) dependencies wait for the producer ring's seqno to retire before kicking the consumer. */
-   for (uint32_t i = 0; i < plan.n_waits && !r; i++)
+    * (or gang) dependencies wait for the producer ring's seqno to retire before kicking the consumer.
+    * When routing through RDNA4N_SEL_SUBMIT_TIMELINE, kernel-backed timeline waits execute on GPU. */
+   for (uint32_t i = 0; i < plan.n_waits && !r; i++) {
+      if (use_tl_submit && plan.waits[i].point > 0 && acd_sync_get_khandle(dev->sync, plan.waits[i].handle))
+         continue;
       r = acd_sync_cs_wait_ready(dev->sync, target_ring_mask, plan.waits[i].handle, plan.waits[i].point, ACD_CS_DEP_TIMEOUT_NS);
+   }
 
    uint64_t seq = 0, aux_seq = 0;
+   bool tl_deferred = false;
    if (!r) {
-      if (n_video == 0 && n_comp == 0 && n_gfx == plan.n_ibs && use_umq_gfx) {
+      if (use_tl_submit) {
+         bool any_accepted = false;
+         struct rdna4n_cs_timeline_out tl_out = {0};
+         for (uint32_t off = 0; off < plan.n_ibs && !r; off += RDNA4N_MAX_IBS) {
+            uint32_t n = plan.n_ibs - off;
+            if (n > RDNA4N_MAX_IBS)
+               n = RDNA4N_MAX_IBS;
+            const bool first = off == 0;
+            const bool last = off + n == plan.n_ibs;
+            r = acd_kext_submit_timeline(dev->core->kext, plan.ctx_id, plan.ibs + off, n,
+                                         last && plan.has_fence, plan.fence_handle, plan.fence_offset,
+                                         first ? kwaits : NULL, first ? n_kwaits : 0u,
+                                         last ? ksignals : NULL, last ? n_ksignals : 0u,
+                                         0ull, &tl_out);
+            if (r) {
+               if (any_accepted) {
+                  acd_kext_abort_submissions(dev->core->kext);
+                  r = -ECANCELED;
+               }
+               break;
+            }
+            any_accepted = true;
+            seq = tl_out.seqno;
+            tl_deferred = (tl_out.flags & RDNA4N_CS_TL_OUT_DEFERRED) != 0u && seq == 0ull;
+         }
+         /* Rare out-of-order case: if the kernel deferred the job (seq == 0) and local syncobjs
+          * (queue_syncobj / VkFence) need completion, drain the deferred dependency cleanly. */
+         if (!r && tl_deferred && n_local_signals > 0) {
+            const uint64_t dl = acd_kext_now_ns(dev->core->kext) + ACD_CS_DEP_TIMEOUT_NS;
+            if (n_ksignals > 0) {
+               r = acd_wait_ktl_deadline(dev->core->kext, ksignals[0].handle, ksignals[0].value, dl);
+            } else {
+               for (uint32_t i = 0; i < n_kwaits && !r; i++)
+                  r = acd_wait_ktl_deadline(dev->core->kext, kwaits[i].handle, kwaits[i].value, dl);
+               if (!r) {
+                  bool busy = false;
+                  r = acd_kext_wait_deadline(dev->core->kext, RDNA4N_SEQ_LAST, dl, &busy);
+                  if (!r && busy)
+                     r = -ETIME;
+               }
+            }
+         }
+      } else if (n_video == 0 && n_comp == 0 && n_gfx == plan.n_ibs && use_umq_gfx) {
          r = acd_umq_submit(&dev->core->umq, RDNA4N_UMQ_TYPE_GFX, plan.ibs, plan.n_ibs,
                             plan.has_fence, user_fence_va, &seq);
       } else if (n_video == 0 && n_gfx == 0 && n_comp == plan.n_ibs && use_umq_comp) {
@@ -977,9 +1125,45 @@ acd_cmd_cs(struct acd_device *dev, union drm_amdgpu_cs *cs)
             ;
       }
    }
+   /* If a fallback path (e.g. gang submit) signaled a kernel timeline syncobj, wait for retirement
+    * and advance the kernel timeline so cross-process consumers observe the completion. */
+   if (!r && !use_tl_submit && n_ksignals > 0) {
+      const uint64_t dl = acd_kext_now_ns(dev->core->kext) + ACD_CS_DEP_TIMEOUT_NS;
+      bool busy = false;
+      if (seq) {
+         if (seq & ACD_SEQ_RING_UMQ)
+            r = acd_umq_wait_deadline(&dev->core->umq, seq, dl, &busy);
+         else
+            r = acd_kext_wait_deadline(dev->core->kext, seq, dl, &busy);
+         if (!r && busy)
+            r = -ETIME;
+      }
+      if (!r && aux_seq) {
+         if (aux_seq & ACD_SEQ_RING_UMQ)
+            r = acd_umq_wait_deadline(&dev->core->umq, aux_seq, dl, &busy);
+         else
+            r = acd_kext_wait_deadline(dev->core->kext, aux_seq, dl, &busy);
+         if (!r && busy)
+            r = -ETIME;
+      }
+      for (uint32_t i = 0; i < n_ksignals && !r; i++)
+         r = acd_kext_timeline_signal(dev->core->kext, ksignals[i].handle, ksignals[i].value, NULL);
+   }
    /* SYNCOBJ_OUT / TIMELINE_SIGNAL: attach both ring seqnos (for gang submits) to each (handle, point). */
-   for (uint32_t i = 0; i < plan.n_signals && !r; i++)
-      r = acd_sync_cs_attach_pair(dev->sync, plan.signals[i].handle, plan.signals[i].point, seq, aux_seq);
+   for (uint32_t i = 0; i < plan.n_signals && !r; i++) {
+      if (tl_deferred) {
+         if (plan.signals[i].point > 0 && acd_sync_get_khandle(dev->sync, plan.signals[i].handle))
+            continue; /* kernel timeline tracks deferred completion itself */
+         uint32_t sh = plan.signals[i].handle;
+         uint64_t pt = plan.signals[i].point;
+         int sr = pt ? dev->sync->timeline_signal(dev->sync, &sh, &pt, 1)
+                     : dev->sync->signal(dev->sync, &sh, 1);
+         if (sr)
+            r = -errno;
+      } else {
+         r = acd_sync_cs_attach_pair(dev->sync, plan.signals[i].handle, plan.signals[i].point, seq, aux_seq);
+      }
+   }
 
    acd_cs_plan_fini(&plan);
    if (r && (seq || aux_seq)) {
@@ -1429,6 +1613,45 @@ acd_create_bo_from_user_mem(acd_device_handle dev, void *cpu, uint64_t size, amd
       (void)acd_kext_bo_free(dev->core->kext, c.handle);
       free(b);
       return -EIO;
+   }
+   *bo = b;
+   return 0;
+}
+
+int
+acd_bo_import_handle(acd_device_handle dev, uint32_t bo_handle, uint64_t bo_size, amdgpu_bo_handle *bo)
+{
+   if (!bo)
+      return -EINVAL;
+   *bo = NULL;
+   if (!dev || dev->host_bo || !dev->core || !dev->core->kext || !dev->core->bos)
+      return -ENOSYS;
+   if (bo_handle == 0u || bo_handle >= dev->core->max_bos || bo_size == 0ull || (bo_size & 4095ull) != 0ull)
+      return -EINVAL;
+
+   struct amdgpu_bo *b = calloc(1, sizeof(*b));
+   if (!b)
+      return -ENOMEM;
+
+   b->handle = bo_handle;
+   b->size = bo_size;
+   b->placed_domain = AMDGPU_GEM_DOMAIN_VRAM;
+   b->placed_bits = 0u;
+   b->create = (struct rdna4n_gem_create_in){
+      .bo_size = bo_size,
+      .alignment = 4096ull,
+      .domains = AMDGPU_GEM_DOMAIN_VRAM,
+      .domain_flags = AMDGPU_GEM_CREATE_NO_CPU_ACCESS,
+   };
+
+   pthread_mutex_lock(&dev->core->bo_lock);
+   const bool dup = dev->core->bos[bo_handle] != NULL;
+   if (!dup)
+      dev->core->bos[bo_handle] = b;
+   pthread_mutex_unlock(&dev->core->bo_lock);
+   if (dup) {
+      free(b);
+      return -EEXIST;
    }
    *bo = b;
    return 0;

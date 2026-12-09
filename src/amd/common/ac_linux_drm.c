@@ -89,6 +89,14 @@ bool ac_drm_darwin_has_timestamp(ac_drm_device *dev)
 {
    return dev && dev->is_darwin && acd_device_has_timestamp(dev->ddev);
 }
+
+/* Darwin-only (ABI 2.2): wrap an already-allocated 'GRNT' session VRAM BO handle into Mesa's BO table. */
+int ac_drm_darwin_bo_import_handle(ac_drm_device *dev, uint32_t bo_handle, uint64_t bo_size, ac_drm_bo *bo)
+{
+   if (!dev || !dev->is_darwin || !bo)
+      return -ENOSYS;
+   return acd_bo_import_handle(dev->ddev, bo_handle, bo_size, &bo->abo);
+}
 #endif
 
 int ac_drm_device_initialize(int fd, bool is_virtio,
