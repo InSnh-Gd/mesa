@@ -26,7 +26,7 @@
 #define GARNETN_UC_TYPE           0x47524E54u /* 'GRNT' */
 #define RDNA4N_UC_TYPE            GARNETN_UC_TYPE
 #define GARNET_NATIVE_ABI_VERSION 2u
-#define GARNET_NATIVE_ABI_MINOR   1u
+#define GARNET_NATIVE_ABI_MINOR   2u
 #define RDNA4N_ABI_VERSION        GARNET_NATIVE_ABI_VERSION
 #define RDNA4N_ABI_MINOR          GARNET_NATIVE_ABI_MINOR
 #define RDNA4N_HELLO_F_MINOR      (1u << 8)
@@ -131,7 +131,11 @@ enum {
     /* Admin-gated dual-clock GPU timeline trace ring (ABI 2.1, selectors 57..58) */
     RDNA4N_SEL_TRACE_CTRL          = 57,
     RDNA4N_SEL_TRACE_READ          = 58,
-    RDNA4N_SEL_COUNT_2_1           = 59
+    RDNA4N_SEL_COUNT_2_1           = 59,
+    /* IOAccelResource2 shared VRAM import & seed/timeline sync (ABI 2.2, selectors 59..60) */
+    RDNA4N_SEL_IOACCEL_RES_IMPORT     = 59,
+    RDNA4N_SEL_IOACCEL_RES_SYNC_STATE = 60,
+    RDNA4N_SEL_COUNT_2_2              = 61
 };
 
 /* ---- Bounded buffer copy/fill payload ---- */
@@ -300,12 +304,14 @@ struct rdna4n_info {
 #define RDNA4N_CAP_VRAM_PRESSURE     (1u << 20)
 #define RDNA4N_CAP_MES_UMQ           (1u << 21)
 #define RDNA4N_CAP_VCN5_MULTI_SUBMIT (1u << 22)
+#define RDNA4N_CAP_IOACCEL_RES       (1u << 23)
 #define GARNET_CAP_SEQNO_RO_PAGE     RDNA4N_CAP_SEQNO_RO_PAGE
 #define GARNET_CAP_TIMELINE_SYNCOBJ  RDNA4N_CAP_TIMELINE_SYNCOBJ
 #define GARNET_CAP_IOSURF_MULTI_CONS RDNA4N_CAP_IOSURF_MULTI_CONS
 #define GARNET_CAP_VRAM_PRESSURE     RDNA4N_CAP_VRAM_PRESSURE
 #define GARNET_CAP_MES_UMQ           RDNA4N_CAP_MES_UMQ
 #define GARNET_CAP_VCN5_MULTI_SUBMIT RDNA4N_CAP_VCN5_MULTI_SUBMIT
+#define GARNET_CAP_IOACCEL_RES       RDNA4N_CAP_IOACCEL_RES
 
 /* ---- Async SDMA transfer ring ABI (selectors 40..43) ---- */
 #define RDNA4N_SDMA_MAX_WAIT_DEPS       8u

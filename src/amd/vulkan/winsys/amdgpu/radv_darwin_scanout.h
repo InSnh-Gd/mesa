@@ -51,6 +51,19 @@ int radv_darwin_buffer_fill(VkDevice dev, VkDeviceMemory dst, uint64_t dst_offse
                             uint64_t size, uint32_t pattern, uint64_t *seq);
 int radv_darwin_buffer_wait(VkDevice dev, uint64_t seq, uint64_t timeout_ns, bool *busy);
 
+/* ABI 2.2: wrap an already-allocated 'GRNT' session VRAM BO handle (from RDNA4N_SEL_IOACCEL_RES_IMPORT)
+ * into a DEVICE_LOCAL VkDeviceMemory with 48-bit GPU VA mapping. Standard vkFreeMemory unmaps VA and
+ * calls RDNA4N_SEL_BOFREE(bo_handle). */
+VkResult radv_darwin_import_vram_bo(VkDevice dev, uint32_t bo_handle, uint64_t bo_size,
+                                    bool writable, VkDeviceMemory *out_mem);
+
+/* ABI 2.0+: import a cross-process 64-bit timeline syncobj token (selector 53) into a timeline
+ * VkSemaphore (vkDestroySemaphore releases the kernel handle via selector 47), and export the
+ * session-local kernel timeline handle behind a timeline VkSemaphore (lazily promoting via sel 46). */
+int radv_darwin_import_timeline_syncobj_v1(VkDevice dev, uint64_t export_token, VkSemaphore *out_sem);
+int radv_darwin_export_timeline_syncobj_v1(VkDevice dev, VkSemaphore semaphore,
+                                           uint32_t *out_syncobj_handle);
+
 #ifdef __cplusplus
 }
 #endif

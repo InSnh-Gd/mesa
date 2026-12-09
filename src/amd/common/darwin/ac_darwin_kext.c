@@ -50,8 +50,10 @@ _Static_assert(sizeof(struct rdna4n_info) == 224, "info size");
 _Static_assert(sizeof(struct rdna4n_umq_create_in) == 56, "umq_create_in size");
 _Static_assert(sizeof(struct rdna4n_umq_create_out) == 32, "umq_create_out size");
 _Static_assert(ACD_SEL_UMQ_CREATE == RDNA4N_SEL_UMQ_CREATE && ACD_SEL_UMQ_DESTROY == RDNA4N_SEL_UMQ_DESTROY &&
-               ACD_SEL_TRACE_CTRL == RDNA4N_SEL_TRACE_CTRL && ACD_SEL_TRACE_READ == RDNA4N_SEL_TRACE_READ,
-               "ABI 2.0/2.1 UMQ and trace selector numbers");
+               ACD_SEL_TRACE_CTRL == RDNA4N_SEL_TRACE_CTRL && ACD_SEL_TRACE_READ == RDNA4N_SEL_TRACE_READ &&
+               ACD_SEL_IOACCEL_RES_IMPORT == RDNA4N_SEL_IOACCEL_RES_IMPORT &&
+               ACD_SEL_IOACCEL_RES_SYNC_STATE == RDNA4N_SEL_IOACCEL_RES_SYNC_STATE,
+               "ABI 2.0/2.1/2.2 UMQ, trace, and IOAccelResource2 selector numbers");
 _Static_assert(RDNA4N_CAP_MES_UMQ == (1u << 21) && RDNA4N_MEM_UMQ_DOORBELL_PAGE == 0x80000003u,
                "ABI 2.0 MES UMQ capability and doorbell handle");
 _Static_assert(sizeof(struct rdna4n_video_info) == 64 && ACD_SEL_QUERY_VIDEO == RDNA4N_SEL_QUERY_VIDEO, "video info ABI");
@@ -233,7 +235,9 @@ acd_kr_to_errno(uint32_t sel, int kr_signed)
       return -ENOENT;
    case ACD_KR_UNSUPPORTED:
       return sel == RDNA4N_SEL_BUFFER_COPY || sel == RDNA4N_SEL_BUFFER_COPY_APP || sel == RDNA4N_SEL_BUFFER_FILL ? -ENOSYS :
-             sel == ACD_SEL_QUERY_TIMESTAMP || sel == ACD_SEL_UMQ_CREATE || sel == ACD_SEL_UMQ_DESTROY ? -ENOTSUP :
+             sel == ACD_SEL_QUERY_TIMESTAMP || sel == ACD_SEL_UMQ_CREATE || sel == ACD_SEL_UMQ_DESTROY ||
+                (sel >= ACD_SEL_TIMELINE_CREATE && sel <= ACD_SEL_SUBMIT_TIMELINE) ||
+                sel == ACD_SEL_IOACCEL_RES_IMPORT || sel == ACD_SEL_IOACCEL_RES_SYNC_STATE ? -ENOTSUP :
              sel == ACD_SEL_HELLO ? -ENODEV : -EINVAL;
    case ACD_KR_NO_MEMORY:
    case ACD_KR_NO_RESOURCES:
@@ -790,6 +794,209 @@ acd_kext_unmap_umq_doorbell(struct acd_kext *k, void *addr)
    return acd_kr_to_errno(0xffffffffu, kr);
 }
 
+/* ---- ABI 2.0+ kernel 64-bit timeline syncobjs (selectors 46..50, 53..54) ---- */
+
+int
+acd_kext_timeline_create(struct acd_kext *k, uint64_t initial_value, uint32_t flags, uint32_t *out_handle)
+{
+   if (!out_handle)
+      return -EINVAL;
+   *out_handle = 0u;
+   if (!k)
+      return -EINVAL;
+   if (!acd_kext_abi_at_least(k, 2u, 0u))
+      return -ENOSYS;
+   const struct rdna4n_timeline_create_in in = {
+      .initial_value = initial_value,
+      .flags = flags,
+      .reserved = 0u,
+   };
+   struct rdna4n_timeline_create_out out = {0};
+   size_t sz = sizeof(out);
+   int r = kcall(k, ACD_SEL_TIMELINE_CREATE, NULL, 0, &in, sizeof(in), NULL, NULL, &out, &sz);
+   if (r)
+      return r;
+   if (sz != sizeof(out) || out.status != 0u || out.handle == 0u)
+      return -EIO;
+   *out_handle = out.handle;
+   return 0;
+}
+
+int
+acd_kext_timeline_destroy(struct acd_kext *k, uint32_t handle)
+{
+   if (!k || handle == 0u)
+      return -EINVAL;
+   const uint64_t sin[1] = {handle};
+   return kcall(k, ACD_SEL_TIMELINE_DESTROY, sin, 1, NULL, 0, NULL, NULL, NULL, NULL);
+}
+
+int
+acd_kext_timeline_query(struct acd_kext *k, uint32_t handle, uint64_t *out_value, uint64_t *out_flags)
+{
+   if (!k || handle == 0u || !out_value)
+      return -EINVAL;
+   const uint64_t sin[1] = {handle};
+   uint64_t sout[2] = {0};
+   uint32_t nout = 2;
+   int r = kcall(k, ACD_SEL_TIMELINE_QUERY, sin, 1, NULL, 0, sout, &nout, NULL, NULL);
+   if (r)
+      return r;
+   if (nout != 2)
+      return -EIO;
+   *out_value = sout[0];
+   if (out_flags)
+      *out_flags = sout[1];
+   return 0;
+}
+
+int
+acd_kext_timeline_signal(struct acd_kext *k, uint32_t handle, uint64_t value, uint64_t *out_new_value)
+{
+   if (!k || handle == 0u)
+      return -EINVAL;
+   const uint64_t sin[2] = {handle, value};
+   uint64_t sout[1] = {0};
+   uint32_t nout = 1;
+   int r = kcall(k, ACD_SEL_TIMELINE_SIGNAL, sin, 2, NULL, 0, sout, &nout, NULL, NULL);
+   if (r)
+      return r;
+   if (nout != 1)
+      return -EIO;
+   if (out_new_value)
+      *out_new_value = sout[0];
+   return 0;
+}
+
+int
+acd_kext_timeline_wait(struct acd_kext *k, uint32_t handle, uint64_t target_value, uint64_t rel_ns,
+                       bool *satisfied, uint64_t *current_value)
+{
+   if (!satisfied)
+      return -EINVAL;
+   *satisfied = false;
+   if (!k || handle == 0u)
+      return -EINVAL;
+   if (rel_ns > RDNA4N_WAIT_CAP_NS)
+      rel_ns = RDNA4N_WAIT_CAP_NS;
+   const struct rdna4n_timeline_wait_in in = {
+      .handle = handle,
+      .flags = 0u,
+      .target_value = target_value,
+      .timeout_ns = rel_ns,
+      .reserved = 0ull,
+   };
+   struct rdna4n_timeline_wait_out out = {0};
+   size_t sz = sizeof(out);
+   int r = kcall(k, ACD_SEL_TIMELINE_WAIT, NULL, 0, &in, sizeof(in), NULL, NULL, &out, &sz);
+   if (r == -ETIME) {
+      /* Normal wait timeout (device loss / poison returns -ECANCELED). */
+      *satisfied = false;
+      if (current_value && sz == sizeof(out))
+         *current_value = out.current_value;
+      return 0;
+   }
+   if (r)
+      return r;
+   if (sz != sizeof(out))
+      return -EIO;
+   *satisfied = out.satisfied != 0u;
+   if (current_value)
+      *current_value = out.current_value;
+   return 0;
+}
+
+int
+acd_kext_timeline_import(struct acd_kext *k, uint64_t export_token, uint32_t *out_handle, uint64_t *out_value)
+{
+   if (!out_handle)
+      return -EINVAL;
+   *out_handle = 0u;
+   if (out_value)
+      *out_value = 0ull;
+   if (!k || export_token == 0ull)
+      return -EINVAL;
+   if (!acd_kext_abi_at_least(k, 2u, 0u))
+      return -ENOSYS;
+   const uint64_t sin[1] = {export_token};
+   uint64_t sout[2] = {0};
+   uint32_t nout = 2;
+   int r = kcall(k, ACD_SEL_TIMELINE_IMPORT, sin, 1, NULL, 0, sout, &nout, NULL, NULL);
+   if (r)
+      return r;
+   if (nout != 2 || sout[0] == 0ull || sout[0] > UINT32_MAX)
+      return -EIO;
+   *out_handle = (uint32_t)sout[0];
+   if (out_value)
+      *out_value = sout[1];
+   return 0;
+}
+
+int
+acd_kext_submit_timeline(struct acd_kext *k, uint32_t ctx_id, const struct rdna4n_cs_ib *ibs, uint32_t n_ibs,
+                         bool has_fence, uint32_t fence_handle, uint32_t fence_offset,
+                         const struct rdna4n_timeline_dep *waits, uint32_t n_waits,
+                         const struct rdna4n_timeline_dep *signals, uint32_t n_signals,
+                         uint64_t timeout_ns, struct rdna4n_cs_timeline_out *out)
+{
+   if (!k || !ibs || n_ibs == 0u || n_ibs > RDNA4N_MAX_IBS ||
+       n_waits > RDNA4N_TIMELINE_MAX_DEPS || n_signals > RDNA4N_TIMELINE_MAX_DEPS ||
+       (n_waits && !waits) || (n_signals && !signals) || !out)
+      return -EINVAL;
+   memset(out, 0, sizeof(*out));
+   if (atomic_load(&k->submit_lost))
+      return -ECANCELED;
+   if (!acd_kext_abi_at_least(k, 2u, 0u))
+      return -ENOSYS;
+
+   uint8_t buf[sizeof(struct rdna4n_cs_timeline_in) +
+               2u * RDNA4N_TIMELINE_MAX_DEPS * sizeof(struct rdna4n_timeline_dep) +
+               RDNA4N_MAX_IBS * sizeof(struct rdna4n_cs_ib)];
+   struct rdna4n_cs_timeline_in hdr = {
+      .abi = RDNA4N_ABI_VERSION,
+      .ctx_id = ctx_id,
+      .num_ibs = n_ibs,
+      .flags = has_fence ? RDNA4N_CS_HAS_FENCE : 0u,
+      .fence_handle = has_fence ? fence_handle : 0u,
+      .fence_offset = has_fence ? fence_offset : 0u,
+      .num_waits = n_waits,
+      .num_signals = n_signals,
+      .timeout_ns = timeout_ns,
+      .reserved = 0ull,
+   };
+   size_t off = 0;
+   memcpy(buf + off, &hdr, sizeof(hdr));
+   off += sizeof(hdr);
+   if (n_waits) {
+      const size_t wbytes = (size_t)n_waits * sizeof(*waits);
+      memcpy(buf + off, waits, wbytes);
+      off += wbytes;
+   }
+   if (n_signals) {
+      const size_t sbytes = (size_t)n_signals * sizeof(*signals);
+      memcpy(buf + off, signals, sbytes);
+      off += sbytes;
+   }
+   for (uint32_t i = 0; i < n_ibs; i++) {
+      struct rdna4n_cs_ib ib = ibs[i];
+      if (ib.ip_type == AMDGPU_HW_IP_VCN_ENC)
+         ib.ip_type = RDNA4N_HW_IP_VCN_UNIFIED;
+      memcpy(buf + off, &ib, sizeof(ib));
+      off += sizeof(ib);
+   }
+
+   size_t out_sz = sizeof(*out);
+   acd_sfence();
+   int r = kcall(k, ACD_SEL_SUBMIT_TIMELINE, NULL, 0, buf, off, NULL, NULL, out, &out_sz);
+   if (r)
+      return r;
+   if (out_sz != sizeof(*out)) {
+      acd_kext_abort_submissions(k);
+      return -ECANCELED;
+   }
+   return 0;
+}
+
 #define ACD_VM_FLAGS_OK (RDNA4N_VM_DELAY_UPDATE | RDNA4N_VM_PAGE_READABLE | RDNA4N_VM_PAGE_WRITEABLE | \
                          RDNA4N_VM_PAGE_EXECUTABLE | RDNA4N_VM_PAGE_PRT | RDNA4N_VM_MTYPE_MASK |        \
                          RDNA4N_VM_PAGE_NOALLOC)
@@ -1285,10 +1492,15 @@ int
 acd_kext_call(struct acd_kext *k, uint32_t sel, const uint64_t *sin, uint32_t nsin, const void *stin, size_t stinsz,
               uint64_t *sout, uint32_t *nsout, void *stout, size_t *stoutsz)
 {
-   if (sel != ACD_SEL_SCAN_REGISTER && (sel < ACD_SEL_SCANX_ACQUIRE || sel > ACD_SEL_SCANX_RELEASE))
+   const bool ok = sel == ACD_SEL_SCAN_REGISTER ||
+                   (sel >= ACD_SEL_SCANX_ACQUIRE && sel <= ACD_SEL_SCANX_RELEASE) ||
+                   sel == ACD_SEL_IOACCEL_RES_IMPORT ||
+                   sel == ACD_SEL_IOACCEL_RES_SYNC_STATE;
+   if (!ok)
       return -EPERM;
-   if (sel == ACD_SEL_SCAN_REGISTER || sel == ACD_SEL_SCANX_REGISTER || sel == ACD_SEL_SCANX_PRESENT)
-      acd_sfence(); /* CPU-written (WC) scanout pixels must be visible before the flip */
+   if (sel == ACD_SEL_SCAN_REGISTER || sel == ACD_SEL_SCANX_REGISTER || sel == ACD_SEL_SCANX_PRESENT ||
+       sel == ACD_SEL_IOACCEL_RES_IMPORT || sel == ACD_SEL_IOACCEL_RES_SYNC_STATE)
+      acd_sfence(); /* CPU-written (WC) pixels / metadata must be visible before flip or SDMA sync */
    return kcall(k, sel, sin, nsin, stin, stinsz, sout, nsout, stout, stoutsz);
 }
 

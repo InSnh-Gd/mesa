@@ -77,6 +77,9 @@ enum acd_sel {
    /* ABI 2.1: dual-clock GPU timeline trace ring */
    ACD_SEL_TRACE_CTRL = 57,
    ACD_SEL_TRACE_READ = 58,
+   /* ABI 2.2: IOAccelResource2 shared VRAM import & seed/timeline sync */
+   ACD_SEL_IOACCEL_RES_IMPORT = 59,
+   ACD_SEL_IOACCEL_RES_SYNC_STATE = 60,
 };
 
 static inline bool
@@ -218,6 +221,20 @@ int acd_kext_umq_create(struct acd_kext *k, const struct rdna4n_umq_create_in *i
 int acd_kext_umq_destroy(struct acd_kext *k, uint32_t queue_id);
 int acd_kext_map_umq_doorbell(struct acd_kext *k, void **addr, size_t *size);
 int acd_kext_unmap_umq_doorbell(struct acd_kext *k, void *addr);
+
+/* ABI 2.0+: kernel 64-bit timeline syncobjs (selectors 46..50, 53..54). */
+int acd_kext_timeline_create(struct acd_kext *k, uint64_t initial_value, uint32_t flags, uint32_t *out_handle);
+int acd_kext_timeline_destroy(struct acd_kext *k, uint32_t handle);
+int acd_kext_timeline_query(struct acd_kext *k, uint32_t handle, uint64_t *out_value, uint64_t *out_flags);
+int acd_kext_timeline_signal(struct acd_kext *k, uint32_t handle, uint64_t value, uint64_t *out_new_value);
+int acd_kext_timeline_wait(struct acd_kext *k, uint32_t handle, uint64_t target_value, uint64_t rel_ns,
+                           bool *satisfied, uint64_t *current_value);
+int acd_kext_timeline_import(struct acd_kext *k, uint64_t export_token, uint32_t *out_handle, uint64_t *out_value);
+int acd_kext_submit_timeline(struct acd_kext *k, uint32_t ctx_id, const struct rdna4n_cs_ib *ibs, uint32_t n_ibs,
+                             bool has_fence, uint32_t fence_handle, uint32_t fence_offset,
+                             const struct rdna4n_timeline_dep *waits, uint32_t n_waits,
+                             const struct rdna4n_timeline_dep *signals, uint32_t n_signals,
+                             uint64_t timeout_ns, struct rdna4n_cs_timeline_out *out);
 
 /* Pure validation & translation of drm_amdgpu_gem_va -> rdna4n_gem_va.
  * Rejects CLEAR/REPLACE/PRT with -EOPNOTSUPP when has_vm_prt is false (ABI <= 1.12 kernels),
