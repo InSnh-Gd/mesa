@@ -445,6 +445,15 @@ bool ac_drm_darwin_has_vm_prt(ac_drm_device *dev);
 bool ac_drm_darwin_has_timestamp(ac_drm_device *dev);
 /* Darwin only (ABI 2.2): wrap an already-allocated 'GRNT' session VRAM BO handle into Mesa's BO table. */
 int ac_drm_darwin_bo_import_handle(ac_drm_device *dev, uint32_t bo_handle, uint64_t bo_size, ac_drm_bo *bo);
+/* Darwin only: unified PM4 Compute/GFX submit (routes eligible 0-dep submits through UMQ) and seqno wait. */
+struct acd_cs_plan;
+struct rdna4n_timeline_dep;
+struct rdna4n_cs_timeline_out;
+int ac_drm_darwin_submit_pm4_timeline(ac_drm_device *dev, const struct acd_cs_plan *plan,
+                                      const struct rdna4n_timeline_dep *waits, uint32_t num_waits,
+                                      const struct rdna4n_timeline_dep *signals, uint32_t num_signals,
+                                      uint64_t timeout_ns, struct rdna4n_cs_timeline_out *out);
+int ac_drm_darwin_wait_seqno(ac_drm_device *dev, uint64_t seqno, uint64_t timeout_ns, bool *busy);
 #endif
 MESAPROC int ac_drm_bo_free(ac_drm_device *dev, ac_drm_bo bo) TAIL;
 MESAPROC int ac_drm_bo_cpu_map(ac_drm_device *dev, ac_drm_bo bo, void **cpu) TAIL;

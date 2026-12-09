@@ -13,6 +13,7 @@
 #include <vulkan/vulkan.h>
 #include <stdbool.h>
 #include "rdna4_native_abi.h"
+#include "radv_darwin_pm4.h"
 
 #ifdef __cplusplus
 extern "C" {

@@ -81,6 +81,17 @@ bool acd_device_has_vm_prt(acd_device_handle dev);
 /* True when the native kernel advertised RDNA4N_CAP_TIMESTAMP (ABI >= 1.16) and timestamp query succeeded. */
 bool acd_device_has_timestamp(acd_device_handle dev);
 
+/* Unified PM4 Compute/GFX submit (routes eligible 0-dep submits through Same-VMID UMQ) and seqno wait. */
+struct acd_cs_plan;
+struct rdna4n_timeline_dep;
+struct rdna4n_cs_timeline_out;
+int acd_submit_pm4_timeline(acd_device_handle dev, const struct acd_cs_plan *plan,
+                            const struct rdna4n_timeline_dep *waits, uint32_t num_waits,
+                            const struct rdna4n_timeline_dep *signals, uint32_t num_signals,
+                            uint64_t timeout_ns, struct rdna4n_cs_timeline_out *out);
+int acd_submit_pm4_plan(acd_device_handle dev, const struct acd_cs_plan *plan, uint64_t *out_seqno);
+int acd_wait_seqno(acd_device_handle dev, uint64_t seqno, uint64_t timeout_ns, bool *busy);
+
 /* Userspace sync provider (ac_darwin_sync.c). */
 struct acd_sync_backend {
    /* Waits for kernel seqno `seq` to retire, at most rel_ns; returns 0 with *busy 0/1 and the

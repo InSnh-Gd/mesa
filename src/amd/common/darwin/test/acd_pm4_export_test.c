@@ -1,0 +1,615 @@
+/*
+ * Copyright 2026 Garnet Contributors
+ * SPDX-License-Identifier: MIT
+ *
+ * Host ASan+UBSan test suite for Darwin GFX12 compute PM4 shader export ABI,
+ * fail-closed validation/normalization helpers (including Same-VMID UMQ tags),
+ * and end-to-end acd_submit_pm4_{plan,timeline} + acd_wait_seqno UMQ/timeline routing.
+ */
+#include "ac_darwin_drm.h"
+#include "ac_darwin_kext.h"
+#include "ac_darwin_umq.h"
+#include "radv_darwin_pm4.h"
+#include "radv_darwin_pm4_validate.h"
+#include "util/u_sync_provider.h"
+
+#include <errno.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+
+static int g_checks = 0;
+static int g_fails = 0;
+
+#define CHECK(cond)                                                                                \
+   do {                                                                                            \
+      g_checks++;                                                                                  \
+      if (!(cond)) {                                                                               \
+         g_fails++;                                                                                \
+         fprintf(stderr, "FAIL %s:%d: %s\n", __FILE__, __LINE__, #cond);                           \
+      }                                                                                            \
+   } while (0)
+
+/* ---- Fake kext transport supporting UMQ + ABI 2.0 timeline submit ---- */
+struct pm4_fake_bo {
+   bool used;
+   uint8_t *mem;
+   size_t size;
+};
+
+struct pm4_fake_umq {
+   bool active;
+   uint32_t queue_id;
+   uint32_t queue_type;
+   uint64_t ctrl_va;
+   uint8_t *ctrl_mem;
+   uint64_t seq;
+};
+
+struct pm4_fake {
+   uint32_t info_flags;
+   uint32_t abi_major;
+   uint32_t abi_minor;
+   bool force_deferred;
+   struct pm4_fake_bo bos[64];
+   struct {
+      bool used;
+      uint32_t handle;
+      uint64_t va;
+      uint64_t size;
+   } maps[64];
+   struct pm4_fake_umq umq[2];
+   uint8_t doorbell[4096];
+   uint64_t gfx_seq;
+   uint64_t comp_seq;
+   uint32_t submit_calls;
+   uint32_t submit_tl_calls;
+   uint32_t wait_calls;
+   uint32_t last_tl_waits;
+   uint32_t last_tl_signals;
+   uint32_t last_tl_ip;
+   uint64_t last_wait_seq;
+};
+
+static struct pm4_fake g_fake;
+
+static uint8_t *
+fake_find_va_mem(struct pm4_fake *f, uint64_t va)
+{
+   for (unsigned i = 0; i < 64u; i++) {
+      if (f->maps[i].used && va >= f->maps[i].va && va < f->maps[i].va + f->maps[i].size) {
+         uint32_t h = f->maps[i].handle;
+         if (h > 0 && h < 64u && f->bos[h].used)
+            return f->bos[h].mem + (va - f->maps[i].va);
+      }
+   }
+   return NULL;
+}
+
+static int
+fake_call(void *ctx, uint32_t sel, const uint64_t *sin, uint32_t nsin,
+          const void *stin, size_t stinsz, uint64_t *sout, uint32_t *nsout,
+          void *stout, size_t *stoutsz)
+{
+   (void)nsin;
+   struct pm4_fake *f = (struct pm4_fake *)ctx;
+   switch (sel) {
+   case ACD_SEL_HELLO:
+      sout[0] = f->abi_major | ((uint64_t)f->abi_minor << 16);
+      sout[1] = 700;
+      sout[2] = RDNA4N_MAX_IBS;
+      sout[3] = 8;
+      *nsout = 4;
+      return ACD_KR_SUCCESS;
+   case ACD_SEL_QUERY_INFO: {
+      struct rdna4n_info inf;
+      memset(&inf, 0, sizeof(inf));
+      inf.abi_version = f->abi_major;
+      inf.kext_build = 700;
+      inf.reserved[2] = f->abi_minor;
+      inf.flags = f->info_flags;
+      inf.vmid = 8;
+      inf.gb_addr_config = ACD_GB_ADDR_CONFIG_GFX1201;
+      inf.gc_version = 0x0c0001;
+      inf.max_ibs = RDNA4N_MAX_IBS;
+      inf.vram_vis_total = 256ull << 20;
+      inf.vram_vis_free = 256ull << 20;
+      inf.vram_hi_total = 15ull << 30;
+      inf.vram_hi_free = 15ull << 30;
+      inf.gtt_cap = 512ull << 20;
+      inf.gtt_max_bo = 64ull << 20;
+      inf.va_low_first = 0x40000ull;
+      inf.va_low_last = 0x7FFFFFFFFFFFull;
+      inf.va_high_first = 0xFFFF800000000000ull;
+      inf.va_high_last = 0xFFFFFFFFFFFFFFFFull;
+      inf.max_bos = 1024;
+      inf.fence_slots = RDNA4N_FENCE_SLOTS;
+      memcpy(stout, &inf, sizeof(inf));
+      *stoutsz = sizeof(inf);
+      return ACD_KR_SUCCESS;
+   }
+   case ACD_SEL_BO_CREATE: {
+      const struct rdna4n_gem_create_in *in = (const struct rdna4n_gem_create_in *)stin;
+      uint64_t sz = (in->bo_size + 4095ull) & ~4095ull;
+      for (uint32_t h = 1; h < 64u; h++) {
+         if (!f->bos[h].used) {
+            f->bos[h].mem = calloc(1, (size_t)sz);
+            f->bos[h].size = (size_t)sz;
+            f->bos[h].used = true;
+            sout[0] = h;
+            sout[1] = sz;
+            sout[2] = RDNA4N_GEM_DOMAIN_GTT;
+            sout[3] = RDNA4N_PLACED_ZEROED;
+            *nsout = 4;
+            return ACD_KR_SUCCESS;
+         }
+      }
+      return ACD_KR_NO_RESOURCES;
+   }
+   case ACD_SEL_BO_FREE: {
+      uint32_t h = (uint32_t)sin[0];
+      if (h > 0 && h < 64u && f->bos[h].used) {
+         free(f->bos[h].mem);
+         f->bos[h].mem = NULL;
+         f->bos[h].used = false;
+      }
+      return ACD_KR_SUCCESS;
+   }
+   case ACD_SEL_GEM_VA: {
+      const struct rdna4n_gem_va *v = (const struct rdna4n_gem_va *)stin;
+      if (v->operation == RDNA4N_VA_OP_MAP) {
+         for (unsigned i = 0; i < 64u; i++) {
+            if (!f->maps[i].used) {
+               f->maps[i].used = true;
+               f->maps[i].handle = v->handle;
+               f->maps[i].va = v->va_address;
+               f->maps[i].size = v->map_size;
+               return ACD_KR_SUCCESS;
+            }
+         }
+         return ACD_KR_NO_RESOURCES;
+      }
+      if (v->operation == RDNA4N_VA_OP_UNMAP) {
+         for (unsigned i = 0; i < 64u; i++) {
+            if (f->maps[i].used && f->maps[i].handle == v->handle && f->maps[i].va == v->va_address) {
+               f->maps[i].used = false;
+               return ACD_KR_SUCCESS;
+            }
+         }
+      }
+      return ACD_KR_SUCCESS;
+   }
+   case ACD_SEL_UMQ_CREATE: {
+      const struct rdna4n_umq_create_in *in = (const struct rdna4n_umq_create_in *)stin;
+      uint32_t slot = in->queue_type == RDNA4N_UMQ_TYPE_COMPUTE ? 1u : 0u;
+      f->umq[slot].active = true;
+      f->umq[slot].queue_id = slot + 10u;
+      f->umq[slot].queue_type = in->queue_type;
+      f->umq[slot].ctrl_va = in->rptr_gpu_va;
+      f->umq[slot].ctrl_mem = fake_find_va_mem(f, in->rptr_gpu_va);
+      f->umq[slot].seq = 0;
+      const uint32_t in_page = (in->queue_type == RDNA4N_UMQ_TYPE_GFX) ? 0x480u : 0x040u;
+      struct rdna4n_umq_create_out out = {
+         .queue_id = f->umq[slot].queue_id,
+         .status = 0u,
+         .doorbell_page_index = 1u,
+         .doorbell_dword_offset = 1024u + (in_page >> 2),
+         .doorbell_bar2_byte_offset = 4096ull,
+         .doorbell_in_page_offset = in_page,
+         .map_handle = RDNA4N_MEM_UMQ_DOORBELL_PAGE,
+      };
+      memcpy(stout, &out, sizeof(out));
+      *stoutsz = sizeof(out);
+      return ACD_KR_SUCCESS;
+   }
+   case ACD_SEL_UMQ_DESTROY: {
+      uint32_t qid = (uint32_t)sin[0];
+      for (unsigned i = 0; i < 2u; i++) {
+         if (f->umq[i].active && f->umq[i].queue_id == qid)
+            f->umq[i].active = false;
+      }
+      return ACD_KR_SUCCESS;
+   }
+   case ACD_SEL_SUBMIT: {
+      const struct rdna4n_cs_in *hdr = (const struct rdna4n_cs_in *)stin;
+      const struct rdna4n_cs_ib *ib0 = (const struct rdna4n_cs_ib *)((const uint8_t *)stin + sizeof(*hdr));
+      f->submit_calls++;
+      if (ib0->ip_type == RDNA4N_HW_IP_COMPUTE)
+         sout[0] = (++f->comp_seq) | RDNA4N_SEQ_RING_COMPUTE;
+      else
+         sout[0] = ++f->gfx_seq;
+      *nsout = 1;
+      return ACD_KR_SUCCESS;
+   }
+   case ACD_SEL_SUBMIT_TIMELINE: {
+      if (!(f->info_flags & RDNA4N_CAP_TIMELINE_SYNCOBJ))
+         return ACD_KR_UNSUPPORTED;
+      const struct rdna4n_cs_timeline_in *hdr = (const struct rdna4n_cs_timeline_in *)stin;
+      const size_t ib_off = sizeof(*hdr) +
+                            (size_t)(hdr->num_waits + hdr->num_signals) * sizeof(struct rdna4n_timeline_dep);
+      if (stinsz != ib_off + (size_t)hdr->num_ibs * sizeof(struct rdna4n_cs_ib))
+         return ACD_KR_BAD_ARGUMENT;
+      const struct rdna4n_cs_ib *ib0 = (const struct rdna4n_cs_ib *)((const uint8_t *)stin + ib_off);
+      f->submit_tl_calls++;
+      f->last_tl_waits = hdr->num_waits;
+      f->last_tl_signals = hdr->num_signals;
+      f->last_tl_ip = ib0->ip_type;
+      struct rdna4n_cs_timeline_out out = {0};
+      if (f->force_deferred) {
+         out.seqno = 0ull;
+         out.flags = RDNA4N_CS_TL_OUT_DEFERRED;
+      } else {
+         out.seqno = (ib0->ip_type == RDNA4N_HW_IP_COMPUTE)
+                        ? ((++f->comp_seq) | RDNA4N_SEQ_RING_COMPUTE)
+                        : (++f->gfx_seq);
+         out.flags = (hdr->num_waits ? RDNA4N_CS_TL_OUT_GPU_WAIT : 0u) |
+                     (hdr->num_signals ? RDNA4N_CS_TL_OUT_GPU_SIGNAL : 0u);
+      }
+      memcpy(stout, &out, sizeof(out));
+      *stoutsz = sizeof(out);
+      return ACD_KR_SUCCESS;
+   }
+   case ACD_SEL_WAIT_SEQ:
+      f->wait_calls++;
+      f->last_wait_seq = sin[0];
+      sout[0] = 0ull;
+      sout[1] = sin[0];
+      sout[2] = sin[0];
+      *nsout = 3;
+      return ACD_KR_SUCCESS;
+   default:
+      return ACD_KR_UNSUPPORTED;
+   }
+}
+
+static int
+fake_map(void *ctx, uint32_t handle, bool wc, void **addr, size_t *size)
+{
+   (void)wc;
+   struct pm4_fake *f = (struct pm4_fake *)ctx;
+   if (handle == RDNA4N_MEM_UMQ_DOORBELL_PAGE) {
+      *addr = f->doorbell;
+      *size = sizeof(f->doorbell);
+      return ACD_KR_SUCCESS;
+   }
+   if (handle > 0 && handle < 64u && f->bos[handle].used) {
+      *addr = f->bos[handle].mem;
+      *size = f->bos[handle].size;
+      return ACD_KR_SUCCESS;
+   }
+   return ACD_KR_NOT_FOUND;
+}
+
+static int
+fake_unmap(void *ctx, uint32_t handle, void *addr)
+{
+   (void)ctx;
+   (void)handle;
+   (void)addr;
+   return ACD_KR_SUCCESS;
+}
+
+static void
+fake_close(void *ctx)
+{
+   struct pm4_fake *f = (struct pm4_fake *)ctx;
+   for (unsigned h = 1; h < 64u; h++) {
+      if (f->bos[h].used) {
+         free(f->bos[h].mem);
+         f->bos[h].mem = NULL;
+         f->bos[h].used = false;
+      }
+   }
+}
+
+int
+acd_kext_open_iokit(struct acd_kext **out)
+{
+   const struct acd_kext_ops ops = {
+      .call = fake_call,
+      .map = fake_map,
+      .unmap = fake_unmap,
+      .close = fake_close,
+   };
+   *out = acd_kext_create(&ops, &g_fake);
+   return *out ? 0 : -ENOMEM;
+}
+
+int
+acd_mock_open(struct acd_kext **out)
+{
+   return acd_kext_open_iokit(out);
+}
+
+static void
+fake_complete_umq(uint32_t qtype, uint64_t seq)
+{
+   uint32_t slot = qtype == RDNA4N_UMQ_TYPE_COMPUTE ? 1u : 0u;
+   if (g_fake.umq[slot].ctrl_mem) {
+      volatile uint64_t *fence = (volatile uint64_t *)(g_fake.umq[slot].ctrl_mem + ACD_UMQ_OFF_FENCE);
+      __atomic_store_n(fence, seq, __ATOMIC_RELEASE);
+      volatile uint32_t *rptr = (volatile uint32_t *)(g_fake.umq[slot].ctrl_mem + ACD_UMQ_OFF_RPTR);
+      volatile uint64_t *wptr = (volatile uint64_t *)(g_fake.umq[slot].ctrl_mem + ACD_UMQ_OFF_WPTR);
+      __atomic_store_n(rptr, (uint32_t)(__atomic_load_n(wptr, __ATOMIC_ACQUIRE) & ACD_UMQ_RING_MASK),
+                       __ATOMIC_RELEASE);
+   }
+}
+
+/* ---- Pure ABI & validation unit tests ---- */
+static radv_darwin_compute_pm4_v1
+make_valid_desc(void)
+{
+   radv_darwin_compute_pm4_v1 d;
+   memset(&d, 0, sizeof(d));
+   d.abi_version = RADV_DARWIN_COMPUTE_PM4_ABI_V1;
+   d.struct_size = sizeof(d);
+   d.code_va = 0x0000001000001000ull;
+   d.code_size = 256u;
+   d.exec_size = 192u;
+   d.rsrc1 = 0x00000040u;
+   d.rsrc2 = (4u << 1); /* 4 user SGPRs, scratch_en=0 */
+   d.rsrc3 = 0u;
+   d.cs_local_size[0] = 64u;
+   d.cs_local_size[1] = 1u;
+   d.cs_local_size[2] = 1u;
+   d.wave_size = 32u;
+   d.num_user_sgprs = 4u;
+   d.flags = RADV_DARWIN_CS_PM4_F_WAVE32 | RADV_DARWIN_CS_PM4_F_WGP_MODE;
+   d.gc_version = 0x0c0000u;
+
+   for (uint32_t i = 0; i < RADV_DARWIN_COMPUTE_MAX_SETS; i++)
+      d.user_sgpr_locs.descriptor_sets[i] = (radv_darwin_user_sgpr_loc_v1){-1, 0u};
+   d.user_sgpr_locs.descriptor_sets_enabled = 1u << 0;
+   d.user_sgpr_locs.descriptor_sets[0] = (radv_darwin_user_sgpr_loc_v1){0, 2u};
+   d.user_sgpr_locs.indirect_descriptors = (radv_darwin_user_sgpr_loc_v1){-1, 0u};
+   d.user_sgpr_locs.push_constants = (radv_darwin_user_sgpr_loc_v1){2, 2u};
+   d.user_sgpr_locs.inline_push_constants = (radv_darwin_user_sgpr_loc_v1){-1, 0u};
+   d.user_sgpr_locs.dynamic_descriptors = (radv_darwin_user_sgpr_loc_v1){-1, 0u};
+   d.user_sgpr_locs.dynamic_descriptors_offset_addr = (radv_darwin_user_sgpr_loc_v1){-1, 0u};
+   d.user_sgpr_locs.cs_grid_size = (radv_darwin_user_sgpr_loc_v1){-1, 0u};
+   d.user_sgpr_locs.cs_state = (radv_darwin_user_sgpr_loc_v1){-1, 0u};
+   d.user_sgpr_locs.cs_sbt_descriptors = (radv_darwin_user_sgpr_loc_v1){-1, 0u};
+   return d;
+}
+
+static void
+test_validate_compute_pm4(void)
+{
+   radv_darwin_compute_pm4_v1 d = make_valid_desc();
+   CHECK(sizeof(radv_darwin_compute_pm4_v1) == 240u);
+   CHECK(offsetof(radv_darwin_compute_pm4_v1, user_sgpr_locs) == 120u);
+   CHECK(radv_darwin_validate_compute_pm4_v1(&d) == 0);
+   CHECK(radv_darwin_validate_compute_pm4_v1(NULL) == -EINVAL);
+
+   /* Non-256B aligned or non-canonical code_va rejected. */
+   radv_darwin_compute_pm4_v1 bad = d;
+   bad.code_va += 4u;
+   CHECK(radv_darwin_validate_compute_pm4_v1(&bad) == -EINVAL);
+   bad = d;
+   bad.code_va = 0x0010000000000000ull;
+   CHECK(radv_darwin_validate_compute_pm4_v1(&bad) == -EINVAL);
+
+   /* Scratch shaders, descriptor heaps, and SBT descriptors rejected fail-closed. */
+   bad = d;
+   bad.scratch_bytes_per_wave = 256u;
+   CHECK(radv_darwin_validate_compute_pm4_v1(&bad) == -ENOTSUP);
+   bad = d;
+   bad.rsrc2 |= RADV_DARWIN_GFX12_RSRC2_SCRATCH_EN;
+   CHECK(radv_darwin_validate_compute_pm4_v1(&bad) == -ENOTSUP);
+   bad = d;
+   bad.flags |= RADV_DARWIN_CS_PM4_F_DESCRIPTOR_HEAP;
+   CHECK(radv_darwin_validate_compute_pm4_v1(&bad) == -ENOTSUP);
+   bad = d;
+   bad.user_sgpr_locs.cs_sbt_descriptors = (radv_darwin_user_sgpr_loc_v1){0, 2u};
+   CHECK(radv_darwin_validate_compute_pm4_v1(&bad) == -ENOTSUP);
+
+   /* Workgroup > 1024 and mismatched rsrc2 user_sgprs rejected. */
+   bad = d;
+   bad.cs_local_size[0] = 64u;
+   bad.cs_local_size[1] = 32u;
+   CHECK(radv_darwin_validate_compute_pm4_v1(&bad) == -ENOTSUP);
+   bad = d;
+   bad.num_user_sgprs = 6u;
+   CHECK(radv_darwin_validate_compute_pm4_v1(&bad) == -ENOTSUP);
+
+   /* Inline push constants popcount and grid_size user SGPR validation. */
+   bad = d;
+   bad.num_user_sgprs = 7u;
+   bad.rsrc2 = (7u << 1);
+   bad.inline_push_constant_mask = 0x7ull; /* 3 dwords */
+   bad.user_sgpr_locs.inline_push_constants = (radv_darwin_user_sgpr_loc_v1){4, 3u};
+   CHECK(radv_darwin_validate_compute_pm4_v1(&bad) == 0);
+   bad.user_sgpr_locs.inline_push_constants.num_sgprs = 2u;
+   CHECK(radv_darwin_validate_compute_pm4_v1(&bad) == -ENOTSUP);
+
+   bad = d;
+   bad.num_user_sgprs = 7u;
+   bad.rsrc2 = (7u << 1);
+   bad.flags |= RADV_DARWIN_CS_PM4_F_USES_GRID_SIZE | RADV_DARWIN_CS_PM4_F_GRID_SIZE_IN_USER_SGPR;
+   bad.user_sgpr_locs.cs_grid_size = (radv_darwin_user_sgpr_loc_v1){4, 3u};
+   CHECK(radv_darwin_validate_compute_pm4_v1(&bad) == 0);
+   bad.user_sgpr_locs.cs_grid_size.num_sgprs = 2u;
+   CHECK(radv_darwin_validate_compute_pm4_v1(&bad) == -ENOTSUP);
+}
+
+static void
+test_validate_submit_and_normalize_seqno(void)
+{
+   uint32_t ip = 99u;
+   CHECK(radv_darwin_resolve_pm4_queue_ip_v1(false, false, RADV_DARWIN_PM4_QUEUE_DEFAULT, &ip) == 0 &&
+         ip == RDNA4N_HW_IP_GFX);
+   CHECK(radv_darwin_resolve_pm4_queue_ip_v1(true, true, RADV_DARWIN_PM4_QUEUE_DEFAULT, &ip) == 0 &&
+         ip == RDNA4N_HW_IP_COMPUTE);
+   CHECK(radv_darwin_resolve_pm4_queue_ip_v1(true, false, RADV_DARWIN_PM4_QUEUE_DEFAULT, &ip) == -ENOTSUP);
+   CHECK(radv_darwin_resolve_pm4_queue_ip_v1(true, true, RADV_DARWIN_PM4_QUEUE_GFX, &ip) == -EINVAL);
+   CHECK(radv_darwin_resolve_pm4_queue_ip_v1(false, true, RADV_DARWIN_PM4_QUEUE_COMPUTE, &ip) == 0 &&
+         ip == RDNA4N_HW_IP_COMPUTE);
+   CHECK(radv_darwin_resolve_pm4_queue_ip_v1(false, false, RADV_DARWIN_PM4_QUEUE_COMPUTE, &ip) == -ENOTSUP);
+   CHECK(radv_darwin_resolve_pm4_queue_ip_v1(false, true, 99u, &ip) == -EINVAL);
+
+   radv_darwin_timeline_dep_v1 w = {.syncobj_handle = 3u, .flags = 0u, .value = 10ull};
+   radv_darwin_timeline_dep_v1 s = {.syncobj_handle = 4u, .flags = 0u, .value = 11ull};
+   radv_darwin_pm4_submit_v1 req = {
+      .abi_version = RADV_DARWIN_PM4_SUBMIT_ABI_V1,
+      .struct_size = sizeof(req),
+      .ib_va = 0x100000ull,
+      .ib_dwords = 16u,
+      .queue_class = RADV_DARWIN_PM4_QUEUE_COMPUTE,
+      .ib_flags = RDNA4N_IB_FLAG_PREAMBLE,
+      .waits = &w,
+      .num_waits = 1u,
+      .signals = &s,
+      .num_signals = 1u,
+   };
+   struct rdna4n_timeline_dep ow[RADV_DARWIN_PM4_MAX_DEPS];
+   struct rdna4n_timeline_dep os[RADV_DARWIN_PM4_MAX_DEPS];
+   CHECK(radv_darwin_validate_pm4_submit_v1(&req, ow, os) == 0);
+   CHECK(ow[0].handle == 3u && ow[0].value == 10ull && os[0].handle == 4u && os[0].value == 11ull);
+
+   radv_darwin_pm4_submit_v1 bad = req;
+   bad.ib_va = 0x100002ull; /* not 4B aligned */
+   CHECK(radv_darwin_validate_pm4_submit_v1(&bad, ow, os) == -EINVAL);
+   bad = req;
+   bad.ib_flags = RDNA4N_IB_FLAG_SECURE;
+   CHECK(radv_darwin_validate_pm4_submit_v1(&bad, ow, os) == -EINVAL);
+   bad = req;
+   radv_darwin_timeline_dep_v1 bad_s = {.syncobj_handle = 4u, .flags = 0u, .value = 0ull};
+   bad.signals = &bad_s;
+   CHECK(radv_darwin_validate_pm4_submit_v1(&bad, ow, os) == -EINVAL);
+
+   /* Normalization of kernel + UMQ seqnos. */
+   uint64_t tagged = 0ull;
+   CHECK(radv_darwin_normalize_wait_seqno_v1(RADV_DARWIN_PM4_QUEUE_DEFAULT, 0ull, &tagged) == 0 && tagged == 0ull);
+   CHECK(radv_darwin_normalize_wait_seqno_v1(RADV_DARWIN_PM4_QUEUE_DEFAULT, RDNA4N_SEQ_LAST, &tagged) == 0 &&
+         tagged == RDNA4N_SEQ_LAST);
+   CHECK(radv_darwin_normalize_wait_seqno_v1(RADV_DARWIN_PM4_QUEUE_GFX, 5ull, &tagged) == 0 && tagged == 5ull);
+   CHECK(radv_darwin_normalize_wait_seqno_v1(RADV_DARWIN_PM4_QUEUE_GFX, 5ull | RDNA4N_SEQ_RING_COMPUTE, &tagged) == -EINVAL);
+   CHECK(radv_darwin_normalize_wait_seqno_v1(RADV_DARWIN_PM4_QUEUE_COMPUTE, 7ull, &tagged) == 0 &&
+         tagged == (7ull | RDNA4N_SEQ_RING_COMPUTE));
+   CHECK(radv_darwin_normalize_wait_seqno_v1(RADV_DARWIN_PM4_QUEUE_DEFAULT, 7ull | RDNA4N_SEQ_RING_VCN, &tagged) == -EINVAL);
+   CHECK(radv_darwin_normalize_wait_seqno_v1(RADV_DARWIN_PM4_QUEUE_DEFAULT, 7ull | RDNA4N_SEQ_RING_SDMA, &tagged) == -EINVAL);
+
+   /* UMQ GFX & Compute tags preserved without corruption; mismatches rejected fail-closed. */
+   const uint64_t umq_gfx = 9ull | ACD_SEQ_RING_UMQ;
+   const uint64_t umq_comp = 11ull | ACD_SEQ_RING_UMQ | RDNA4N_SEQ_RING_COMPUTE;
+   CHECK(radv_darwin_normalize_wait_seqno_v1(RADV_DARWIN_PM4_QUEUE_DEFAULT, umq_gfx, &tagged) == 0 && tagged == umq_gfx);
+   CHECK(radv_darwin_normalize_wait_seqno_v1(RADV_DARWIN_PM4_QUEUE_GFX, umq_gfx, &tagged) == 0 && tagged == umq_gfx);
+   CHECK(radv_darwin_normalize_wait_seqno_v1(RADV_DARWIN_PM4_QUEUE_COMPUTE, umq_gfx, &tagged) == -EINVAL);
+   CHECK(radv_darwin_normalize_wait_seqno_v1(RADV_DARWIN_PM4_QUEUE_DEFAULT, umq_comp, &tagged) == 0 && tagged == umq_comp);
+   CHECK(radv_darwin_normalize_wait_seqno_v1(RADV_DARWIN_PM4_QUEUE_COMPUTE, umq_comp, &tagged) == 0 && tagged == umq_comp);
+   CHECK(radv_darwin_normalize_wait_seqno_v1(RADV_DARWIN_PM4_QUEUE_GFX, umq_comp, &tagged) == -EINVAL);
+   CHECK(radv_darwin_normalize_wait_seqno_v1(RADV_DARWIN_PM4_QUEUE_DEFAULT, ACD_SEQ_RING_UMQ, &tagged) == -EINVAL);
+   CHECK(radv_darwin_normalize_wait_seqno_v1(RADV_DARWIN_PM4_QUEUE_DEFAULT, umq_gfx | RDNA4N_SEQ_RING_SDMA, &tagged) == -EINVAL);
+}
+
+static void
+test_end_to_end_umq_and_timeline_routing(void)
+{
+   memset(&g_fake, 0, sizeof(g_fake));
+   g_fake.abi_major = 2u;
+   g_fake.abi_minor = 2u;
+   g_fake.info_flags = RDNA4N_INFO_S1B_POSITIVE | RDNA4N_INFO_NATIVE_BOOT |
+                       RDNA4N_CAP_ASYNC_COMPUTE | RDNA4N_CAP_TIMELINE_SYNCOBJ | RDNA4N_CAP_MES_UMQ;
+   unsetenv("RADV_DARWIN_HOST_BO");
+   unsetenv("RADV_DARWIN_MOCK");
+   unsetenv("GARNET_NO_UMQ");
+   unsetenv("GARNET_UMQ");
+
+   uint32_t maj = 0, min = 0;
+   acd_device_handle dev = NULL;
+   CHECK(acd_device_initialize(&maj, &min, &dev) == 0 && dev != NULL);
+
+   /* 1. Eligible 0-dep compute PM4 submit hits UMQ and returns UMQ+COMPUTE tagged seqno. */
+   struct rdna4n_cs_ib cib = {
+      .va_start = 0x1000000ull,
+      .ib_bytes = 64u,
+      .ip_type = RDNA4N_HW_IP_COMPUTE,
+   };
+   struct acd_cs_plan cplan = {
+      .ctx_id = 1u,
+      .ibs = &cib,
+      .n_ibs = 1u,
+      .ring_mask = 1u << ACD_RING_COMPUTE,
+   };
+   uint64_t seq = 0ull;
+   CHECK(acd_submit_pm4_plan(dev, &cplan, &seq) == 0);
+   CHECK((seq & ACD_SEQ_RING_UMQ) != 0ull && (seq & RDNA4N_SEQ_RING_COMPUTE) != 0ull);
+   CHECK(g_fake.submit_calls == 0u && g_fake.submit_tl_calls == 0u);
+
+   /* Poll while UMQ fence not yet written -> busy; write fence -> idle. */
+   bool busy = false;
+   CHECK(acd_wait_seqno(dev, seq, 0ull, &busy) == 0 && busy);
+   fake_complete_umq(RDNA4N_UMQ_TYPE_COMPUTE, seq & ~(ACD_SEQ_RING_UMQ | RDNA4N_SEQ_RING_COMPUTE));
+   CHECK(acd_wait_seqno(dev, seq, 0ull, &busy) == 0 && !busy);
+
+   /* 2. Timeline-bearing PM4 submit drains UMQ and routes through ACD_SEL_SUBMIT_TIMELINE. */
+   struct rdna4n_timeline_dep w = {.handle = 5u, .flags = 0u, .value = 2ull};
+   struct rdna4n_timeline_dep s = {.handle = 6u, .flags = 0u, .value = 3ull};
+   struct rdna4n_cs_timeline_out tl_out = {0};
+   CHECK(acd_submit_pm4_timeline(dev, &cplan, &w, 1u, &s, 1u, 0ull, &tl_out) == 0);
+   CHECK(g_fake.submit_tl_calls == 1u && g_fake.last_tl_waits == 1u &&
+         g_fake.last_tl_signals == 1u && g_fake.last_tl_ip == RDNA4N_HW_IP_COMPUTE);
+   CHECK(tl_out.seqno == (1ull | RDNA4N_SEQ_RING_COMPUTE));
+   CHECK(tl_out.flags == (RDNA4N_CS_TL_OUT_GPU_WAIT | RDNA4N_CS_TL_OUT_GPU_SIGNAL));
+
+   /* Wait on returned kernel seqno routes through ACD_SEL_WAIT_SEQ. */
+   CHECK(acd_wait_seqno(dev, tl_out.seqno, 1000000ull, &busy) == 0 && !busy);
+   CHECK(g_fake.wait_calls >= 1u && g_fake.last_wait_seq == tl_out.seqno);
+
+   /* 3. Subsequent 0-dep PM4 submit drains prior kernel seqno and re-enters UMQ. */
+   uint32_t waits_before = g_fake.wait_calls;
+   uint64_t seq2 = 0ull;
+   CHECK(acd_submit_pm4_plan(dev, &cplan, &seq2) == 0);
+   CHECK((seq2 & ACD_SEQ_RING_UMQ) != 0ull && (seq2 & RDNA4N_SEQ_RING_COMPUTE) != 0ull);
+   CHECK(g_fake.wait_calls >= waits_before);
+   fake_complete_umq(RDNA4N_UMQ_TYPE_COMPUTE, seq2 & ~(ACD_SEQ_RING_UMQ | RDNA4N_SEQ_RING_COMPUTE));
+
+   /* 4. Deferred timeline submit returns DEFERRED flag and seqno == 0 cleanly. */
+   g_fake.force_deferred = true;
+   CHECK(acd_submit_pm4_timeline(dev, &cplan, &w, 1u, &s, 1u, 0ull, &tl_out) == 0);
+   CHECK(tl_out.seqno == 0ull && (tl_out.flags & RDNA4N_CS_TL_OUT_DEFERRED) != 0u);
+   g_fake.force_deferred = false;
+
+   /* 5. Fail-closed invalid plans: mixed GFX+Compute, wrong ring_mask, empty plan. */
+   struct rdna4n_cs_ib mix[2] = {
+      {.va_start = 0x1000000ull, .ib_bytes = 64u, .ip_type = RDNA4N_HW_IP_GFX},
+      {.va_start = 0x1001000ull, .ib_bytes = 64u, .ip_type = RDNA4N_HW_IP_COMPUTE},
+   };
+   struct acd_cs_plan bad_plan = {.ctx_id = 1u, .ibs = mix, .n_ibs = 2u};
+   CHECK(acd_submit_pm4_timeline(dev, &bad_plan, NULL, 0u, NULL, 0u, 0ull, &tl_out) == -EINVAL);
+   struct acd_cs_plan mismatch_mask = {
+      .ctx_id = 1u, .ibs = &cib, .n_ibs = 1u, .ring_mask = 1u << ACD_RING_GFX,
+   };
+   CHECK(acd_submit_pm4_timeline(dev, &mismatch_mask, NULL, 0u, NULL, 0u, 0ull, &tl_out) == -EINVAL);
+
+   struct util_sync_provider *sync = acd_device_get_sync_provider(dev);
+   sync->finalize(sync);
+   acd_device_deinitialize(dev);
+
+   /* 6. Fallback without UMQ and without RDNA4N_CAP_TIMELINE_SYNCOBJ. */
+   memset(&g_fake, 0, sizeof(g_fake));
+   g_fake.abi_major = RDNA4N_ABI_VERSION;
+   g_fake.abi_minor = 0u;
+   g_fake.info_flags = RDNA4N_INFO_S1B_POSITIVE | RDNA4N_INFO_NATIVE_BOOT | RDNA4N_CAP_ASYNC_COMPUTE;
+   dev = NULL;
+   CHECK(acd_device_initialize(&maj, &min, &dev) == 0 && dev != NULL);
+   if (dev) {
+      CHECK(acd_submit_pm4_timeline(dev, &cplan, &w, 1u, NULL, 0u, 0ull, &tl_out) == -ENOSYS);
+      CHECK(acd_submit_pm4_plan(dev, &cplan, &seq) == 0);
+      CHECK(seq == (1ull | RDNA4N_SEQ_RING_COMPUTE) && g_fake.submit_calls == 1u);
+
+      sync = acd_device_get_sync_provider(dev);
+      sync->finalize(sync);
+      acd_device_deinitialize(dev);
+   }
+}
+
+int
+main(void)
+{
+   test_validate_compute_pm4();
+   test_validate_submit_and_normalize_seqno();
+   test_end_to_end_umq_and_timeline_routing();
+   printf("acd_pm4_export_test: %d checks, %d failures\n", g_checks, g_fails);
+   return g_fails != 0;
+}
