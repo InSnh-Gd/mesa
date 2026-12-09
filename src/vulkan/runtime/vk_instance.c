@@ -561,12 +561,22 @@ vk_common_EnumeratePhysicalDeviceGroups(VkInstance _instance, uint32_t *pGroupCo
 /* With version 4+ of the loader interface the ICD should expose
  * vk_icdGetPhysicalDeviceProcAddr()
  */
+VKAPI_ATTR PFN_vkVoidFunction VKAPI_CALL
+vk_icd_default_get_physical_device_proc_addr(VkInstance  _instance,
+                                             const char *pName)
+{
+   VK_FROM_HANDLE(vk_instance, instance, _instance);
+   return vk_instance_get_physical_device_proc_addr(instance, pName);
+}
+
+#ifdef __APPLE__
+__attribute__((weak))
+#endif
 PUBLIC VKAPI_ATTR PFN_vkVoidFunction VKAPI_CALL
 vk_icdGetPhysicalDeviceProcAddr(VkInstance  _instance,
                                 const char *pName)
 {
-   VK_FROM_HANDLE(vk_instance, instance, _instance);
-   return vk_instance_get_physical_device_proc_addr(instance, pName);
+   return vk_icd_default_get_physical_device_proc_addr(_instance, pName);
 }
 
 static uint32_t vk_icd_version = 7;
@@ -577,6 +587,17 @@ vk_get_negotiated_icd_version(void)
    return vk_icd_version;
 }
 
+VKAPI_ATTR VkResult VKAPI_CALL
+vk_icd_default_negotiate_loader_icd_interface_version(uint32_t *pSupportedVersion)
+{
+   vk_icd_version = MIN2(vk_icd_version, *pSupportedVersion);
+   *pSupportedVersion = vk_icd_version;
+   return VK_SUCCESS;
+}
+
+#ifdef __APPLE__
+__attribute__((weak))
+#endif
 PUBLIC VKAPI_ATTR VkResult VKAPI_CALL
 vk_icdNegotiateLoaderICDInterfaceVersion(uint32_t *pSupportedVersion)
 {
@@ -642,9 +663,7 @@ vk_icdNegotiateLoaderICDInterfaceVersion(uint32_t *pSupportedVersion)
     *          vk_icdGetInstanceProcAddr will be the first method called, to query
     *          for vk_icdNegotiateLoaderICDInterfaceVersion.
     */
-   vk_icd_version = MIN2(vk_icd_version, *pSupportedVersion);
-   *pSupportedVersion = vk_icd_version;
-   return VK_SUCCESS;
+   return vk_icd_default_negotiate_loader_icd_interface_version(pSupportedVersion);
 }
 
 void

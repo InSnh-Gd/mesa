@@ -266,6 +266,13 @@ vk_instance_add_driver_trace_modes(struct vk_instance *instance,
 uint32_t
 vk_get_negotiated_icd_version(void);
 
+VKAPI_ATTR PFN_vkVoidFunction VKAPI_CALL
+vk_icd_default_get_physical_device_proc_addr(VkInstance _instance,
+                                             const char *pName);
+
+VKAPI_ATTR VkResult VKAPI_CALL
+vk_icd_default_negotiate_loader_icd_interface_version(uint32_t *pSupportedVersion);
+
 void vk_instance_start_renderdoc_capture(struct vk_instance *instance);
 
 void vk_instance_end_renderdoc_capture(struct vk_instance *instance);

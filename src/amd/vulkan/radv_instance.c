@@ -34,6 +34,10 @@
 #include "ac_devdriver.h"
 #endif
 
+#ifdef HAVE_AMDGPU_DARWIN
+#include "darwin/ac_darwin_denylist.h"
+#endif
+
 #ifdef __APPLE__
 #include <dlfcn.h>
 #include <pthread.h>
@@ -517,6 +521,83 @@ radv_GetInstanceProcAddr(VkInstance _instance, const char *pName)
    return vk_instance_get_proc_addr(instance, &radv_instance_entrypoints, pName);
 }
 
+#ifdef HAVE_AMDGPU_DARWIN
+/* Private non-delegating entry point for GarnetMetal.bundle so a denylisted
+ * app running MoltenVK -> Metal -> GarnetMetal -> RADV can never recurse. */
+PUBLIC VKAPI_ATTR PFN_vkVoidFunction VKAPI_CALL
+radv_darwin_internal_get_instance_proc_addr(VkInstance instance, const char *pName);
+
+PUBLIC
+VKAPI_ATTR PFN_vkVoidFunction VKAPI_CALL
+radv_darwin_internal_get_instance_proc_addr(VkInstance instance, const char *pName)
+{
+#ifdef __APPLE__
+   radv_darwin_pin_self();
+#endif
+   if (pName) {
+      if (strcmp(pName, "vk_icdNegotiateLoaderICDInterfaceVersion") == 0)
+         return (PFN_vkVoidFunction)vk_icd_default_negotiate_loader_icd_interface_version;
+      if (strcmp(pName, "vk_icdGetPhysicalDeviceProcAddr") == 0)
+         return (PFN_vkVoidFunction)vk_icd_default_get_physical_device_proc_addr;
+   }
+   return radv_GetInstanceProcAddr(instance, pName);
+}
+
+PUBLIC
+VKAPI_ATTR VkResult VKAPI_CALL
+vk_icdNegotiateLoaderICDInterfaceVersion(uint32_t *pSupportedVersion)
+{
+#ifdef __APPLE__
+   radv_darwin_pin_self();
+#endif
+   const struct acd_icd_delegate *d =
+      acd_denylist_get_process_delegate((const void *)&vk_icdGetInstanceProcAddr);
+   if (d->denylisted) {
+      if (!d->loaded)
+         return VK_ERROR_INCOMPATIBLE_DRIVER;
+      if (d->negotiate_version)
+         return (VkResult)d->negotiate_version(pSupportedVersion);
+      if (pSupportedVersion && *pSupportedVersion > 1u)
+         *pSupportedVersion = 1u;
+      return VK_SUCCESS;
+   }
+   return vk_icd_default_negotiate_loader_icd_interface_version(pSupportedVersion);
+}
+
+PUBLIC
+VKAPI_ATTR PFN_vkVoidFunction VKAPI_CALL
+vk_icdGetInstanceProcAddr(VkInstance instance, const char *pName)
+{
+#ifdef __APPLE__
+   radv_darwin_pin_self();
+#endif
+   const struct acd_icd_delegate *d =
+      acd_denylist_get_process_delegate((const void *)&vk_icdGetInstanceProcAddr);
+   if (d->denylisted) {
+      if (!d->loaded || !d->get_instance_proc_addr)
+         return NULL;
+      return (PFN_vkVoidFunction)d->get_instance_proc_addr((void *)instance, pName);
+   }
+   return radv_GetInstanceProcAddr(instance, pName);
+}
+
+PUBLIC
+VKAPI_ATTR PFN_vkVoidFunction VKAPI_CALL
+vk_icdGetPhysicalDeviceProcAddr(VkInstance instance, const char *pName)
+{
+#ifdef __APPLE__
+   radv_darwin_pin_self();
+#endif
+   const struct acd_icd_delegate *d =
+      acd_denylist_get_process_delegate((const void *)&vk_icdGetInstanceProcAddr);
+   if (d->denylisted) {
+      if (!d->loaded || !d->get_physical_device_proc_addr)
+         return NULL;
+      return (PFN_vkVoidFunction)d->get_physical_device_proc_addr((void *)instance, pName);
+   }
+   return vk_icd_default_get_physical_device_proc_addr(instance, pName);
+}
+#else
 /* The loader wants us to expose a second GetInstanceProcAddr function
  * to work around certain LD_PRELOAD issues seen in apps.
  */
@@ -526,3 +607,4 @@ vk_icdGetInstanceProcAddr(VkInstance instance, const char *pName)
 {
    return radv_GetInstanceProcAddr(instance, pName);
 }
+#endif
