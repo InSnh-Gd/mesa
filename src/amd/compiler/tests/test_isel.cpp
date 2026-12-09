@@ -1610,3 +1610,369 @@ BEGIN_TEST(isel.cf.empty_exec.terminate_then_loop)
 
    finish_isel_test();
 END_TEST
+
+static unsigned
+count_substr(const std::string& s, const char* needle)
+{
+   unsigned n = 0;
+   size_t pos = 0;
+   const size_t len = strlen(needle);
+   while ((pos = s.find(needle, pos)) != std::string::npos) {
+      n++;
+      pos += len;
+   }
+   return n;
+}
+
+static void
+print_cs_stack_metrics(PipelineBuilder& pbld)
+{
+   const std::string asm_str = pbld.get_ir(VK_SHADER_STAGE_COMPUTE_BIT, "Assembly");
+   const unsigned ds_load = count_substr(asm_str, "ds_load_");
+   const unsigned ds_store = count_substr(asm_str, "ds_store_");
+   const unsigned scratch_load = count_substr(asm_str, "scratch_load_");
+   const unsigned scratch_store = count_substr(asm_str, "scratch_store_");
+   const unsigned cndmask = count_substr(asm_str, "v_cndmask_b32");
+   fprintf(output, "subgroup_size: %u\n", pbld.get_subgroup_size(VK_SHADER_STAGE_COMPUTE_BIT));
+   fprintf(output, "has_ds: %u\n", (ds_load > 0 && ds_store > 0) ? 1u : 0u);
+   fprintf(output, "has_scratch: %u\n", (scratch_load > 0 && scratch_store > 0) ? 1u : 0u);
+   fprintf(output, "cndmask_small: %u\n", cndmask <= 8 ? 1u : 0u);
+}
+
+BEGIN_TEST(isel.gfx12.cs_private_stack_alu_lds_wave32)
+   /* Pure-ALU 128 B dynamically indexed private stack in a loop at wg=64 selects
+    * Wave32 and promotes to bank-conflict-free LDS (no VMEM latency to hide). */
+   if (!set_variant(GFX12))
+      return;
+
+   QoShaderModuleCreateInfo cs = qoShaderModuleCreateInfoGLSL(COMPUTE,
+      layout(local_size_x = 64) in;
+      layout(binding = 0) buffer Buf {
+         uint nodes[];
+      };
+      void main() {
+         uint gid = gl_GlobalInvocationID.x;
+         uint seed = nodes[gid];
+         uint limit = (seed & 63u) + 1u;
+         uint stack[32];
+         uint sp = 1u;
+         stack[0] = seed;
+         uint acc = 0u;
+         for (uint step = 0u; step < limit && sp > 0u; step++) {
+            sp--;
+            uint cur = stack[sp];
+            acc ^= cur;
+            uint next = (cur * 1664525u + 1013904223u) ^ step;
+            if ((next & 1u) != 0u && sp < 31u) {
+               stack[sp] = next;
+               sp++;
+            }
+            if ((next & 2u) != 0u && sp < 31u) {
+               stack[sp] = next ^ 0x9e3779b9u;
+               sp++;
+            }
+         }
+         nodes[gid] = acc;
+      }
+   );
+
+   //>> subgroup_size: 32
+   //! has_ds: 1
+   //! has_scratch: 0
+   //! cndmask_small: 1
+   PipelineBuilder pbld(get_vk_device(GFX12));
+   pbld.add_cs(cs);
+   print_cs_stack_metrics(pbld);
+END_TEST
+
+BEGIN_TEST(isel.gfx12.cs_private_stack_vmem_64b_lds_wave32)
+   /* A 64 B dynamically indexed stack in a VMEM loop at wg=64 uses 4096 B LDS/WG,
+    * keeping full 16 Wave32/SIMD occupancy (zero occupancy loss), so it promotes to LDS. */
+   if (!set_variant(GFX12))
+      return;
+
+   QoShaderModuleCreateInfo cs = qoShaderModuleCreateInfoGLSL(COMPUTE,
+      layout(local_size_x = 64) in;
+      layout(binding = 0) buffer Buf {
+         uint nodes[];
+      };
+      void main() {
+         uint gid = gl_GlobalInvocationID.x;
+         uint stack[16];
+         uint sp = 1u;
+         stack[0] = nodes[gid];
+         uint acc = 0u;
+         while (sp > 0u) {
+            sp--;
+            uint cur = stack[sp];
+            acc ^= cur;
+            uint child = nodes[cur & 1023u];
+            if (child != 0u && sp < 15u) {
+               stack[sp] = child;
+               sp++;
+            }
+         }
+         nodes[gid] = acc;
+      }
+   );
+
+   //>> subgroup_size: 32
+   //! has_ds: 1
+   //! has_scratch: 0
+   //! cndmask_small: 1
+   PipelineBuilder pbld(get_vk_device(GFX12));
+   pbld.add_cs(cs);
+   print_cs_stack_metrics(pbld);
+END_TEST
+
+BEGIN_TEST(isel.gfx12.cs_private_stack_vmem_128b_stays_vgpr_wave32)
+   /* A 128 B stack in a VMEM-latency loop at wg=64 would cut GFX12 LDS occupancy from
+    * 16 to 7 Wave32/SIMD; decline LDS and keep it in VGPRs with Wave32 and zero scratch. */
+   if (!set_variant(GFX12))
+      return;
+
+   QoShaderModuleCreateInfo cs = qoShaderModuleCreateInfoGLSL(COMPUTE,
+      layout(local_size_x = 64) in;
+      layout(binding = 0) buffer Buf {
+         uint nodes[];
+      };
+      void main() {
+         uint gid = gl_GlobalInvocationID.x;
+         uint stack[32];
+         uint sp = 1u;
+         stack[0] = nodes[gid];
+         uint acc = 0u;
+         while (sp > 0u) {
+            sp--;
+            uint cur = stack[sp];
+            acc ^= cur;
+            uint child = nodes[cur & 1023u];
+            if (child != 0u && sp < 31u) {
+               stack[sp] = child;
+               sp++;
+            }
+         }
+         nodes[gid] = acc;
+      }
+   );
+
+   //>> subgroup_size: 32
+   //! has_ds: 0
+   //! has_scratch: 0
+   PipelineBuilder pbld(get_vk_device(GFX12));
+   pbld.add_cs(cs);
+   print_cs_stack_metrics(pbld);
+END_TEST
+
+BEGIN_TEST(isel.gfx12.cs_private_stack_large_scratch_avoidance_lds)
+   /* Arrays > 256 B (288 B = uint[72]) would spill to slow VMEM scratch; promote to LDS
+    * when within 32 KiB and >= 4 waves/SIMD (18432 B/WG -> 4 Wave32/SIMD at wg=64). */
+   if (!set_variant(GFX12))
+      return;
+
+   QoShaderModuleCreateInfo cs = qoShaderModuleCreateInfoGLSL(COMPUTE,
+      layout(local_size_x = 64) in;
+      layout(binding = 0) buffer Buf {
+         uint nodes[];
+      };
+      void main() {
+         uint gid = gl_GlobalInvocationID.x;
+         uint stack[72];
+         uint sp = 1u;
+         stack[0] = nodes[gid];
+         uint acc = 0u;
+         while (sp > 0u) {
+            sp--;
+            uint cur = stack[sp];
+            acc ^= cur;
+            uint child = nodes[cur & 1023u];
+            if (child != 0u && sp < 71u) {
+               stack[sp] = child;
+               sp++;
+            }
+         }
+         nodes[gid] = acc;
+      }
+   );
+
+   //>> subgroup_size: 32
+   //! has_ds: 1
+   //! has_scratch: 0
+   //! cndmask_small: 1
+   PipelineBuilder pbld(get_vk_device(GFX12));
+   pbld.add_cs(cs);
+   print_cs_stack_metrics(pbld);
+END_TEST
+
+BEGIN_TEST(isel.gfx12.cs_private_stack_large_scratch_fallback)
+   /* When existing shared memory exhausts the 32 KiB LDS budget, a > 256 B (288 B) stack
+    * falls back cleanly to VMEM scratch while selecting Wave32. */
+   if (!set_variant(GFX12))
+      return;
+
+   QoShaderModuleCreateInfo cs = qoShaderModuleCreateInfoGLSL(COMPUTE,
+      layout(local_size_x = 64) in;
+      layout(binding = 0) buffer Buf {
+         uint nodes[];
+      };
+      shared uint lds_buf[4096];
+      void main() {
+         uint gid = gl_GlobalInvocationID.x;
+         uint lid = gl_LocalInvocationIndex;
+         uint idx = (lid + nodes[gid]) % 4096u;
+         lds_buf[idx] = nodes[gid];
+         barrier();
+         uint stack[72];
+         uint sp = 1u;
+         stack[0] = lds_buf[(idx + 17u) % 4096u];
+         uint acc = 0u;
+         while (sp > 0u) {
+            sp--;
+            uint cur = stack[sp];
+            acc ^= cur;
+            uint child = nodes[cur & 1023u];
+            if (child != 0u && sp < 71u) {
+               stack[sp] = child;
+               sp++;
+            }
+         }
+         nodes[gid] = acc;
+      }
+   );
+
+   //>> subgroup_size: 32
+   //! has_ds: 1
+   //! has_scratch: 1
+   //! cndmask_small: 1
+   PipelineBuilder pbld(get_vk_device(GFX12));
+   pbld.add_cs(cs);
+   print_cs_stack_metrics(pbld);
+END_TEST
+
+BEGIN_TEST(isel.gfx12.cs_private_stack_128b_lds_pressure_stays_vgpr)
+   /* Under LDS pressure exceeding 32 KiB, a 128 B stack (<= 256 B threshold) must stay
+    * in VGPRs instead of spilling to VMEM scratch. */
+   if (!set_variant(GFX12))
+      return;
+
+   QoShaderModuleCreateInfo cs = qoShaderModuleCreateInfoGLSL(COMPUTE,
+      layout(local_size_x = 64) in;
+      layout(binding = 0) buffer Buf {
+         uint nodes[];
+      };
+      shared uint lds_buf[6144];
+      void main() {
+         uint gid = gl_GlobalInvocationID.x;
+         uint lid = gl_LocalInvocationIndex;
+         uint idx = (lid + nodes[gid]) % 6144u;
+         lds_buf[idx] = nodes[gid];
+         barrier();
+         uint stack[32];
+         uint sp = 1u;
+         stack[0] = lds_buf[(idx + 17u) % 6144u];
+         uint acc = 0u;
+         for (uint step = 0u; step < 32u && sp > 0u; step++) {
+            sp--;
+            uint cur = stack[sp];
+            acc ^= cur;
+            uint next = (cur * 1664525u + 1013904223u) ^ step;
+            if ((next & 3u) != 0u && sp < 31u) {
+               stack[sp] = next;
+               sp++;
+            }
+         }
+         nodes[gid] = acc;
+      }
+   );
+
+   //>> subgroup_size: 32
+   //! has_ds: 1
+   //! has_scratch: 0
+   PipelineBuilder pbld(get_vk_device(GFX12));
+   pbld.add_cs(cs);
+   print_cs_stack_metrics(pbld);
+END_TEST
+
+BEGIN_TEST(isel.gfx12.cs_private_stack_subgroup_stays_wave64)
+   /* A shader reading subgroup size is not subgroup-invariant and must stay Wave64,
+    * while still promoting a pure-ALU 128 B private stack to LDS (>= 4 waves/SIMD). */
+   if (!set_variant(GFX12))
+      return;
+
+   QoShaderModuleCreateInfo cs = qoShaderModuleCreateInfoGLSL(COMPUTE,
+      QO_EXTENSION GL_KHR_shader_subgroup_basic : require
+      layout(local_size_x = 64) in;
+      layout(binding = 0) buffer Buf {
+         uint nodes[];
+      };
+      void main() {
+         uint gid = gl_GlobalInvocationID.x;
+         uint seed = nodes[gid] ^ gl_SubgroupSize;
+         uint limit = (seed & 63u) + 1u;
+         uint stack[32];
+         uint sp = 1u;
+         stack[0] = seed;
+         uint acc = 0u;
+         for (uint step = 0u; step < limit && sp > 0u; step++) {
+            sp--;
+            uint cur = stack[sp];
+            acc ^= cur;
+            uint next = (cur * 1664525u + 1013904223u) ^ step;
+            if ((next & 1u) != 0u && sp < 31u) {
+               stack[sp] = next;
+               sp++;
+            }
+            if ((next & 2u) != 0u && sp < 31u) {
+               stack[sp] = next ^ 0x9e3779b9u;
+               sp++;
+            }
+         }
+         nodes[gid] = acc;
+      }
+   );
+
+   //>> subgroup_size: 64
+   //! has_ds: 1
+   //! has_scratch: 0
+   //! cndmask_small: 1
+   PipelineBuilder pbld(get_vk_device(GFX12));
+   pbld.add_cs(cs);
+   print_cs_stack_metrics(pbld);
+END_TEST
+
+BEGIN_TEST(isel.gfx12.cs_const_private_array_stays_vgpr_wave64)
+   /* Constant-indexed private arrays (e.g. GEMM accumulators) stay VGPR-scalarized
+    * and keep default Wave64 (zero LDS/scratch overhead). */
+   if (!set_variant(GFX12))
+      return;
+
+   QoShaderModuleCreateInfo cs = qoShaderModuleCreateInfoGLSL(COMPUTE,
+      layout(local_size_x = 64) in;
+      layout(binding = 0) buffer Buf {
+         uint data[];
+      };
+      void main() {
+         uint gid = gl_GlobalInvocationID.x;
+         uint acc[8];
+         for (uint i = 0u; i < 8u; i++)
+            acc[i] = data[gid + i];
+         for (uint k = 0u; k < 4u; k++) {
+            uint v = data[gid + k * 8u];
+            for (uint i = 0u; i < 8u; i++)
+               acc[i] = acc[i] * 3u + v;
+         }
+         uint out_v = 0u;
+         for (uint i = 0u; i < 8u; i++)
+            out_v ^= acc[i];
+         data[gid] = out_v;
+      }
+   );
+
+   //>> subgroup_size: 64
+   //! has_ds: 0
+   //! has_scratch: 0
+   //! cndmask_small: 1
+   PipelineBuilder pbld(get_vk_device(GFX12));
+   pbld.add_cs(cs);
+   print_cs_stack_metrics(pbld);
+END_TEST
