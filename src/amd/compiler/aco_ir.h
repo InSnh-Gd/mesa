@@ -2002,14 +2002,35 @@ Instruction::usesModifiers() const noexcept
 
    if (isVOP3P()) {
       const VALU_instruction& vop3p = this->valu();
-      /* opsel_hi must be 1 to not be considered a modifier - even for constants */
+      /* opsel_hi must be 1 to not be considered a modifier - even for constants.
+       * VOP3P encodes at most 3 source operands (4-operand SWMMAC ties operands[3] to vdst). */
+      unsigned encoded_ops = MIN2(operands.size(), 3u);
       return vop3p.opsel_lo || vop3p.clamp || vop3p.neg_lo || vop3p.neg_hi ||
-             (vop3p.opsel_hi & BITFIELD_MASK(operands.size())) != BITFIELD_MASK(operands.size());
+             (vop3p.opsel_hi & BITFIELD_MASK(encoded_ops)) != BITFIELD_MASK(encoded_ops);
    } else if (isVALU()) {
       const VALU_instruction& vop3 = this->valu();
       return vop3.opsel || vop3.clamp || vop3.omod || vop3.abs || vop3.neg;
    }
    return false;
+}
+
+constexpr bool
+is_swmmac_opcode(aco_opcode op) noexcept
+{
+   switch (op) {
+   case aco_opcode::v_swmmac_f32_16x16x32_f16:
+   case aco_opcode::v_swmmac_f32_16x16x32_bf16:
+   case aco_opcode::v_swmmac_f16_16x16x32_f16:
+   case aco_opcode::v_swmmac_bf16_16x16x32_bf16:
+   case aco_opcode::v_swmmac_i32_16x16x32_iu8:
+   case aco_opcode::v_swmmac_i32_16x16x32_iu4:
+   case aco_opcode::v_swmmac_i32_16x16x64_iu4:
+   case aco_opcode::v_swmmac_f32_16x16x32_fp8_fp8:
+   case aco_opcode::v_swmmac_f32_16x16x32_fp8_bf8:
+   case aco_opcode::v_swmmac_f32_16x16x32_bf8_fp8:
+   case aco_opcode::v_swmmac_f32_16x16x32_bf8_bf8: return true;
+   default: return false;
+   }
 }
 
 constexpr bool

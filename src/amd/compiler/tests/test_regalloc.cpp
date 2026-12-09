@@ -1788,3 +1788,51 @@ BEGIN_TEST(regalloc.dot2c_inline)
       finish_ra_test(ra_test_policy());
    }
 END_TEST
+
+BEGIN_TEST(regalloc.swmmac.tied_def_and_idx_latekill)
+   /* Verify 4-operand GFX12 v_swmmac_*:
+    * 1) definitions[0] is tied to operands[3] (accumulator C)
+    * 2) operands[2] (sparse idx) is LateKill and never aliased with vdst
+    * 3) live-after C inserts a copy and ties vdst to the copy
+    * 4) same-Temp A == C copies C to a disjoint register so vdst != A
+    */
+   //>> v1: %idx:v[0],  v4: %a:v[1-4],  v8: %b:v[5-12],  v4: %c:v[13-16] = p_startpgm
+   if (!setup_cs("v1 v4 v8 v4", GFX12, CHIP_UNKNOWN, "", 32))
+      return;
+
+   Temp idx = inputs[0];
+   Temp a = inputs[1];
+   Temp b = inputs[2];
+   Temp c = inputs[3];
+
+   /* Case 1: idx killed at v[0], c live after -> fresh vdst copy must NOT overlap idx (v[0]),
+    * and vdst must equal tied operands[3]. */
+   //! v4: %c_copy:v[#d0-#d3] = p_parallelcopy %c:v[13-16]
+   //! v4: %res0:v[#d0-#d3] = v_swmmac_f16_16x16x32_f16 %a:v[1-4], %b:v[5-12], %idx:v[0], %c_copy:v[#d0-#d3]
+   //! p_unit_test 0, %res0:v[#d0-#d3]
+   //; success = (int(d0) > 12)
+   Temp res0 = bld.swmmac(aco_opcode::v_swmmac_f16_16x16x32_f16, bld.def(v4), a, b, idx, c);
+   writeout(0, res0);
+
+   /* Case 2: c killed -> in-place tied accumulation with zero copy, vdst == c. */
+   //! v1: %idx2:v[#ix] = p_parallelcopy 0x1111
+   //! v4: %res1:v[13-16] = v_swmmac_f16_16x16x32_f16 %a:v[1-4].yy, %b:v[5-12], %idx2:v[#ix], %c:v[13-16]
+   //! p_unit_test 1, %res1:v[13-16]
+   //; success = (int(ix) < 13 or int(ix) > 16)
+   Temp idx2 = bld.copy(bld.def(v1), Operand::c32(0x1111u));
+   Temp res1 = bld.swmmac(aco_opcode::v_swmmac_f16_16x16x32_f16, bld.def(v4), a, b, idx2, c, true);
+   writeout(1, res1);
+
+   /* Case 3: A == C (same SSA temp for LateKill input and tied accumulator) -> must copy C
+    * to a disjoint register so vdst never overlaps A. */
+   //! v1: %idx3:v[#ix3] = p_parallelcopy 0x2222
+   //! v4: %ac_copy:v[#ac0-#ac3] = p_parallelcopy %a:v[1-4]
+   //! v4: %res2:v[#ac0-#ac3] = v_swmmac_f16_16x16x32_f16 %a:v[1-4], %b:v[5-12], %idx3:v[#ix3], %ac_copy:v[#ac0-#ac3]
+   //! p_unit_test 2, %res2:v[#ac0-#ac3]
+   //; success = (int(ac0) >= 13 and (int(ix3) < int(ac0) or int(ix3) > int(ac3)))
+   Temp idx3 = bld.copy(bld.def(v1), Operand::c32(0x2222u));
+   Temp res2 = bld.swmmac(aco_opcode::v_swmmac_f16_16x16x32_f16, bld.def(v4), a, b, idx3, a);
+   writeout(2, res2);
+
+   finish_ra_test(ra_test_policy());
+END_TEST

@@ -1721,6 +1721,10 @@ get_tied_defs(Instruction* instr)
               instr->opcode == aco_opcode::s_bitset0_b64 ||
               instr->opcode == aco_opcode::s_bitset1_b64) {
       ops.push_back(1);
+   } else if (instr_info.classes[(int)instr->opcode] == instr_class::wmma &&
+              instr->operands.size() == 4) {
+      /* 4-operand v_swmmac_* reads and overwrites VDST as accumulator C (operands[3]). */
+      ops.push_back(3);
    }
    return ops;
 }

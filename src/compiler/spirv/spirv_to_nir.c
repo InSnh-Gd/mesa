@@ -1003,6 +1003,9 @@ vtn_handle_extension(struct vtn_builder *b, SpvOp opcode,
       } else if ((strcmp(ext, "SPV_AMD_shader_explicit_vertex_parameter") == 0)
                 && (b->options && b->options->amd_shader_explicit_vertex_parameter)) {
          val->ext_handler = vtn_handle_amd_shader_explicit_vertex_parameter_instruction;
+      } else if ((strcmp(ext, "SPV_GARNET_rdna4_swmmac") == 0)
+                && (b->options && b->options->garnet_rdna4_swmmac)) {
+         val->ext_handler = vtn_handle_garnet_rdna4_swmmac_instruction;
       } else if (strcmp(ext, "OpenCL.std") == 0) {
          val->ext_handler = vtn_handle_opencl_instruction;
       } else if ((strcmp(ext, "NonSemantic.DebugBreak") == 0)

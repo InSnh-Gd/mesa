@@ -2435,6 +2435,12 @@ intrinsic("strict_wqm_coord_amd", src_comp=[0], dest_comp=0, bit_sizes=[32], ind
 intrinsic("cmat_muladd_amd", src_comp=[-1, -1, 0], dest_comp=0, bit_sizes=src2,
           indices=[SATURATE, NEG_LO_AMD, NEG_HI_AMD, SRC_BASE_TYPE, SRC_BASE_TYPE2], flags=SUBGROUP_FLAGS)
 
+# GFX12 2:4 structured-sparse WMMA (v_swmmac_*, VOP3P 0x50..0x5a).
+# src[] = { A_sparse, B_dense, idx, C_acc } in packed 32-bit VGPR components.
+# BASE = opcode index 0..10; FLAGS = bit0:index_key, bit1:a_signed, bit2:b_signed, bit3:clamp.
+intrinsic("swmmac_amd", src_comp=[-1, -1, 1, 0], dest_comp=0, bit_sizes=[32],
+          indices=[BASE, FLAGS], flags=SUBGROUP_FLAGS)
+
 # Global cooperative matrix load with combined cooperative matrix transpose.
 # This corresponds to RDNA4's global_load_tr_b{64,128}. Like typical cooperative matrix operations,
 # this has to be in subgroup uniform control flow with all invocations active.

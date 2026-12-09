@@ -731,6 +731,9 @@ num_encoded_alu_operands(const aco_ptr<Instruction>& instr)
       else if (instr->opcode == aco_opcode::v_writelane_b32_e64 ||
                instr->opcode == aco_opcode::v_writelane_b32)
          return 2; /* potentially VOP3, but reads VDST as SRC2 */
+      else if (instr_info.classes[(int)instr->opcode] == instr_class::wmma &&
+               instr->operands.size() == 4)
+         return 3; /* VOP3P SWMMAC reads VDST as tied operands[3] */
       else if (instr->isVOP3() || instr->isVOP3P() || instr->isVINTERP_INREG())
          return instr->operands.size();
    }
@@ -846,6 +849,7 @@ try_reassign_split_vector(pr_opt_ctx& ctx, aco_ptr<Instruction>& instr)
          /* WMMA accumulators aren't late kill, but they can't partially overlap. */
          bool late_kill =
             op.isLateKill() || (instr_info.classes[(int)instr->opcode] == instr_class::wmma &&
+                                instr->operands.size() == 3 &&
                                 i == 2 && instr->definitions[0].physReg() != reg);
 
          if (late_kill && instr_overwrites(instr.get(), reg, op.size()))

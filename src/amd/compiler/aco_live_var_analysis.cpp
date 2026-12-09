@@ -311,6 +311,8 @@ process_live_temps_per_block(live_ctx& ctx, Block* block)
       } else if (instr_info.classes[(int)insn->opcode] == instr_class::wmma) {
          insn->operands[0].setLateKill(true);
          insn->operands[1].setLateKill(true);
+         if (insn->operands.size() == 4)
+            insn->operands[2].setLateKill(true);
       } else if (insn->opcode == aco_opcode::p_v_mad_u32_u32_u16 ||
                  insn->opcode == aco_opcode::p_v_mad_u32) {
          for (unsigned i = 0; i < 2; i++) {
@@ -324,8 +326,19 @@ process_live_temps_per_block(live_ctx& ctx, Block* block)
       auto tied_defs = get_tied_defs(insn);
       for (auto op_idx : tied_defs) {
          Temp tmp = insn->operands[op_idx].getTemp();
-         if (std::any_of(tied_defs.begin(), tied_defs.end(), [&](uint32_t i)
-                         { return i < op_idx && insn->operands[i].getTemp() == tmp; })) {
+         bool dup_tied = std::any_of(tied_defs.begin(), tied_defs.end(), [&](uint32_t i)
+                                     { return i < op_idx && insn->operands[i].getTemp() == tmp; });
+         bool shared_latekill = false;
+         if (!insn->operands[op_idx].isVectorAligned()) {
+            for (unsigned j = 0; j < insn->operands.size(); ++j) {
+               if (j != op_idx && insn->operands[j].isLateKill() &&
+                   insn->operands[j].isTemp() && insn->operands[j].getTemp() == tmp) {
+                  shared_latekill = true;
+                  break;
+               }
+            }
+         }
+         if (dup_tied || shared_latekill) {
             operand_demand += tmp;
             insn->operands[op_idx].setCopyKill(true);
          }
@@ -400,9 +413,10 @@ process_live_temps_per_block(live_ctx& ctx, Block* block)
          is_vector_op = operand.isVectorAligned();
 
          if (operand.isLateKill()) {
-            /* Make sure that same temporaries have same lateKill flags. */
+            /* Make sure that same temporaries have same lateKill flags,
+             * except copy-killed tied operands which will be copied to a disjoint reg. */
             for (Operand& other : insn->operands) {
-               if (other.isTemp() && other.getTemp() == operand.getTemp())
+               if (other.isTemp() && other.getTemp() == operand.getTemp() && !other.isCopyKill())
                   other.setLateKill(true);
             }
          }
@@ -421,7 +435,7 @@ process_live_temps_per_block(live_ctx& ctx, Block* block)
             new_demand += temp;
             if (temp.regClass().is_linear_vgpr())
                num_linear_vgprs += temp.size();
-         } else if (operand.isClobbered()) {
+         } else if (operand.isClobbered() && !operand.isCopyKill()) {
             operand_demand += temp;
          }
       }

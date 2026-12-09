@@ -4205,6 +4205,7 @@ register_allocation(Program* program, ra_test_policy policy)
                   offset += op.bytes();
                }
             } else if (instr_info.classes[(int)instr->opcode] == instr_class::wmma &&
+                       instr->operands.size() == 3 &&
                        instr->operands[2].isTemp() && instr->operands[2].isKill() &&
                        instr->operands[2].regClass() == definition->regClass()) {
                /* For WMMA, the dest needs to either be equal to operands[2], or not overlap it.

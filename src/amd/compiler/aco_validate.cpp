@@ -422,6 +422,76 @@ validate_ir(Program* program)
             check(instr->definitions[0].regClass() == v1 ||
                      instr_info.classes[(int)instr->opcode] == instr_class::wmma,
                   "VOP3P must have v1 definition", instr.get());
+            if (is_swmmac_opcode(instr->opcode)) {
+               check(program->gfx_level >= GFX11_7, "SWMMAC requires GFX11.7+", instr.get());
+               check(instr->operands.size() == 4, "SWMMAC must have 4 operands", instr.get());
+               if (instr->operands.size() == 4) {
+                  check(instr->operands[2].hasRegClass() && instr->operands[2].regClass() == v1,
+                        "SWMMAC index operand must be v1", instr.get());
+                  check(instr->operands[3].hasRegClass() &&
+                           instr->operands[3].regClass() == instr->definitions[0].regClass(),
+                        "SWMMAC accumulator operand must match definition regClass", instr.get());
+               }
+               check((vop3p.opsel_lo & ~0x1) == 0 && vop3p.opsel_hi == 0x7,
+                     "Invalid opsel for SWMMAC", instr.get());
+               check(!(instr->opcode == aco_opcode::v_swmmac_i32_16x16x64_iu4 &&
+                       program->wave_size == 32 && vop3p.opsel_lo[0]),
+                     "index_key:1 is illegal for Wave32 v_swmmac_i32_16x16x64_iu4", instr.get());
+               const bool w32 = program->wave_size == 32;
+               unsigned exp_d = 0, exp_a = 0, exp_b = 0;
+               switch (instr->opcode) {
+               case aco_opcode::v_swmmac_f32_16x16x32_f16:
+               case aco_opcode::v_swmmac_f32_16x16x32_bf16:
+                  exp_d = w32 ? 8 : 4;
+                  exp_a = w32 ? 4 : 2;
+                  exp_b = w32 ? 8 : 4;
+                  check(!vop3p.clamp && !(vop3p.neg_lo & ~0x3) && !(vop3p.neg_hi & ~0x3),
+                        "Invalid modifiers for float SWMMAC", instr.get());
+                  break;
+               case aco_opcode::v_swmmac_f16_16x16x32_f16:
+               case aco_opcode::v_swmmac_bf16_16x16x32_bf16:
+                  exp_d = w32 ? 4 : 2;
+                  exp_a = w32 ? 4 : 2;
+                  exp_b = w32 ? 8 : 4;
+                  check(!vop3p.clamp && !(vop3p.neg_lo & ~0x3) && !(vop3p.neg_hi & ~0x3),
+                        "Invalid modifiers for float SWMMAC", instr.get());
+                  break;
+               case aco_opcode::v_swmmac_i32_16x16x32_iu8:
+               case aco_opcode::v_swmmac_i32_16x16x64_iu4:
+                  exp_d = w32 ? 8 : 4;
+                  exp_a = w32 ? 2 : 1;
+                  exp_b = w32 ? 4 : 2;
+                  check(!vop3p.neg_hi && !(vop3p.neg_lo & ~0x3),
+                        "Invalid modifiers for integer SWMMAC", instr.get());
+                  break;
+               case aco_opcode::v_swmmac_i32_16x16x32_iu4:
+                  exp_d = w32 ? 8 : 4;
+                  exp_a = 1;
+                  exp_b = w32 ? 2 : 1;
+                  check(!vop3p.neg_hi && !(vop3p.neg_lo & ~0x3),
+                        "Invalid modifiers for integer SWMMAC", instr.get());
+                  break;
+               case aco_opcode::v_swmmac_f32_16x16x32_fp8_fp8:
+               case aco_opcode::v_swmmac_f32_16x16x32_fp8_bf8:
+               case aco_opcode::v_swmmac_f32_16x16x32_bf8_fp8:
+               case aco_opcode::v_swmmac_f32_16x16x32_bf8_bf8:
+                  exp_d = w32 ? 8 : 4;
+                  exp_a = w32 ? 2 : 1;
+                  exp_b = w32 ? 4 : 2;
+                  check(!vop3p.clamp && !vop3p.neg_lo && !vop3p.neg_hi,
+                        "Invalid modifiers for fp8/bf8 SWMMAC", instr.get());
+                  break;
+               default: break;
+               }
+               if (instr->operands.size() == 4 && exp_d) {
+                  check(instr->definitions[0].regClass() == RegClass(RegType::vgpr, exp_d) &&
+                           instr->operands[0].hasRegClass() &&
+                           instr->operands[0].regClass() == RegClass(RegType::vgpr, exp_a) &&
+                           instr->operands[1].hasRegClass() &&
+                           instr->operands[1].regClass() == RegClass(RegType::vgpr, exp_b),
+                        "Invalid VGPR regClass size for SWMMAC", instr.get());
+               }
+            }
          }
 
          /* check for undefs */
@@ -484,7 +554,7 @@ validate_ir(Program* program)
                if (!op.isLiteral())
                   continue;
 
-               check(!instr->isDPP() && !instr->isSDWA() &&
+               check(!instr->isDPP() && !instr->isSDWA() && !is_swmmac_opcode(instr->opcode) &&
                         (!instr->isVOP3() || program->gfx_level >= GFX10) &&
                         (!instr->isVOP3P() || program->gfx_level >= GFX10),
                      "Literal applied on wrong instruction format", instr.get());
@@ -508,7 +578,9 @@ validate_ir(Program* program)
                   const_bus_limit = 2;
 
                uint32_t scalar_mask;
-               if (instr->isVOP3() || instr->isVOP3P())
+               if (is_swmmac_opcode(instr->opcode))
+                  scalar_mask = 0x0;
+               else if (instr->isVOP3() || instr->isVOP3P())
                   scalar_mask = 0x7;
                else if (instr->isSDWA())
                   scalar_mask = program->gfx_level >= GFX9 ? 0x7 : 0x4;

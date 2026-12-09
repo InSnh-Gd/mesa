@@ -1611,6 +1611,282 @@ BEGIN_TEST(isel.cf.empty_exec.terminate_then_loop)
    finish_isel_test();
 END_TEST
 
+BEGIN_TEST(isel.gfx12.swmmac_all_11_ops)
+   if (!setup_nir_cs(GFX12))
+      return;
+
+   nir_def* a4 = nir_unit_test_divergent_input(nb, 4, 32, .base = 0);
+   nir_def* a2 = nir_unit_test_divergent_input(nb, 2, 32, .base = 1);
+   nir_def* a1 = nir_unit_test_divergent_input(nb, 1, 32, .base = 2);
+   nir_def* b8 = nir_unit_test_divergent_input(nb, 8, 32, .base = 3);
+   nir_def* b4 = nir_unit_test_divergent_input(nb, 4, 32, .base = 4);
+   nir_def* b2 = nir_unit_test_divergent_input(nb, 2, 32, .base = 5);
+   nir_def* idx = nir_unit_test_divergent_input(nb, 1, 32, .base = 6);
+   nir_def* c8 = nir_unit_test_divergent_input(nb, 8, 32, .base = 7);
+   nir_def* c4 = nir_unit_test_divergent_input(nb, 4, 32, .base = 8);
+
+   //>> v8: %_ = v_swmmac_f32_16x16x32_f16 %_, %_, %_, %_
+   nir_def* r0 = nir_swmmac_amd(nb, a4, b8, idx, c8, .base = 0, .flags = 0);
+   //>> v8: %_ = v_swmmac_f32_16x16x32_bf16 %_.yy, %_, %_, %_
+   nir_def* r1 = nir_swmmac_amd(nb, a4, b8, idx, r0, .base = 1, .flags = 1);
+   //>> v4: %_ = v_swmmac_f16_16x16x32_f16 %_, %_, %_, %_
+   nir_def* r2 = nir_swmmac_amd(nb, a4, b8, idx, c4, .base = 2, .flags = 0);
+   //>> v4: %_ = v_swmmac_bf16_16x16x32_bf16 %_.yy, %_, %_, %_
+   nir_def* r3 = nir_swmmac_amd(nb, a4, b8, idx, r2, .base = 3, .flags = 1);
+   //>> v8: %_ = v_swmmac_i32_16x16x32_iu8 %_.yy*[-1,1], %_*[-1,1], %_, %_ clamp
+   nir_def* r4 = nir_swmmac_amd(nb, a2, b4, idx, r1, .base = 4, .flags = 0xf);
+   //>> v8: %_ = v_swmmac_i32_16x16x32_iu4 %_*[-1,1], %_, %_, %_
+   nir_def* r5 = nir_swmmac_amd(nb, a1, b2, idx, r4, .base = 5, .flags = 0x2);
+   //>> v8: %_ = v_swmmac_i32_16x16x64_iu4 %_*[-1,1], %_*[-1,1], %_, %_ clamp
+   nir_def* r6 = nir_swmmac_amd(nb, a2, b4, idx, r5, .base = 6, .flags = 0xe);
+   //>> v8: %_ = v_swmmac_f32_16x16x32_fp8_fp8 %_, %_, %_, %_
+   nir_def* r7 = nir_swmmac_amd(nb, a2, b4, idx, r6, .base = 7, .flags = 0);
+   //>> v8: %_ = v_swmmac_f32_16x16x32_fp8_bf8 %_.yy, %_, %_, %_
+   nir_def* r8 = nir_swmmac_amd(nb, a2, b4, idx, r7, .base = 8, .flags = 1);
+   //>> v8: %_ = v_swmmac_f32_16x16x32_bf8_fp8 %_, %_, %_, %_
+   nir_def* r9 = nir_swmmac_amd(nb, a2, b4, idx, r8, .base = 9, .flags = 0);
+   //>> v8: %_ = v_swmmac_f32_16x16x32_bf8_bf8 %_.yy, %_, %_, %_
+   nir_def* r10 = nir_swmmac_amd(nb, a2, b4, idx, r9, .base = 10, .flags = 1);
+
+   nir_unit_test_output(nb, r10, .base = 0);
+   nir_unit_test_output(nb, r3, .base = 1);
+
+   finish_isel_test(AC_HW_COMPUTE_SHADER, 32);
+END_TEST
+
+static std::vector<uint32_t>
+build_spv_swmmac_all_11_ops(unsigned wave_size, unsigned local_size_x)
+{
+   std::vector<uint32_t> cap, ext, entry, mode, deco, type, body;
+   uint32_t nid = 1;
+   auto emit = [](std::vector<uint32_t>& v, uint16_t op, std::initializer_list<uint32_t> args) {
+      v.push_back((uint32_t)((1u + args.size()) << 16) | op);
+      for (uint32_t a : args)
+         v.push_back(a);
+   };
+   auto emit_str = [](std::vector<uint32_t>& v, const char* s) {
+      size_t len = strlen(s) + 1;
+      for (size_t i = 0; i < len; i += 4) {
+         uint32_t w = 0;
+         for (size_t j = 0; j < 4 && i + j < len; j++)
+            w |= (uint32_t)(uint8_t)s[i + j] << (j * 8);
+         v.push_back(w);
+      }
+   };
+
+   /* Capabilities: Shader(1), Vector16(22) for vec8 */
+   emit(cap, 17, {1});
+   emit(cap, 17, {22});
+
+   /* OpExtInstImport "SPV_GARNET_rdna4_swmmac" */
+   uint32_t ext_id = nid++;
+   const char* ext_name = "SPV_GARNET_rdna4_swmmac";
+   uint32_t ext_words = (uint32_t)((strlen(ext_name) + 4) / 4);
+   ext.push_back(((2u + ext_words) << 16) | 11u);
+   ext.push_back(ext_id);
+   emit_str(ext, ext_name);
+
+   /* OpMemoryModel Logical(0) GLSL450(1) */
+   emit(ext, 14, {0, 1});
+
+   uint32_t t_void = nid++, t_u32 = nid++, t_v2 = nid++, t_v4 = nid++, t_v8 = nid++, t_fn = nid++;
+   emit(type, 19, {t_void});
+   emit(type, 21, {t_u32, 32, 0});
+   emit(type, 23, {t_v2, t_u32, 2});
+   emit(type, 23, {t_v4, t_u32, 4});
+   emit(type, 23, {t_v8, t_u32, 8});
+   emit(type, 33, {t_fn, t_void});
+
+   uint32_t c_idx[32];
+   for (uint32_t i = 0; i < 32; i++) {
+      c_idx[i] = nid++;
+      emit(type, 43, {t_u32, c_idx[i], i});
+   }
+
+   /* BuiltIn LocalInvocationIndex (29) */
+   uint32_t t_ptr_in_u32 = nid++, var_lid = nid++;
+   emit(type, 32, {t_ptr_in_u32, 1, t_u32});
+   emit(type, 59, {t_ptr_in_u32, var_lid, 1});
+   emit(deco, 71, {var_lid, 11, 29});
+
+   /* Single SSBO binding=0: uint data[] */
+   uint32_t t_rta = nid++, t_blk = nid++, t_ptr_blk = nid++, t_ptr_sb = nid++, var_sb = nid++;
+   emit(type, 29, {t_rta, t_u32});
+   emit(deco, 71, {t_rta, 6, 4});
+   emit(type, 30, {t_blk, t_rta});
+   emit(deco, 71, {t_blk, 2});
+   emit(deco, 72, {t_blk, 0, 35, 0});
+   emit(type, 32, {t_ptr_blk, 12, t_blk});
+   emit(type, 32, {t_ptr_sb, 12, t_u32});
+   emit(type, 59, {t_ptr_blk, var_sb, 12});
+   emit(deco, 71, {var_sb, 34, 0});
+   emit(deco, 71, {var_sb, 33, 0});
+
+   uint32_t fn_id = nid++, lbl_id = nid++;
+   entry.push_back(((1u + 2u + 2u + 2u) << 16) | 15u);
+   entry.push_back(5u); /* GLCompute */
+   entry.push_back(fn_id);
+   emit_str(entry, "main");
+   entry.push_back(var_lid);
+   entry.push_back(var_sb);
+
+   emit(mode, 16, {fn_id, 17, local_size_x, 1, 1});
+
+   /* Load divergent inputs indexed by lid * 32 + slot */
+   uint32_t lid = nid++, base = nid++;
+   emit(body, 61, {t_u32, lid, var_lid});
+   emit(body, 196, {t_u32, base, lid, c_idx[5]}); /* ShiftLeftLogical by 5 (*32) */
+
+   auto load_u32 = [&](uint32_t slot) -> uint32_t {
+      uint32_t off = nid++, ptr = nid++, val = nid++;
+      emit(body, 128, {t_u32, off, base, c_idx[slot]});
+      emit(body, 65, {t_ptr_sb, ptr, var_sb, c_idx[0], off});
+      emit(body, 61, {t_u32, val, ptr});
+      return val;
+   };
+   auto load_vec = [&](uint32_t n, uint32_t start_slot) -> uint32_t {
+      if (n == 1)
+         return load_u32(start_slot);
+      uint32_t res_t = n == 2 ? t_v2 : (n == 4 ? t_v4 : t_v8);
+      uint32_t elems[8];
+      for (uint32_t i = 0; i < n; i++)
+         elems[i] = load_u32(start_slot + i);
+      uint32_t vec = nid++;
+      body.push_back((uint32_t)((3u + n) << 16) | 80u); /* OpCompositeConstruct */
+      body.push_back(res_t);
+      body.push_back(vec);
+      for (uint32_t i = 0; i < n; i++)
+         body.push_back(elems[i]);
+      return vec;
+   };
+   auto swmmac = [&](uint32_t res_t, uint32_t op, uint32_t a, uint32_t b, uint32_t idx, uint32_t c,
+                     uint32_t fl) -> uint32_t {
+      uint32_t r = nid++;
+      emit(body, 12, {res_t, r, ext_id, op, a, b, idx, c, c_idx[fl]});
+      return r;
+   };
+
+   const bool w32 = wave_size == 32;
+   uint32_t t_d8 = w32 ? t_v8 : t_v4;
+   uint32_t t_d4 = w32 ? t_v4 : t_v2;
+   uint32_t a4 = load_vec(w32 ? 4 : 2, 0);
+   uint32_t a2 = load_vec(w32 ? 2 : 1, 4);
+   uint32_t a1 = load_vec(1, 6);
+   uint32_t b8 = load_vec(w32 ? 8 : 4, 8);
+   uint32_t b4 = load_vec(w32 ? 4 : 2, 16);
+   uint32_t b2 = load_vec(w32 ? 2 : 1, 20);
+   uint32_t idx = load_u32(22);
+   uint32_t c8 = load_vec(w32 ? 8 : 4, 24);
+   uint32_t c4 = load_vec(w32 ? 4 : 2, 24);
+
+   uint32_t r0 = swmmac(t_d8, 0, a4, b8, idx, c8, 0x0);
+   uint32_t r1 = swmmac(t_d8, 1, a4, b8, idx, r0, 0x1);
+   uint32_t r2 = swmmac(t_d4, 2, a4, b8, idx, c4, 0x0);
+   uint32_t r3 = swmmac(t_d4, 3, a4, b8, idx, r2, 0x1);
+   uint32_t r4a = swmmac(t_d8, 4, a2, b4, idx, r1, 0x0);  /* unsigned */
+   uint32_t r4b = swmmac(t_d8, 4, a2, b4, idx, r4a, 0xf); /* signed+clamp+index_key:1 */
+   uint32_t r5a = swmmac(t_d8, 5, a1, b2, idx, r4b, 0x2); /* a_signed */
+   uint32_t r5b = swmmac(t_d8, 5, a1, b2, idx, r5a, 0x4); /* b_signed */
+   uint32_t r6 = swmmac(t_d8, 6, a2, b4, idx, r5b, w32 ? 0xe : 0xf);
+   uint32_t r7 = swmmac(t_d8, 7, a2, b4, idx, r6, 0x0);
+   uint32_t r8 = swmmac(t_d8, 8, a2, b4, idx, r7, 0x1);
+   uint32_t r9 = swmmac(t_d8, 9, a2, b4, idx, r8, 0x0);
+   uint32_t r10 = swmmac(t_d8, 10, a2, b4, idx, r9, 0x1);
+
+   /* Store r10[0] ^ r3[0] so every chained op stays live (OpBitwiseXor = 198). */
+   uint32_t e0 = nid++, e1 = nid++, xr = nid++, dst_ptr = nid++;
+   emit(body, 81, {t_u32, e0, r10, 0});
+   emit(body, 81, {t_u32, e1, r3, 0});
+   emit(body, 198, {t_u32, xr, e0, e1});
+   emit(body, 65, {t_ptr_sb, dst_ptr, var_sb, c_idx[0], base});
+   emit(body, 62, {dst_ptr, xr});
+
+   std::vector<uint32_t> out = {0x07230203u, 0x00010500u, 0u, nid, 0u};
+   for (auto* sec : {&cap, &ext, &entry, &mode, &deco, &type})
+      out.insert(out.end(), sec->begin(), sec->end());
+   emit(out, 54, {t_void, fn_id, 0, t_fn});
+   emit(out, 248, {lbl_id});
+   out.insert(out.end(), body.begin(), body.end());
+   emit(out, 253, {});
+   emit(out, 56, {});
+   return out;
+}
+
+BEGIN_TEST(isel.gfx12.swmmac_spirv_e2e_wave32)
+   /* End-to-end SPIR-V OpExtInstImport "SPV_GARNET_rdna4_swmmac" -> NIR -> RADV -> ACO -> GFX12
+    * ISA for all 11 opcodes in Wave32 with local_size_x=128 and NO requiredSubgroupSize
+    * (verifies RADV automatically pins Wave32 from swmmac_amd operand layout). */
+   if (!set_variant(GFX12))
+      return;
+
+   std::vector<uint32_t> spv = build_spv_swmmac_all_11_ops(32, 128);
+   QoShaderDecl decls[1] = {{"buf", "", QoShaderDeclType_ssbo, 0, 0, 0, 0}};
+   QoShaderModuleCreateInfo cs = {
+      .pNext = NULL,
+      .spirvSize = spv.size() * sizeof(uint32_t),
+      .pSpirv = spv.data(),
+      .declarationCount = 1,
+      .pDeclarations = decls,
+      .stage = VK_SHADER_STAGE_COMPUTE_BIT,
+   };
+
+   //>> v_swmmac_f32_16x16x32_f16 v[#d0:#d1], v[#a0:#a1], v[#b0:#b1], v#_
+   //; success = (int(d1) - int(d0) == 7 and int(a1) - int(a0) == 3 and int(b1) - int(b0) == 7)
+   //>> v_swmmac_f16_16x16x32_f16 v[#h0:#h1], v[#_:#_], v[#_:#_], v#_
+   //; success = (int(h1) - int(h0) == 3)
+   //>> v_swmmac_f32_16x16x32_bf16 v[#_:#_], v[#_:#_], v[#_:#_], v#_ index_key:1
+   //>> v_swmmac_bf16_16x16x32_bf16 v[#_:#_], v[#_:#_], v[#_:#_], v#_ index_key:1
+   //>> v_swmmac_i32_16x16x32_iu8 v[#_:#_], v[#_:#_], v[#_:#_], v#_
+   //>> v_swmmac_i32_16x16x32_iu8 v[#_:#_], v[#_:#_], v[#_:#_], v#_ index_key:1 neg_lo:[1,1,0] clamp
+   //>> v_swmmac_i32_16x16x32_iu4 v[#_:#_], v#_, v[#_:#_], v#_ neg_lo:[1,0,0]
+   //>> v_swmmac_i32_16x16x32_iu4 v[#_:#_], v#_, v[#_:#_], v#_ neg_lo:[0,1,0]
+   //>> v_swmmac_i32_16x16x64_iu4 v[#_:#_], v[#_:#_], v[#_:#_], v#_ neg_lo:[1,1,0] clamp
+   //>> v_swmmac_f32_16x16x32_fp8_fp8 v[#_:#_], v[#_:#_], v[#_:#_], v#_
+   //>> v_swmmac_f32_16x16x32_fp8_bf8 v[#_:#_], v[#_:#_], v[#_:#_], v#_ index_key:1
+   //>> v_swmmac_f32_16x16x32_bf8_fp8 v[#_:#_], v[#_:#_], v[#_:#_], v#_
+   //>> v_swmmac_f32_16x16x32_bf8_bf8 v[#_:#_], v[#_:#_], v[#_:#_], v#_ index_key:1
+   PipelineBuilder pbld(get_vk_device(GFX12));
+   pbld.add_cs(cs);
+   pbld.print_ir(VK_SHADER_STAGE_COMPUTE_BIT, "Assembly", true);
+END_TEST
+
+BEGIN_TEST(isel.gfx12.swmmac_spirv_e2e_wave64)
+   /* End-to-end SPIR-V -> NIR -> RADV -> ACO -> GFX12 ISA for all 11 opcodes in Wave64
+    * (including Wave64 index_key:1 on v_swmmac_i32_16x16x64_iu4). */
+   if (!set_variant(GFX12))
+      return;
+
+   std::vector<uint32_t> spv = build_spv_swmmac_all_11_ops(64, 64);
+   QoShaderDecl decls[1] = {{"buf", "", QoShaderDeclType_ssbo, 0, 0, 0, 0}};
+   QoShaderModuleCreateInfo cs = {
+      .pNext = NULL,
+      .spirvSize = spv.size() * sizeof(uint32_t),
+      .pSpirv = spv.data(),
+      .declarationCount = 1,
+      .pDeclarations = decls,
+      .stage = VK_SHADER_STAGE_COMPUTE_BIT,
+   };
+
+   //>> v_swmmac_f32_16x16x32_f16 v[#d0:#d1], v[#a0:#a1], v[#b0:#b1], v#_
+   //; success = (int(d1) - int(d0) == 3 and int(a1) - int(a0) == 1 and int(b1) - int(b0) == 3)
+   //>> v_swmmac_f16_16x16x32_f16 v[#h0:#h1], v[#_:#_], v[#_:#_], v#_
+   //; success = (int(h1) - int(h0) == 1)
+   //>> v_swmmac_f32_16x16x32_bf16 v[#_:#_], v[#_:#_], v[#_:#_], v#_ index_key:1
+   //>> v_swmmac_bf16_16x16x32_bf16 v[#_:#_], v[#_:#_], v[#_:#_], v#_ index_key:1
+   //>> v_swmmac_i32_16x16x32_iu8 v[#_:#_], v#_, v[#_:#_], v#_
+   //>> v_swmmac_i32_16x16x32_iu8 v[#_:#_], v#_, v[#_:#_], v#_ index_key:1 neg_lo:[1,1,0] clamp
+   //>> v_swmmac_i32_16x16x32_iu4 v[#_:#_], v#_, v#_, v#_ neg_lo:[1,0,0]
+   //>> v_swmmac_i32_16x16x32_iu4 v[#_:#_], v#_, v#_, v#_ neg_lo:[0,1,0]
+   //>> v_swmmac_i32_16x16x64_iu4 v[#_:#_], v#_, v[#_:#_], v#_ index_key:1 neg_lo:[1,1,0] clamp
+   //>> v_swmmac_f32_16x16x32_fp8_fp8 v[#_:#_], v#_, v[#_:#_], v#_
+   //>> v_swmmac_f32_16x16x32_fp8_bf8 v[#_:#_], v#_, v[#_:#_], v#_ index_key:1
+   //>> v_swmmac_f32_16x16x32_bf8_fp8 v[#_:#_], v#_, v[#_:#_], v#_
+   //>> v_swmmac_f32_16x16x32_bf8_bf8 v[#_:#_], v#_, v[#_:#_], v#_ index_key:1
+   PipelineBuilder pbld(get_vk_device(GFX12));
+   pbld.add_cs(cs);
+   pbld.print_ir(VK_SHADER_STAGE_COMPUTE_BIT, "Assembly", true);
+END_TEST
+
 static unsigned
 count_substr(const std::string& s, const char* needle)
 {
@@ -1975,4 +2251,257 @@ BEGIN_TEST(isel.gfx12.cs_const_private_array_stays_vgpr_wave64)
    PipelineBuilder pbld(get_vk_device(GFX12));
    pbld.add_cs(cs);
    print_cs_stack_metrics(pbld);
+END_TEST
+
+static std::vector<uint32_t>
+build_spv_swmmac_wave64_with_private_stack_loop(bool emit_swmmac)
+{
+   std::vector<uint32_t> cap, ext, entry, mode, deco, type, body;
+   uint32_t nid = 1;
+   auto emit = [](std::vector<uint32_t>& v, uint16_t op, std::initializer_list<uint32_t> args) {
+      v.push_back((uint32_t)((1u + args.size()) << 16) | op);
+      for (uint32_t a : args)
+         v.push_back(a);
+   };
+   auto emit_str = [](std::vector<uint32_t>& v, const char* s) {
+      size_t len = strlen(s) + 1;
+      for (size_t i = 0; i < len; i += 4) {
+         uint32_t w = 0;
+         for (size_t j = 0; j < 4 && i + j < len; j++)
+            w |= (uint32_t)(uint8_t)s[i + j] << (j * 8);
+         v.push_back(w);
+      }
+   };
+
+   /* Capability: Shader(1) */
+   emit(cap, 17, {1});
+
+   uint32_t ext_id = 0;
+   if (emit_swmmac) {
+      ext_id = nid++;
+      const char* ext_name = "SPV_GARNET_rdna4_swmmac";
+      uint32_t ext_words = (uint32_t)((strlen(ext_name) + 4) / 4);
+      ext.push_back(((2u + ext_words) << 16) | 11u);
+      ext.push_back(ext_id);
+      emit_str(ext, ext_name);
+   }
+
+   /* OpMemoryModel Logical(0) GLSL450(1) */
+   emit(ext, 14, {0, 1});
+
+   uint32_t t_void = nid++, t_bool = nid++, t_u32 = nid++, t_v2 = nid++, t_v4 = nid++, t_fn = nid++;
+   emit(type, 19, {t_void});
+   emit(type, 20, {t_bool});
+   emit(type, 21, {t_u32, 32, 0});
+   emit(type, 23, {t_v2, t_u32, 2});
+   emit(type, 23, {t_v4, t_u32, 4});
+   emit(type, 33, {t_fn, t_void});
+
+   uint32_t c_idx[33];
+   for (uint32_t i = 0; i <= 32; i++) {
+      c_idx[i] = nid++;
+      emit(type, 43, {t_u32, c_idx[i], i});
+   }
+   uint32_t c63 = nid++;
+   emit(type, 43, {t_u32, c63, 63});
+
+   /* Function-scope uint stack[32] (128 B >= 64 B) for private-stack loop heuristic */
+   uint32_t t_arr32 = nid++, t_ptr_fn_arr32 = nid++, t_ptr_fn_u32 = nid++;
+   emit(type, 28, {t_arr32, t_u32, c_idx[32]});
+   emit(type, 32, {t_ptr_fn_arr32, 7, t_arr32});
+   emit(type, 32, {t_ptr_fn_u32, 7, t_u32});
+
+   /* BuiltIn LocalInvocationIndex (29) */
+   uint32_t t_ptr_in_u32 = nid++, var_lid = nid++;
+   emit(type, 32, {t_ptr_in_u32, 1, t_u32});
+   emit(type, 59, {t_ptr_in_u32, var_lid, 1});
+   emit(deco, 71, {var_lid, 11, 29});
+
+   /* Single SSBO binding=0: uint data[] */
+   uint32_t t_rta = nid++, t_blk = nid++, t_ptr_blk = nid++, t_ptr_sb = nid++, var_sb = nid++;
+   emit(type, 29, {t_rta, t_u32});
+   emit(deco, 71, {t_rta, 6, 4});
+   emit(type, 30, {t_blk, t_rta});
+   emit(deco, 71, {t_blk, 2});
+   emit(deco, 72, {t_blk, 0, 35, 0});
+   emit(type, 32, {t_ptr_blk, 12, t_blk});
+   emit(type, 32, {t_ptr_sb, 12, t_u32});
+   emit(type, 59, {t_ptr_blk, var_sb, 12});
+   emit(deco, 71, {var_sb, 34, 0});
+   emit(deco, 71, {var_sb, 33, 0});
+
+   uint32_t fn_id = nid++;
+   entry.push_back(((1u + 2u + 2u + 2u) << 16) | 15u);
+   entry.push_back(5u); /* GLCompute */
+   entry.push_back(fn_id);
+   emit_str(entry, "main");
+   entry.push_back(var_lid);
+   entry.push_back(var_sb);
+
+   /* local_size_x = 64, no requiredSubgroupSize, no subgroup builtins */
+   emit(mode, 16, {fn_id, 17, 64, 1, 1});
+
+   uint32_t lbl_entry = nid++, lbl_hdr = nid++, lbl_body = nid++, lbl_cont = nid++, lbl_exit = nid++;
+   uint32_t var_stack = nid++;
+   emit(body, 248, {lbl_entry});
+   emit(body, 59, {t_ptr_fn_arr32, var_stack, 7});
+
+   uint32_t lid = nid++, base = nid++;
+   emit(body, 61, {t_u32, lid, var_lid});
+   emit(body, 196, {t_u32, base, lid, c_idx[5]});
+
+   auto load_u32 = [&](uint32_t slot) -> uint32_t {
+      uint32_t off = nid++, ptr = nid++, val = nid++;
+      emit(body, 128, {t_u32, off, base, c_idx[slot]});
+      emit(body, 65, {t_ptr_sb, ptr, var_sb, c_idx[0], off});
+      emit(body, 61, {t_u32, val, ptr});
+      return val;
+   };
+   auto load_vec = [&](uint32_t n, uint32_t start_slot) -> uint32_t {
+      uint32_t res_t = n == 2 ? t_v2 : t_v4;
+      uint32_t elems[4];
+      for (uint32_t i = 0; i < n; i++)
+         elems[i] = load_u32(start_slot + i);
+      uint32_t vec = nid++;
+      body.push_back((uint32_t)((3u + n) << 16) | 80u); /* OpCompositeConstruct */
+      body.push_back(res_t);
+      body.push_back(vec);
+      for (uint32_t i = 0; i < n; i++)
+         body.push_back(elems[i]);
+      return vec;
+   };
+
+   /* Wave64 swmmac operands (a:v2, b:v4, idx:u32, c:v4) loaded prior to the pure-ALU loop */
+   uint32_t a2 = load_vec(2, 0);
+   uint32_t b4 = load_vec(4, 2);
+   uint32_t idx = load_u32(6);
+   uint32_t c4 = load_vec(4, 7);
+
+   uint32_t seed = nid++, seed_mask = nid++, limit = nid++, p0 = nid++;
+   emit(body, 81, {t_u32, seed, a2, 0});
+   emit(body, 199, {t_u32, seed_mask, seed, c63});
+   emit(body, 128, {t_u32, limit, seed_mask, c_idx[1]});
+   emit(body, 65, {t_ptr_fn_u32, p0, var_stack, c_idx[0]});
+   emit(body, 62, {p0, seed});
+   emit(body, 249, {lbl_hdr});
+
+   /* Pure-ALU dynamically indexed 128 B private stack loop */
+   uint32_t step = nid++, sp = nid++, acc = nid++;
+   uint32_t step_next = nid++, sp_next = nid++, acc_next = nid++;
+   emit(body, 248, {lbl_hdr});
+   emit(body, 245, {t_u32, step, c_idx[0], lbl_entry, step_next, lbl_cont});
+   emit(body, 245, {t_u32, sp, c_idx[1], lbl_entry, sp_next, lbl_cont});
+   emit(body, 245, {t_u32, acc, c_idx[0], lbl_entry, acc_next, lbl_cont});
+   uint32_t cond1 = nid++, cond2 = nid++, cond = nid++;
+   emit(body, 177, {t_bool, cond1, step, limit});
+   emit(body, 173, {t_bool, cond2, sp, c_idx[0]});
+   emit(body, 167, {t_bool, cond, cond1, cond2});
+   emit(body, 246, {lbl_exit, lbl_cont, 0});
+   emit(body, 250, {cond, lbl_body, lbl_exit});
+
+   emit(body, 248, {lbl_body});
+   uint32_t sp_dec = nid++, sp_idx = nid++, p_rd = nid++, cur = nid++;
+   emit(body, 130, {t_u32, sp_dec, sp, c_idx[1]});
+   emit(body, 199, {t_u32, sp_idx, sp_dec, c_idx[31]});
+   emit(body, 65, {t_ptr_fn_u32, p_rd, var_stack, sp_idx});
+   emit(body, 61, {t_u32, cur, p_rd});
+   emit(body, 198, {t_u32, acc_next, acc, cur});
+   uint32_t next_v = nid++, next_idx = nid++, p_wr = nid++, bit = nid++, sp_inc = nid++;
+   emit(body, 128, {t_u32, next_v, cur, step});
+   emit(body, 199, {t_u32, next_idx, next_v, c_idx[31]});
+   emit(body, 65, {t_ptr_fn_u32, p_wr, var_stack, next_idx});
+   emit(body, 62, {p_wr, next_v});
+   emit(body, 199, {t_u32, bit, next_v, c_idx[1]});
+   emit(body, 128, {t_u32, sp_inc, sp_dec, bit});
+   emit(body, 128, {t_u32, sp_next, sp_inc, c_idx[1]});
+   emit(body, 249, {lbl_cont});
+
+   emit(body, 248, {lbl_cont});
+   emit(body, 128, {t_u32, step_next, step, c_idx[1]});
+   emit(body, 249, {lbl_hdr});
+
+   emit(body, 248, {lbl_exit});
+   uint32_t idx_dyn = nid++, out0 = nid++, dst_ptr = nid++;
+   emit(body, 198, {t_u32, idx_dyn, idx, acc});
+   if (emit_swmmac) {
+      uint32_t res = nid++;
+      emit(body, 12, {t_v4, res, ext_id, 0, a2, b4, idx_dyn, c4, c_idx[0]});
+      emit(body, 81, {t_u32, out0, res, 0});
+   } else {
+      uint32_t b0 = nid++, c0_v = nid++, t0 = nid++;
+      emit(body, 81, {t_u32, b0, b4, 0});
+      emit(body, 81, {t_u32, c0_v, c4, 0});
+      emit(body, 198, {t_u32, t0, idx_dyn, b0});
+      emit(body, 198, {t_u32, out0, t0, c0_v});
+   }
+   emit(body, 65, {t_ptr_sb, dst_ptr, var_sb, c_idx[0], base});
+   emit(body, 62, {dst_ptr, out0});
+   emit(body, 253, {});
+
+   std::vector<uint32_t> out = {0x07230203u, 0x00010500u, 0u, nid, 0u};
+   for (auto* sec : {&cap, &ext, &entry, &mode, &deco, &type})
+      out.insert(out.end(), sec->begin(), sec->end());
+   emit(out, 54, {t_void, fn_id, 0, t_fn});
+   out.insert(out.end(), body.begin(), body.end());
+   emit(out, 56, {});
+   return out;
+}
+
+BEGIN_TEST(isel.gfx12.swmmac_wave64_beats_divergent_wave32)
+   /* Verify Wave64 SPV_GARNET_rdna4_swmmac strictly takes precedence over
+    * GARNET_GFX12_CS_DIVERGENT_WAVE32 on a compute shader with a dynamically
+    * indexed 128 B private stack loop and no requiredSubgroupSize:
+    * 1) Without swmmac, the exact same stack loop selects Wave32 and promotes to LDS.
+    * 2) With Wave64 swmmac, RADV pins Wave64 (while still promoting the stack to LDS)
+    *    and emits Wave64 v_swmmac_f32_16x16x32_f16 (d:v4, a:v2, b:v4). */
+   if (!set_variant(GFX12))
+      return;
+
+   QoShaderDecl decls[1] = {{"buf", "", QoShaderDeclType_ssbo, 0, 0, 0, 0}};
+   VkDevice dev = get_vk_device(GFX12);
+
+   //>> baseline:
+   //! subgroup_size: 32
+   //! has_ds: 1
+   //! has_scratch: 0
+   //! cndmask_small: 1
+   {
+      std::vector<uint32_t> spv_base = build_spv_swmmac_wave64_with_private_stack_loop(false);
+      QoShaderModuleCreateInfo cs_base = {
+         .pNext = NULL,
+         .spirvSize = spv_base.size() * sizeof(uint32_t),
+         .pSpirv = spv_base.data(),
+         .declarationCount = 1,
+         .pDeclarations = decls,
+         .stage = VK_SHADER_STAGE_COMPUTE_BIT,
+      };
+      fprintf(output, "baseline:\n");
+      PipelineBuilder pbld_base(dev);
+      pbld_base.add_cs(cs_base);
+      print_cs_stack_metrics(pbld_base);
+   }
+
+   //! swmmac_w64:
+   //! subgroup_size: 64
+   //! has_ds: 1
+   //! has_scratch: 0
+   //! cndmask_small: 1
+   //>> v_swmmac_f32_16x16x32_f16 v[#d0:#d1], v[#a0:#a1], v[#b0:#b1], v#_
+   //; success = (int(d1) - int(d0) == 3 and int(a1) - int(a0) == 1 and int(b1) - int(b0) == 3)
+   {
+      std::vector<uint32_t> spv_sw = build_spv_swmmac_wave64_with_private_stack_loop(true);
+      QoShaderModuleCreateInfo cs_sw = {
+         .pNext = NULL,
+         .spirvSize = spv_sw.size() * sizeof(uint32_t),
+         .pSpirv = spv_sw.data(),
+         .declarationCount = 1,
+         .pDeclarations = decls,
+         .stage = VK_SHADER_STAGE_COMPUTE_BIT,
+      };
+      fprintf(output, "swmmac_w64:\n");
+      PipelineBuilder pbld_sw(dev);
+      pbld_sw.add_cs(cs_sw);
+      print_cs_stack_metrics(pbld_sw);
+      pbld_sw.print_ir(VK_SHADER_STAGE_COMPUTE_BIT, "Assembly", true);
+   }
 END_TEST

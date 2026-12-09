@@ -1040,3 +1040,56 @@ BEGIN_TEST(optimizer_postRA.branching_sequence.tied_defs)
 
    finish_optimizer_postRA_test();
 END_TEST
+
+BEGIN_TEST(optimizer_postRA.swmmac_split_vector)
+   /* Verify post-RA split_vector propagation:
+    * 1) operands[2] (idx) is LateKill on 4-operand v_swmmac_* and MUST NOT be reassigned to a
+    *    register overlapping vdst.
+    * 2) operands[3] (tied accumulator C) is NOT an encoded ALU operand and MUST NOT be
+    *    reassigned away from vdst.
+    */
+   //>> v4: %a:v[4-7],  v8: %b:v[8-15],  v8: %src_c:v[20-27] = p_startpgm
+   if (!setup_cs("v4 v8 v8", GFX12, CHIP_UNKNOWN, "", 32))
+      return;
+
+   bld.instructions->at(0)->definitions[0].setFixed(PhysReg(256 + 4));
+   bld.instructions->at(0)->definitions[1].setFixed(PhysReg(256 + 8));
+   bld.instructions->at(0)->definitions[2].setFixed(PhysReg(256 + 20));
+
+   auto make_ra_op = [](Temp t, PhysReg r)
+   {
+      Operand op(t);
+      op.setFixed(r);
+      return op;
+   };
+
+   Operand a = make_ra_op(inputs[0], PhysReg(256 + 4));
+   Operand b = make_ra_op(inputs[1], PhysReg(256 + 8));
+   Operand src_c = make_ra_op(inputs[2], PhysReg(256 + 20));
+
+   /* Split src_c:v[20-27] into c:v[0-3] and other:v[16-19] (src_c stays live). */
+   //! v4: %c:v[0-3],  v4: %other:v[24-27] = p_split_vector %src_c:v[20-27]
+   Builder::Result split_c =
+      bld.pseudo(aco_opcode::p_split_vector, bld.def(v4, PhysReg(256 + 0)),
+                 bld.def(v4, PhysReg(256 + 16)), src_c);
+   Temp c = split_c.def(0).getTemp();
+
+   /* Split c:v[0-3] into idx:v[16] (c stays live for SWMMAC). */
+   //! v1: %idx:v[16],  v1: %_:v[1],  v1: %_:v[2],  v1: %_:v[3] = p_split_vector %c:v[0-3]
+   Builder::Result split_idx =
+      bld.pseudo(aco_opcode::p_split_vector, bld.def(v1, PhysReg(256 + 16)),
+                 bld.def(v1, PhysReg(256 + 17)), bld.def(v1, PhysReg(256 + 18)),
+                 bld.def(v1, PhysReg(256 + 19)), make_ra_op(c, PhysReg(256 + 0)));
+   Temp idx = split_idx.def(0).getTemp();
+
+   /* Neither idx (v[16]) nor tied C (v[0-3]) may be rewritten to v[0] or v[20-23]. */
+   //! v4: %res:v[0-3] = v_swmmac_f16_16x16x32_f16 %a:v[4-7], %b:v[8-15], %idx:v[16], %c:v[0-3]
+   Temp res = bld.vop3p(aco_opcode::v_swmmac_f16_16x16x32_f16, bld.def(v4, PhysReg(256 + 0)), a, b,
+                        make_ra_op(idx, PhysReg(256 + 16)), make_ra_op(c, PhysReg(256 + 0)), 0x0,
+                        0x7);
+
+   writeout(0, make_ra_op(res, PhysReg(256 + 0)));
+   writeout(1, src_c);
+
+   finish_optimizer_postRA_test();
+END_TEST

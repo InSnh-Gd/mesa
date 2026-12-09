@@ -367,10 +367,37 @@ radv_spirv_nir_debug(void *private_data, enum nir_spirv_debug_level level, size_
    vk_debug_report(debug_data->debug_report, vk_flags[level], debug_data->object, 0, 0, "radv", buffer);
 }
 
+static unsigned
+radv_swmmac_required_wave_size(const nir_shader *nir)
+{
+   unsigned wave_size = 0;
+
+   nir_foreach_function_impl (impl, nir) {
+      nir_foreach_block (block, impl) {
+         nir_foreach_instr (instr, block) {
+            if (instr->type != nir_instr_type_intrinsic)
+               continue;
+            const nir_intrinsic_instr *intrin = nir_instr_as_intrinsic(instr);
+            if (intrin->intrinsic != nir_intrinsic_swmmac_amd)
+               continue;
+            const unsigned op = nir_intrinsic_base(intrin);
+            const unsigned w32_d = (op == 2 || op == 3) ? 4 : 8;
+            const unsigned req = intrin->def.num_components == w32_d ? 32 : 64;
+            if (wave_size && wave_size != req)
+               return UINT_MAX;
+            wave_size = req;
+         }
+      }
+   }
+
+   return wave_size;
+}
+
 static bool
 radv_cs_is_subgroup_invariant(const nir_shader *nir)
 {
-   if (nir->info.uses_wide_subgroup_intrinsics || nir->info.cs.has_cooperative_matrix)
+   if (nir->info.uses_wide_subgroup_intrinsics || nir->info.cs.has_cooperative_matrix ||
+       radv_swmmac_required_wave_size(nir) != 0)
       return false;
 
    static const gl_system_value subgroup_sysvals[] = {
@@ -478,10 +505,16 @@ radv_shader_choose_subgroup_size(const struct radv_compiler_info *compiler_info,
 
    nir_shader_gather_info(nir, nir_shader_get_entrypoint(nir));
 
+   unsigned swmmac_wave_size = 0;
+   if (compiler_info->ac->gfx_level == GFX12 && nir->info.stage == MESA_SHADER_COMPUTE)
+      swmmac_wave_size = radv_swmmac_required_wave_size(nir);
+
    unsigned wave_size;
 
    if (nir->info.min_subgroup_size == nir->info.max_subgroup_size) {
       wave_size = nir->info.min_subgroup_size;
+   } else if (swmmac_wave_size == 32 || swmmac_wave_size == 64) {
+      wave_size = swmmac_wave_size;
    } else if (mesa_shader_stage_uses_workgroup(nir->info.stage)) {
       const unsigned local_size =
          nir->info.workgroup_size[0] * nir->info.workgroup_size[1] * nir->info.workgroup_size[2];
@@ -610,6 +643,7 @@ radv_shader_spirv_to_nir(const struct radv_compiler_info *compiler_info, struct 
          .amd_shader_ballot = true,
          .amd_shader_explicit_vertex_parameter = true,
          .amd_trinary_minmax = true,
+         .garnet_rdna4_swmmac = compiler_info->ac->gfx_level == GFX12,
          .capabilities = &compiler_info->spirv_caps,
          .ubo_addr_format = nir_address_format_vec2_index_32bit_offset,
          .ssbo_addr_format = nir_address_format_vec2_index_32bit_offset,

@@ -108,3 +108,68 @@ BEGIN_TEST(builder.v_mul_imm)
       finish_opt_test();
    }
 END_TEST
+
+BEGIN_TEST(builder.swmmac_vgpr_materialization)
+   /* Verify bld.swmmac materializes SGPR and inline-constant operands to VGPRs
+    * and passes IR validation. */
+   //>> s4: %sa:s[0-3],  s8: %sb:s[4-11],  s1: %sidx:s[12] = p_startpgm
+   if (!setup_cs("s4 s8 s1", GFX12, CHIP_UNKNOWN, "", 32))
+      return;
+
+   //! v4: %va = p_parallelcopy %sa
+   //! v8: %vb = p_parallelcopy %sb
+   //! v1: %vidx = p_parallelcopy %sidx
+   //! v4: %vc = p_create_vector 0, 0, 0, 0
+   //! v4: %res = v_swmmac_f16_16x16x32_f16 %va.yy, %vb, %vidx, %vc
+   //! p_unit_test 0, %res
+   //! s_endpgm
+   //>> Validation results:
+   //! Validation passed
+   Temp res = bld.swmmac(aco_opcode::v_swmmac_f16_16x16x32_f16, bld.def(v4), inputs[0], inputs[1],
+                         inputs[2], Operand::zero(), true);
+   writeout(0, res);
+
+   finish_validator_test();
+END_TEST
+
+BEGIN_TEST(builder.swmmac_validation_rejects_illegal)
+   /* Verify aco::validate_ir rejects illegal SWMMAC encodings:
+    * - index_key:1 on Wave32 v_swmmac_i32_16x16x64_iu4
+    * - inline constant on idx
+    * - SGPR on idx
+    * - clamp on fp8 SWMMAC
+    */
+   if (!setup_cs("v2 v4 v1 v8 s1", GFX12, CHIP_UNKNOWN, "", 32))
+      return;
+
+   /* Wave32 16x16x64_iu4 with index_key:1 must fail validation. */
+   bld.vop3p(aco_opcode::v_swmmac_i32_16x16x64_iu4, bld.def(v8), inputs[0], inputs[1], inputs[2],
+             inputs[3], 0x1, 0x7);
+
+   /* Inline constant on idx must fail validation. */
+   bld.vop3p(aco_opcode::v_swmmac_f32_16x16x32_fp8_fp8, bld.def(v8), inputs[0], inputs[1],
+             Operand::zero(), inputs[3], 0x0, 0x7);
+
+   /* SGPR on idx must fail validation. */
+   bld.vop3p(aco_opcode::v_swmmac_f32_16x16x32_fp8_fp8, bld.def(v8), inputs[0], inputs[1],
+             inputs[4], inputs[3], 0x0, 0x7);
+
+   /* clamp on fp8 SWMMAC must fail validation. */
+   bld.vop3p(aco_opcode::v_swmmac_f32_16x16x32_fp8_fp8, bld.def(v8), inputs[0], inputs[1],
+             inputs[2], inputs[3], 0x0, 0x7)->valu().clamp = true;
+
+   /* Wave64-sized VGPRs in a Wave32 program must fail validation. */
+   bld.vop3p(aco_opcode::v_swmmac_f32_16x16x32_f16, bld.def(v4), inputs[0], inputs[1],
+             inputs[2], inputs[1], 0x0, 0x7);
+
+   //>> Validation results:
+   //! index_key:1 is illegal for Wave32 v_swmmac_i32_16x16x64_iu4: v8: %_ = v_swmmac_i32_16x16x64_iu4 %_.yy, %_, %_, %_
+   //! SWMMAC index operand must be v1: v8: %_ = v_swmmac_f32_16x16x32_fp8_fp8 %_, %_, 0, %_
+   //! Wrong source position for constant argument: v8: %_ = v_swmmac_f32_16x16x32_fp8_fp8 %_, %_, 0, %_
+   //! SWMMAC index operand must be v1: v8: %_ = v_swmmac_f32_16x16x32_fp8_fp8 %_, %_, %_, %_
+   //! Wrong source position for SGPR argument: v8: %_ = v_swmmac_f32_16x16x32_fp8_fp8 %_, %_, %_, %_
+   //! Invalid modifiers for fp8/bf8 SWMMAC: v8: %_ = v_swmmac_f32_16x16x32_fp8_fp8 %_, %_, %_, %_ clamp
+   //! Invalid VGPR regClass size for SWMMAC: v4: %_ = v_swmmac_f32_16x16x32_f16 %_, %_, %_, %_
+   //! Validation failed
+   finish_validator_test();
+END_TEST

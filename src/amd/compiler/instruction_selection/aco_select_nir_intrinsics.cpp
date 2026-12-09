@@ -3794,6 +3794,65 @@ visit_cmat_muladd(isel_context* ctx, nir_intrinsic_instr* instr)
 }
 
 void
+visit_swmmac(isel_context* ctx, nir_intrinsic_instr* instr)
+{
+   static const struct {
+      aco_opcode opcode;
+      uint8_t w32_d, w32_a, w32_b;
+      uint8_t w64_d, w64_a, w64_b;
+      bool is_int;
+   } swmmac_table[11] = {
+      {aco_opcode::v_swmmac_f32_16x16x32_f16, 8, 4, 8, 4, 2, 4, false},
+      {aco_opcode::v_swmmac_f32_16x16x32_bf16, 8, 4, 8, 4, 2, 4, false},
+      {aco_opcode::v_swmmac_f16_16x16x32_f16, 4, 4, 8, 2, 2, 4, false},
+      {aco_opcode::v_swmmac_bf16_16x16x32_bf16, 4, 4, 8, 2, 2, 4, false},
+      {aco_opcode::v_swmmac_i32_16x16x32_iu8, 8, 2, 4, 4, 1, 2, true},
+      {aco_opcode::v_swmmac_i32_16x16x32_iu4, 8, 1, 2, 4, 1, 1, true},
+      {aco_opcode::v_swmmac_i32_16x16x64_iu4, 8, 2, 4, 4, 1, 2, true},
+      {aco_opcode::v_swmmac_f32_16x16x32_fp8_fp8, 8, 2, 4, 4, 1, 2, false},
+      {aco_opcode::v_swmmac_f32_16x16x32_fp8_bf8, 8, 2, 4, 4, 1, 2, false},
+      {aco_opcode::v_swmmac_f32_16x16x32_bf8_fp8, 8, 2, 4, 4, 1, 2, false},
+      {aco_opcode::v_swmmac_f32_16x16x32_bf8_bf8, 8, 2, 4, 4, 1, 2, false},
+   };
+
+   assert(ctx->program->gfx_level >= GFX11_7 && "swmmac_amd requires GFX11.7+");
+
+   const unsigned op = nir_intrinsic_base(instr);
+   const unsigned flags = nir_intrinsic_flags(instr);
+   if (op >= ARRAY_SIZE(swmmac_table))
+      UNREACHABLE("visit_swmmac: invalid swmmac_amd opcode");
+
+   const auto& spec = swmmac_table[op];
+   const bool w32 = ctx->program->wave_size == 32;
+   assert(instr->def.num_components == (w32 ? spec.w32_d : spec.w64_d));
+   assert(instr->src[0].ssa->num_components == (w32 ? spec.w32_a : spec.w64_a));
+   assert(instr->src[1].ssa->num_components == (w32 ? spec.w32_b : spec.w64_b));
+   assert(instr->src[2].ssa->num_components == 1);
+   assert(instr->src[3].ssa->num_components == instr->def.num_components);
+
+   const bool index_key = (flags & 0x1u) != 0;
+   assert(!(spec.opcode == aco_opcode::v_swmmac_i32_16x16x64_iu4 && w32 && index_key));
+
+   bitarray8 neg_lo = 0;
+   bool clamp = false;
+   if (spec.is_int) {
+      neg_lo[0] = (flags & 0x2u) != 0;
+      neg_lo[1] = (flags & 0x4u) != 0;
+      clamp = (flags & 0x8u) != 0;
+   }
+
+   Builder bld(ctx->program, ctx->block);
+   Temp dst = get_ssa_temp(ctx, &instr->def);
+   Temp a = as_vgpr(ctx, get_ssa_temp(ctx, instr->src[0].ssa));
+   Temp b = as_vgpr(ctx, get_ssa_temp(ctx, instr->src[1].ssa));
+   Temp idx = as_vgpr(ctx, get_ssa_temp(ctx, instr->src[2].ssa));
+   Temp c = as_vgpr(ctx, get_ssa_temp(ctx, instr->src[3].ssa));
+
+   bld.swmmac(spec.opcode, Definition(dst), a, b, idx, c, index_key, neg_lo, 0, clamp);
+   emit_split_vector(ctx, dst, instr->def.num_components);
+}
+
+void
 pops_await_overlapped_waves(isel_context* ctx)
 {
    ctx->program->has_pops_overlapped_waves_wait = true;
@@ -5096,6 +5155,7 @@ visit_intrinsic(isel_context* ctx, nir_intrinsic_instr* instr)
       break;
    }
    case nir_intrinsic_cmat_muladd_amd: visit_cmat_muladd(ctx, instr); break;
+   case nir_intrinsic_swmmac_amd: visit_swmmac(ctx, instr); break;
    case nir_intrinsic_nop_amd: bld.sopp(aco_opcode::s_nop, nir_intrinsic_base(instr)); break;
    case nir_intrinsic_sleep_amd: bld.sopp(aco_opcode::s_sleep, nir_intrinsic_base(instr)); break;
    case nir_intrinsic_unit_test_output:
