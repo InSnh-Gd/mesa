@@ -22,6 +22,7 @@
 
 #include "drm-uapi/drm.h"
 #include "ac_darwin_drm.h"
+#include "ac_darwin_umq.h"
 #include "rdna4_native_abi.h"
 #include "util/u_sync_provider.h"
 
@@ -69,6 +70,8 @@ seq_ring(uint64_t seq)
 {
    if (seq == RDNA4N_SEQ_LAST)
       return ACD_RING_GFX;
+   if (seq & ACD_SEQ_RING_UMQ)
+      return (seq & RDNA4N_SEQ_RING_COMPUTE) ? ACD_RING_UMQ_COMPUTE : ACD_RING_UMQ_GFX;
    if (seq & RDNA4N_SEQ_RING_VCN)
       return ACD_RING_VCN;
    return (seq & RDNA4N_SEQ_RING_COMPUTE) ? ACD_RING_COMPUTE : ACD_RING_GFX;
@@ -77,7 +80,7 @@ seq_ring(uint64_t seq)
 static inline uint64_t
 seq_raw(uint64_t seq)
 {
-   return seq & ~(RDNA4N_SEQ_RING_COMPUTE | RDNA4N_SEQ_RING_VCN);
+   return seq & ~(RDNA4N_SEQ_RING_COMPUTE | RDNA4N_SEQ_RING_VCN | ACD_SEQ_RING_UMQ);
 }
 
 static uint32_t

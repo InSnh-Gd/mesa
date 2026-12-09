@@ -1,0 +1,535 @@
+/*
+ * SPDX-License-Identifier: MIT
+ *
+ * Host unit tests for GRNT ABI 2.1 layout/gating and default-ON GARNET_UMQ
+ * (kill-switch, executable BO mappings, BAR2 Page 0 refusal, GFX12 PM4 ring
+ * emission, doorbell kick, wait/syncobj integration, fallback, and teardown).
+ *
+ * Build and run:
+ *   clang -std=gnu11 -Wall -Wextra -Werror -Wno-unused-parameter \
+ *     -DUTIL_ARCH_LITTLE_ENDIAN=1 -DUTIL_ARCH_BIG_ENDIAN=0 -DDETECT_OS_POSIX=1 \
+ *     -I include -I include/darwin -I src -I src/amd -I src/amd/common/darwin \
+ *     src/amd/common/darwin/test/acd_umq_test.c \
+ *     src/amd/common/darwin/ac_darwin_drm.c \
+ *     src/amd/common/darwin/ac_darwin_kext.c \
+ *     src/amd/common/darwin/ac_darwin_mock.c \
+ *     src/amd/common/darwin/ac_darwin_sync.c \
+ *     src/amd/common/darwin/ac_darwin_umq.c \
+ *     src/amd/common/darwin/amdgpu_vamgr.c \
+ *     src/amd/common/amdgpu_devices.c \
+ *     -lpthread -o acd_umq_test && ./acd_umq_test
+ */
+#include "ac_darwin_drm.h"
+#include "ac_darwin_kext.h"
+#include "ac_darwin_umq.h"
+#include "util/u_sync_provider.h"
+
+#include <errno.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+
+int acd_kext_open_iokit(struct acd_kext **out) { (void)out; return -ENODEV; }
+
+static int failures, checks;
+#define CHECK(c)                                                                                   \
+   do {                                                                                            \
+      checks++;                                                                                    \
+      if (!(c)) {                                                                                  \
+         failures++;                                                                               \
+         printf("FAIL %s:%d: %s\n", __FILE__, __LINE__, #c);                                       \
+      }                                                                                            \
+   } while (0)
+
+/* ---- 1. GRNT ABI 2.1 layout and (major > 1 || minor >= N) gating ---- */
+static void
+test_abi_2_1_layout_and_gating(void)
+{
+   CHECK(RDNA4N_ABI_VERSION == 2u);
+   CHECK(RDNA4N_ABI_MINOR == 1u);
+   CHECK(RDNA4N_MAX_BOS == 16384u);
+   CHECK(RDNA4N_IMPORT_MAX_BO == (256ull << 20));
+   CHECK(sizeof(struct rdna4n_info) == 224u);
+   CHECK(sizeof(struct rdna4n_umq_create_in) == 56u);
+   CHECK(sizeof(struct rdna4n_umq_create_out) == 32u);
+   CHECK(RDNA4N_SEL_UMQ_CREATE == 55 && ACD_SEL_UMQ_CREATE == 55);
+   CHECK(RDNA4N_SEL_UMQ_DESTROY == 56 && ACD_SEL_UMQ_DESTROY == 56);
+   CHECK(RDNA4N_SEL_TRACE_CTRL == 57 && RDNA4N_SEL_TRACE_READ == 58);
+   CHECK(RDNA4N_CAP_MES_UMQ == (1u << 21));
+   CHECK(RDNA4N_MEM_SEQNO_RO_PAGE == 0x80000001u);
+   CHECK(RDNA4N_MEM_BAR2_DOORBELL_DENY == 0x80000002u);
+   CHECK(RDNA4N_MEM_UMQ_DOORBELL_PAGE == 0x80000003u);
+
+   /* Version comparison must not regress when major bumps to 2 and minor resets to 0/1. */
+   CHECK(!acd_abi_at_least(1, 8, 1, ACD_ABI_MINOR_IMPORT_HOST));
+   CHECK(acd_abi_at_least(1, 9, 1, ACD_ABI_MINOR_IMPORT_HOST));
+   CHECK(acd_abi_at_least(2, 0, 1, ACD_ABI_MINOR_IMPORT_HOST));
+   CHECK(acd_abi_at_least(2, 1, 1, ACD_ABI_MINOR_IMPORT_HOST));
+   CHECK(acd_abi_at_least(2, 0, 1, ACD_ABI_MINOR_SCANX));
+   CHECK(acd_abi_at_least(2, 1, 1, ACD_ABI_MINOR_SCANX));
+   CHECK(acd_abi_at_least(2, 1, 1, ACD_ABI_MINOR_WEBKIT_SAFE_APP));
+   CHECK(acd_abi_at_least(2, 1, 1, 15));
+   CHECK(acd_abi_at_least(2, 1, 1, ACD_ABI_MINOR_TIMESTAMP));
+   CHECK(!acd_abi_at_least(2, 0, 2, 1));
+   CHECK(acd_abi_at_least(2, 1, 2, 1));
+
+   /* WebKit APP selector aliasing must stay enabled on ABI 2.0 and 2.1. */
+   CHECK(acd_kext_select_app_selector(ACD_SEL_BO_CREATE, true, 1, 13) == ACD_SEL_BO_CREATE);
+   CHECK(acd_kext_select_app_selector(ACD_SEL_BO_CREATE, true, 1, 14) == ACD_SEL_BO_CREATE_APP);
+   CHECK(acd_kext_select_app_selector(ACD_SEL_BO_CREATE, true, 2, 0) == ACD_SEL_BO_CREATE_APP);
+   CHECK(acd_kext_select_app_selector(ACD_SEL_BO_CREATE, true, 2, 1) == ACD_SEL_BO_CREATE_APP);
+   CHECK(acd_kext_select_app_selector(ACD_SEL_BO_IMPORT_HOST, true, 2, 1) == ACD_SEL_BO_IMPORT_HOST_APP);
+   CHECK(acd_kext_select_app_selector(RDNA4N_SEL_BUFFER_COPY, true, 2, 1) == ACD_SEL_BUFFER_COPY_APP);
+   CHECK(acd_kext_select_app_selector(ACD_SEL_BO_CREATE, false, 2, 1) == ACD_SEL_BO_CREATE);
+}
+
+/* ---- 2. Default-ON policy & GARNET_NO_UMQ=1 / GARNET_UMQ=0 kill-switch ---- */
+static void
+test_umq_env_policy(void)
+{
+   unsetenv("GARNET_NO_UMQ");
+   unsetenv("GARNET_UMQ");
+   CHECK(acd_umq_env_enabled());
+   CHECK(acd_umq_should_enable(RDNA4N_CAP_MES_UMQ));
+   CHECK(!acd_umq_should_enable(0u));
+
+   setenv("GARNET_NO_UMQ", "1", 1);
+   CHECK(!acd_umq_env_enabled());
+   CHECK(!acd_umq_should_enable(RDNA4N_CAP_MES_UMQ));
+   unsetenv("GARNET_NO_UMQ");
+
+   setenv("GARNET_UMQ", "0", 1);
+   CHECK(!acd_umq_env_enabled());
+   CHECK(!acd_umq_should_enable(RDNA4N_CAP_MES_UMQ));
+
+   setenv("GARNET_UMQ", "1", 1);
+   CHECK(acd_umq_env_enabled());
+   CHECK(acd_umq_should_enable(RDNA4N_CAP_MES_UMQ));
+   unsetenv("GARNET_UMQ");
+}
+
+/* ---- 3. Pure GFX12 PM4 packet builder & 8-dword RPTR_BLOCK alignment ---- */
+static void
+test_umq_pm4_builder(void)
+{
+   uint32_t pkt[64];
+   struct rdna4n_cs_ib ib = {
+      .va_start = 0x100000ull,
+      .ib_bytes = 64u,
+      .ip_type = AMDGPU_HW_IP_GFX,
+   };
+
+   /* 1 IB (4 dw) + 1 RELEASE_MEM (8 dw) = 12 dw -> padded to 16 dw (multiple of 8). */
+   uint32_t n = acd_umq_build_submit_dwords(pkt, 64, RDNA4N_UMQ_TYPE_GFX, &ib, 1,
+                                            false, 0, 0, 0x200080ull, 42ull);
+   CHECK(n == 16u && (n % ACD_UMQ_RPTR_BLOCK_DWORDS) == 0u);
+   CHECK(pkt[0] == ACD_PM4_INDIRECT_BUFFER);
+   CHECK(pkt[1] == 0x100000u && pkt[2] == 0u);
+   CHECK(pkt[3] == 16u); /* GFX: no VALID bit */
+   CHECK(pkt[4] == ACD_PM4_RELEASE_MEM && pkt[5] == ACD_PM4_RM_DW1 && pkt[6] == ACD_PM4_RM_DW2_64);
+   CHECK(pkt[7] == 0x200080u && pkt[8] == 0u && pkt[9] == 42u && pkt[10] == 0u && pkt[11] == 0u);
+   CHECK(pkt[12] == ACD_PM4_NOP1 && pkt[13] == ACD_PM4_NOP1 &&
+         pkt[14] == ACD_PM4_NOP1 && pkt[15] == ACD_PM4_NOP1);
+
+   /* Compute IB sets ACD_PM4_IB_VALID and emits optional user fence before seq fence. */
+   ib.ip_type = AMDGPU_HW_IP_COMPUTE;
+   n = acd_umq_build_submit_dwords(pkt, 64, RDNA4N_UMQ_TYPE_COMPUTE, &ib, 1,
+                                   true, 0x300000ull, 0x55aaull, 0x200080ull, 7ull);
+   CHECK(n == 24u && (n % ACD_UMQ_RPTR_BLOCK_DWORDS) == 0u);
+   CHECK(pkt[3] == (ACD_PM4_IB_VALID | 16u));
+   CHECK(pkt[4] == ACD_PM4_RELEASE_MEM && pkt[7] == 0x300000u && pkt[9] == 0x55aau);
+   CHECK(pkt[12] == ACD_PM4_RELEASE_MEM && pkt[15] == 0x200080u && pkt[17] == 7u);
+   CHECK(pkt[20] == ACD_PM4_NOP1 && pkt[23] == ACD_PM4_NOP1);
+}
+
+/* ---- 4. Fake transport testing executable BO flags, BAR2 Page 0 refusal, ring & doorbell ---- */
+struct umq_fake_bo {
+   bool used;
+   uint8_t *mem;
+   uint64_t size;
+   uint64_t va;
+   uint32_t vm_flags;
+};
+
+struct umq_fake {
+   struct umq_fake_bo bos[32];
+   uint32_t next_bo;
+   uint32_t create_calls;
+   uint32_t destroy_calls;
+   uint32_t map_db_calls;
+   uint32_t unmap_db_calls;
+   uint32_t reply_page_idx;
+   uint32_t reply_map_handle;
+   int create_kr;
+   uint8_t doorbell_page[4096];
+   uint32_t last_create_type;
+   struct rdna4n_umq_create_in last_create_in;
+   uint64_t now;
+};
+
+static int
+uf_call(void *ctx, uint32_t sel, const uint64_t *sin, uint32_t nsin, const void *stin, size_t stinsz,
+        uint64_t *sout, uint32_t *nsout, void *stout, size_t *stoutsz)
+{
+   struct umq_fake *f = ctx;
+   (void)nsin;
+   (void)stinsz;
+   switch (sel) {
+   case ACD_SEL_BO_CREATE: {
+      const struct rdna4n_gem_create_in *in = stin;
+      uint32_t h = ++f->next_bo;
+      if (h >= 32)
+         return (int)ACD_KR_NO_RESOURCES;
+      f->bos[h].used = true;
+      f->bos[h].size = (in->bo_size + 4095ull) & ~4095ull;
+      f->bos[h].mem = calloc(1, f->bos[h].size);
+      sout[0] = h;
+      sout[1] = f->bos[h].size;
+      sout[2] = RDNA4N_GEM_DOMAIN_GTT;
+      sout[3] = RDNA4N_PLACED_ZEROED;
+      *nsout = 4;
+      return (int)ACD_KR_SUCCESS;
+   }
+   case ACD_SEL_BO_FREE: {
+      uint32_t h = (uint32_t)sin[0];
+      if (h == 0 || h >= 32 || !f->bos[h].used)
+         return (int)ACD_KR_NOT_FOUND;
+      free(f->bos[h].mem);
+      memset(&f->bos[h], 0, sizeof(f->bos[h]));
+      return (int)ACD_KR_SUCCESS;
+   }
+   case ACD_SEL_GEM_VA: {
+      const struct rdna4n_gem_va *v = stin;
+      if (v->handle == 0 || v->handle >= 32 || !f->bos[v->handle].used)
+         return (int)ACD_KR_NOT_FOUND;
+      if (v->operation == RDNA4N_VA_OP_MAP) {
+         f->bos[v->handle].va = v->va_address;
+         f->bos[v->handle].vm_flags = v->flags;
+      } else if (v->operation == RDNA4N_VA_OP_UNMAP) {
+         f->bos[v->handle].va = 0;
+         f->bos[v->handle].vm_flags = 0;
+      }
+      return (int)ACD_KR_SUCCESS;
+   }
+   case ACD_SEL_UMQ_CREATE: {
+      f->create_calls++;
+      if (f->create_kr)
+         return f->create_kr;
+      const struct rdna4n_umq_create_in *in = stin;
+      f->last_create_in = *in;
+      f->last_create_type = in->queue_type;
+      uint32_t pidx = f->reply_page_idx;
+      uint32_t in_page = (in->queue_type == RDNA4N_UMQ_TYPE_GFX) ? 0x480u : 0x040u;
+      struct rdna4n_umq_create_out out = {
+         .queue_id = f->create_calls,
+         .status = 0,
+         .doorbell_page_index = pidx,
+         .doorbell_dword_offset = pidx * 1024u + (in_page >> 2),
+         .doorbell_bar2_byte_offset = (uint64_t)pidx * 4096ull,
+         .doorbell_in_page_offset = in_page,
+         .map_handle = f->reply_map_handle,
+      };
+      memcpy(stout, &out, sizeof(out));
+      *stoutsz = sizeof(out);
+      return (int)ACD_KR_SUCCESS;
+   }
+   case ACD_SEL_UMQ_DESTROY:
+      f->destroy_calls++;
+      return (int)ACD_KR_SUCCESS;
+   default:
+      return (int)ACD_KR_BAD_ARGUMENT;
+   }
+}
+
+static int
+uf_map(void *ctx, uint32_t handle, bool write_combine, void **addr, size_t *size)
+{
+   struct umq_fake *f = ctx;
+   (void)write_combine;
+   if (handle == RDNA4N_MEM_BAR2_DOORBELL_DENY)
+      return (int)ACD_KR_NOT_PERMITTED;
+   if (handle == RDNA4N_MEM_UMQ_DOORBELL_PAGE) {
+      f->map_db_calls++;
+      *addr = f->doorbell_page;
+      *size = sizeof(f->doorbell_page);
+      return (int)ACD_KR_SUCCESS;
+   }
+   if (handle == 0 || handle >= 32 || !f->bos[handle].used)
+      return (int)ACD_KR_NOT_FOUND;
+   *addr = f->bos[handle].mem;
+   *size = f->bos[handle].size;
+   return (int)ACD_KR_SUCCESS;
+}
+
+static int
+uf_unmap(void *ctx, uint32_t handle, void *addr)
+{
+   struct umq_fake *f = ctx;
+   (void)addr;
+   if (handle == RDNA4N_MEM_UMQ_DOORBELL_PAGE)
+      f->unmap_db_calls++;
+   return (int)ACD_KR_SUCCESS;
+}
+
+static uint64_t
+uf_now(void *ctx)
+{
+   struct umq_fake *f = ctx;
+   f->now += 1000000ull;
+   return f->now;
+}
+
+static void
+test_umq_lifecycle_ring_doorbell_and_exec_pte(void)
+{
+   unsetenv("GARNET_NO_UMQ");
+   unsetenv("GARNET_UMQ");
+
+   struct umq_fake f;
+   memset(&f, 0, sizeof(f));
+   f.reply_page_idx = 1u;
+   f.reply_map_handle = RDNA4N_MEM_UMQ_DOORBELL_PAGE;
+
+   struct acd_kext_ops ops = {.call = uf_call, .map = uf_map, .unmap = uf_unmap, .now_ns = uf_now};
+   struct acd_kext *k = acd_kext_create(&ops, &f);
+   struct amdgpu_va_manager *va_mgr = amdgpu_va_manager_alloc();
+   amdgpu_va_manager_init2(va_mgr, 0x100000ull, 0x7ffffffff000ull, 0, 0, 4096u, 0);
+
+   /* BAR2 Page 0 deny handle is always refused fail-closed before transport. */
+   void *bad_addr = NULL;
+   size_t bad_sz = 0;
+   CHECK(acd_kext_bo_map(k, RDNA4N_MEM_BAR2_DOORBELL_DENY, false, &bad_addr, &bad_sz) == -EACCES);
+
+   /* Kernel returning doorbell_page_index == 0 MUST be rejected fail-closed and destroyed! */
+   f.reply_page_idx = 0u;
+   struct rdna4n_umq_create_in bad_in = {
+      .abi = RDNA4N_ABI_VERSION,
+      .queue_type = RDNA4N_UMQ_TYPE_GFX,
+      .ring_size_bytes = ACD_UMQ_RING_BYTES,
+      .ring_gpu_va = 0x100000ull,
+      .rptr_gpu_va = 0x200000ull,
+      .wptr_gpu_va = 0x200040ull,
+   };
+   struct rdna4n_umq_create_out bad_out = {0};
+   CHECK(acd_kext_umq_create(k, &bad_in, &bad_out) == -EIO);
+   CHECK(f.destroy_calls == 1u); /* leaked queue destroyed immediately */
+
+   /* Valid exclusive BAR2 Page 1 creation + GFX & Compute ring submission. */
+   f.reply_page_idx = 2u;
+   f.create_calls = 0;
+   f.destroy_calls = 0;
+
+   struct acd_umq_mgr mgr;
+   acd_umq_mgr_init(&mgr, k, va_mgr, RDNA4N_CAP_MES_UMQ);
+   CHECK(mgr.enabled);
+
+   struct rdna4n_cs_ib gfx_ib = {.va_start = 0x400000ull, .ib_bytes = 128u, .ip_type = AMDGPU_HW_IP_GFX};
+   uint64_t gseq = 0;
+   CHECK(acd_umq_submit(&mgr, RDNA4N_UMQ_TYPE_GFX, &gfx_ib, 1, false, 0, &gseq) == 0);
+   CHECK((gseq & ACD_SEQ_RING_UMQ) != 0 && !(gseq & RDNA4N_SEQ_RING_COMPUTE) && (gseq & 0xffffu) == 1u);
+   CHECK(f.create_calls == 1u && f.map_db_calls == 1u);
+   CHECK(f.last_create_in.eop_gpu_va == 0ull);
+
+   /* Verify GFX12 UTCL2 execute-permission invariant on ring & ctrl BOs! */
+   const uint32_t gfx_ring_h = mgr.q[RDNA4N_UMQ_TYPE_GFX].ring_bo.handle;
+   const uint32_t gfx_ctrl_h = mgr.q[RDNA4N_UMQ_TYPE_GFX].ctrl_bo.handle;
+   CHECK((f.bos[gfx_ring_h].vm_flags & AMDGPU_VM_PAGE_EXECUTABLE) != 0);
+   CHECK((f.bos[gfx_ctrl_h].vm_flags & AMDGPU_VM_PAGE_EXECUTABLE) != 0);
+
+   /* Verify ring PM4 words, monotonic wptr, and BAR2 doorbell write at 0x480! */
+   CHECK(mgr.q[RDNA4N_UMQ_TYPE_GFX].ring_cpu[0] == ACD_PM4_INDIRECT_BUFFER);
+   CHECK(mgr.q[RDNA4N_UMQ_TYPE_GFX].ring_cpu[1] == 0x400000u);
+   CHECK(mgr.q[RDNA4N_UMQ_TYPE_GFX].ring_cpu[3] == 32u);
+   CHECK(mgr.q[RDNA4N_UMQ_TYPE_GFX].ring_cpu[4] == ACD_PM4_RELEASE_MEM);
+   CHECK(*mgr.q[RDNA4N_UMQ_TYPE_GFX].wptr_cpu == 16ull);
+   uint64_t db_val = 0;
+   memcpy(&db_val, f.doorbell_page + 0x480u, sizeof(db_val));
+   CHECK(db_val == 16ull);
+
+   /* Wait sees busy=true before fence updates, then busy=false once GPU writes fence! */
+   bool busy = false;
+   uint64_t retired = 0;
+   CHECK(acd_umq_wait_seq(&mgr, gseq, 0, &busy, &retired) == 0 && busy == true);
+   *mgr.q[RDNA4N_UMQ_TYPE_GFX].fence_cpu = 1ull;
+   *mgr.q[RDNA4N_UMQ_TYPE_GFX].rptr_cpu = 16u;
+   CHECK(acd_umq_wait_seq(&mgr, gseq, 0, &busy, &retired) == 0 && busy == false && retired == gseq);
+
+   /* Compute UMQ allocates executable EOP BO and reuses the already-mapped BAR2 doorbell page. */
+   struct rdna4n_cs_ib comp_ib = {.va_start = 0x500000ull, .ib_bytes = 64u, .ip_type = AMDGPU_HW_IP_COMPUTE};
+   uint64_t cseq = 0;
+   CHECK(acd_umq_submit(&mgr, RDNA4N_UMQ_TYPE_COMPUTE, &comp_ib, 1, false, 0, &cseq) == 0);
+   CHECK((cseq & (ACD_SEQ_RING_UMQ | RDNA4N_SEQ_RING_COMPUTE)) == (ACD_SEQ_RING_UMQ | RDNA4N_SEQ_RING_COMPUTE));
+   CHECK(f.create_calls == 2u && f.map_db_calls == 1u);
+   CHECK(f.last_create_in.eop_gpu_va != 0ull);
+   const uint32_t comp_eop_h = mgr.q[RDNA4N_UMQ_TYPE_COMPUTE].eop_bo.handle;
+   CHECK((f.bos[comp_eop_h].vm_flags & AMDGPU_VM_PAGE_EXECUTABLE) != 0);
+   CHECK(mgr.q[RDNA4N_UMQ_TYPE_COMPUTE].ring_cpu[3] == (ACD_PM4_IB_VALID | 16u));
+   memcpy(&db_val, f.doorbell_page + 0x040u, sizeof(db_val));
+   CHECK(db_val == 16ull);
+   *mgr.q[RDNA4N_UMQ_TYPE_COMPUTE].fence_cpu = 1ull;
+
+   /* Teardown unmaps doorbell, calls UMQ_DESTROY for both queues, and frees all 5 BOs. */
+   acd_umq_mgr_fini(&mgr);
+   CHECK(f.unmap_db_calls == 1u && f.destroy_calls == 2u);
+   for (uint32_t h = 1; h < 32; h++)
+      CHECK(!f.bos[h].used);
+
+   amdgpu_va_manager_deinit(va_mgr);
+   free(va_mgr);
+   acd_kext_destroy(k);
+}
+
+/* ---- 5. End-to-end DRM fallback on UMQ_CREATE NoResources & userptr on ABI 2.1 ---- */
+static void
+test_drm_abi21_userptr_and_umq_fallback(void)
+{
+   unsetenv("GARNET_NO_UMQ");
+   unsetenv("GARNET_UMQ");
+   CHECK(setenv("RADV_DARWIN_MOCK", "1", 1) == 0);
+   CHECK(setenv("RADV_DARWIN_MOCK_MAX_BOS", "4096", 1) == 0);
+   CHECK(setenv("RADV_DARWIN_MOCK_UMQ", "1", 1) == 0);
+   CHECK(setenv("RADV_DARWIN_MOCK_UMQ_FAIL", "1", 1) == 0);
+
+   uint32_t maj = 0, min = 0;
+   acd_device_handle dev = NULL;
+   CHECK(acd_device_initialize(&maj, &min, &dev) == 0 && dev != NULL);
+   if (!dev)
+      return;
+
+   /* ABI 2.1 (minor=1 < 9) MUST still advertise userptr! */
+   CHECK(acd_device_has_userptr(dev));
+
+   /* Allocate context + executable IB BO and submit CS: UMQ_CREATE fails (NoResources),
+    * so acd_cmd_cs seamlessly falls back to RDNA4N_SEL_SUBMIT and returns a kernel seqno! */
+   union drm_amdgpu_ctx ctx = {0};
+   ctx.in.op = AMDGPU_CTX_OP_ALLOC_CTX;
+   CHECK(acd_ioctl(dev, DRM_AMDGPU_CTX, &ctx, sizeof(ctx)) == 0 && ctx.out.alloc.ctx_id == 1u);
+
+   struct amdgpu_bo_alloc_request req = {
+      .alloc_size = 4096,
+      .phys_alignment = 4096,
+      .preferred_heap = AMDGPU_GEM_DOMAIN_GTT,
+      .flags = 0,
+   };
+   amdgpu_bo_handle ib_bo = NULL;
+   CHECK(acd_bo_alloc(dev, &req, &ib_bo) == 0 && ib_bo != NULL);
+   uint32_t ib_h = 0;
+   CHECK(acd_bo_export(dev, ib_bo, amdgpu_bo_handle_type_kms, &ib_h) == 0);
+
+   uint64_t ib_va = 0;
+   amdgpu_va_handle ib_vah = NULL;
+   CHECK(acd_va_range_alloc(dev, amdgpu_gpu_va_range_general, 4096, 4096, 0, &ib_va, &ib_vah, 0) == 0);
+   struct drm_amdgpu_gem_va va = {
+      .handle = ib_h,
+      .operation = AMDGPU_VA_OP_MAP,
+      .flags = AMDGPU_VM_PAGE_READABLE | AMDGPU_VM_PAGE_WRITEABLE | AMDGPU_VM_PAGE_EXECUTABLE,
+      .va_address = ib_va,
+      .offset_in_bo = 0,
+      .map_size = 4096,
+   };
+   CHECK(acd_ioctl(dev, DRM_AMDGPU_GEM_VA, &va, sizeof(va)) == 0);
+
+   struct drm_amdgpu_cs_chunk_ib ib_chunk_data = {
+      .va_start = ib_va,
+      .ib_bytes = 64,
+      .ip_type = AMDGPU_HW_IP_GFX,
+   };
+   struct drm_amdgpu_cs_chunk chunk = {
+      .chunk_id = AMDGPU_CHUNK_ID_IB,
+      .length_dw = sizeof(ib_chunk_data) / 4,
+      .chunk_data = (uintptr_t)&ib_chunk_data,
+   };
+   uint64_t chunks[1] = {(uintptr_t)&chunk};
+   union drm_amdgpu_cs cs = {0};
+   cs.in.ctx_id = ctx.out.alloc.ctx_id;
+   cs.in.num_chunks = 1;
+   cs.in.chunks = (uintptr_t)chunks;
+
+   CHECK(acd_ioctl(dev, DRM_AMDGPU_CS, &cs, sizeof(cs)) == 0);
+   CHECK(cs.out.handle == 1ull && !(cs.out.handle & ACD_SEQ_RING_UMQ)); /* fell back to kernel ring! */
+
+   union drm_amdgpu_wait_cs wcs = {0};
+   wcs.in.handle = cs.out.handle;
+   wcs.in.timeout = ACD_TIMEOUT_INFINITE;
+   CHECK(acd_ioctl(dev, DRM_AMDGPU_WAIT_CS, &wcs, sizeof(wcs)) == 0 && wcs.out.status == 0);
+
+   ctx.in.op = AMDGPU_CTX_OP_FREE_CTX;
+   ctx.in.ctx_id = 1u;
+   CHECK(acd_ioctl(dev, DRM_AMDGPU_CTX, &ctx, sizeof(ctx)) == 0);
+
+   CHECK(acd_bo_free(dev, ib_bo) == 0);
+   CHECK(amdgpu_va_range_free(ib_vah) == 0);
+
+   struct util_sync_provider *sync = acd_device_get_sync_provider(dev);
+   if (sync)
+      sync->finalize(sync);
+   acd_device_deinitialize(dev);
+   unsetenv("RADV_DARWIN_MOCK_UMQ");
+   unsetenv("RADV_DARWIN_MOCK_UMQ_FAIL");
+}
+
+/* ---- 6. Syncobj cross-ring ordering between UMQ GFX and UMQ Compute ---- */
+struct sync_umq_prog {
+   uint64_t complete[ACD_NUM_RINGS];
+   uint64_t last_seq;
+};
+
+static int
+sync_umq_wait(void *ctx, uint64_t seq, uint64_t rel_ns, bool *busy, uint64_t *retired)
+{
+   struct sync_umq_prog *p = ctx;
+   (void)rel_ns;
+   p->last_seq = seq;
+   uint32_t ring = (seq & ACD_SEQ_RING_UMQ)
+                      ? ((seq & RDNA4N_SEQ_RING_COMPUTE) ? ACD_RING_UMQ_COMPUTE : ACD_RING_UMQ_GFX)
+                      : ((seq & RDNA4N_SEQ_RING_COMPUTE) ? ACD_RING_COMPUTE : ACD_RING_GFX);
+   uint64_t tags = seq & (ACD_SEQ_RING_UMQ | RDNA4N_SEQ_RING_COMPUTE | RDNA4N_SEQ_RING_VCN);
+   *busy = (seq & ~tags) > p->complete[ring];
+   *retired = tags | p->complete[ring];
+   return 0;
+}
+
+static void
+test_umq_syncobj_cross_ring(void)
+{
+   struct sync_umq_prog prog = {0};
+   struct acd_sync_backend be = {.wait_seq = sync_umq_wait, .ctx = &prog};
+   struct util_sync_provider *sync = acd_sync_provider_create(&be);
+   CHECK(sync != NULL);
+   uint32_t h = 0;
+   CHECK(sync->create(sync, 0, &h) == 0);
+
+   const uint64_t ugfx_seq = ACD_SEQ_RING_UMQ | 3ull;
+   CHECK(acd_sync_cs_attach(sync, h, 0, ugfx_seq) == 0);
+
+   /* Same UMQ GFX ring: hardware FIFO -> zero CPU wait! */
+   CHECK(acd_sync_cs_wait_ready(sync, 1u << ACD_RING_UMQ_GFX, h, 0, 0) == 0);
+   CHECK(prog.last_seq == 0);
+
+   /* Cross-ring (UMQ Compute waiting on UMQ GFX): must wait on UMQ GFX seqno! */
+   CHECK(acd_sync_cs_wait_ready(sync, 1u << ACD_RING_UMQ_COMPUTE, h, 0, 0) == -ETIME);
+   CHECK(prog.last_seq == ugfx_seq);
+
+   /* Kernel GFX waiting on UMQ GFX: also cross-ring! */
+   prog.last_seq = 0;
+   CHECK(acd_sync_cs_wait_ready(sync, 1u << ACD_RING_GFX, h, 0, 0) == -ETIME);
+   CHECK(prog.last_seq == ugfx_seq);
+
+   /* Once UMQ GFX retires 3, cross-ring wait passes. */
+   prog.complete[ACD_RING_UMQ_GFX] = 3;
+   CHECK(acd_sync_cs_wait_ready(sync, 1u << ACD_RING_UMQ_COMPUTE, h, 0, 0) == 0);
+   sync->finalize(sync);
+}
+
+int
+main(void)
+{
+   test_abi_2_1_layout_and_gating();
+   test_umq_env_policy();
+   test_umq_pm4_builder();
+   test_umq_lifecycle_ring_doorbell_and_exec_pte();
+   test_drm_abi21_userptr_and_umq_fallback();
+   test_umq_syncobj_cross_ring();
+   printf("acd_umq_test: %d checks, %d failures\n", checks, failures);
+   return failures != 0;
+}

@@ -45,6 +45,7 @@ struct fake {
    int first_refuse;
    uint32_t info_flags;
    uint32_t chip_words;
+   uint32_t abi_major;
    uint32_t abi_minor;
    bool short_video_info;
    bool has_max_bos;
@@ -93,7 +94,8 @@ fake_call(void *ctx, uint32_t sel, const uint64_t *sin, uint32_t nsin, const voi
       *nsout = 3;
       break;
    case ACD_SEL_HELLO:
-      sout[0] = 1u | (f->abi_minor << 16); sout[1] = 601; sout[2] = 64; sout[3] = 8;
+      sout[0] = (f->abi_major ? f->abi_major : RDNA4N_ABI_VERSION) | (f->abi_minor << 16);
+      sout[1] = 601; sout[2] = 64; sout[3] = 8;
       *nsout = 4;
       break;
    case ACD_SEL_QUERY_INFO: {
@@ -330,7 +332,7 @@ test_split(void)
       const struct rdna4n_cs_in *h = (const struct rdna4n_cs_in *)f.calls[i].stin;
       CHECK(f.calls[i].sel == ACD_SEL_SUBMIT && f.calls[i].nsin == 0);
       CHECK(f.calls[i].stinsz == 32 + 32 * want[i]);
-      CHECK(h->abi == 1 && h->ctx_id == 6 && h->num_ibs == want[i] && h->reserved == 0);
+      CHECK(h->abi == RDNA4N_ABI_VERSION && h->ctx_id == 6 && h->num_ibs == want[i] && h->reserved == 0);
       CHECK((h->flags != 0) == (i == 2));
       if (i == 2)
          CHECK(h->flags == RDNA4N_CS_HAS_FENCE && h->fence_handle == 3 && h->fence_offset == 16);
@@ -395,8 +397,9 @@ test_misc(void)
    struct acd_kext *k = mk(&f);
 
    struct acd_hello h;
-   CHECK(acd_kext_hello(k, &h) == 0 && h.abi == 1 && h.build == 601 && h.max_ibs == 64 && h.vmid == 8);
-   CHECK(f.calls[0].sel == ACD_SEL_HELLO && f.calls[0].nsin == 2 && f.calls[0].sin[0] == 1 && f.calls[0].sin[1] == RDNA4N_HELLO_F_MINOR);
+   CHECK(acd_kext_hello(k, &h) == 0 && h.abi == RDNA4N_ABI_VERSION && h.build == 601 && h.max_ibs == 64 && h.vmid == 8);
+   CHECK(f.calls[0].sel == ACD_SEL_HELLO && f.calls[0].nsin == 2 && f.calls[0].sin[0] == RDNA4N_ABI_VERSION &&
+         f.calls[0].sin[1] == RDNA4N_HELLO_F_MINOR);
    CHECK(h.minor == 0); /* the fake answers the plain major */
    /* a v1.0 kernel refuses the flag (BadArgument): Hello retries with flags 0 and reports minor 0 */
    f.ncalls = 0; f.next_kr = 0;
@@ -466,7 +469,8 @@ test_scanx_call(void)
    uint64_t sin[3] = {2, 0x21, 0}, sout[4] = {0};
    uint32_t nout = 4;
    CHECK(ACD_SEL_SCANX_ACQUIRE == 22 && ACD_SEL_SCANX_REGISTER == 23 && ACD_SEL_SCANX_PRESENT == 24 && ACD_SEL_SCANX_STATUS == 25 && ACD_SEL_SCANX_RELEASE == 26);
-   CHECK(RDNA4N_SEL_SCANX_ACQUIRE == 22 && RDNA4N_SEL_SCANX_RELEASE == 26 && RDNA4N_ABI_MINOR >= ACD_ABI_MINOR_SCANX);
+   CHECK(RDNA4N_SEL_SCANX_ACQUIRE == 22 && RDNA4N_SEL_SCANX_RELEASE == 26 &&
+         acd_abi_at_least(RDNA4N_ABI_VERSION, RDNA4N_ABI_MINOR, 1u, ACD_ABI_MINOR_SCANX));
    CHECK(acd_kext_call(k, ACD_SEL_SCANX_PRESENT, sin, 3, NULL, 0, sout, &nout, NULL, NULL) == 0);
    CHECK(f.ncalls == 1 && f.calls[0].sel == 24 && f.calls[0].nsin == 3 && f.calls[0].sin[0] == 2 && f.calls[0].sin[1] == 0x21 && f.calls[0].stinsz == 0);
    struct rdna4n_scan_reg reg = {.handle = 9, .pitch_bytes = 10240, .height = 1440, .width = 2560, .format = RDNA4N_SCAN_FMT_ARGB8888};
@@ -499,7 +503,8 @@ test_import_host(void)
    struct acd_kext *k = mk(&f);
    struct acd_bo_imported out;
    char *host = (char *)(uintptr_t)0x100000000ull;
-   CHECK(RDNA4N_SEL_BO_IMPORT_HOST == 21 && ACD_SEL_BO_IMPORT_HOST == 21 && RDNA4N_ABI_MINOR >= ACD_ABI_MINOR_IMPORT_HOST);
+   CHECK(RDNA4N_SEL_BO_IMPORT_HOST == 21 && ACD_SEL_BO_IMPORT_HOST == 21 &&
+         acd_abi_at_least(RDNA4N_ABI_VERSION, RDNA4N_ABI_MINOR, 1u, ACD_ABI_MINOR_IMPORT_HOST));
    CHECK(acd_kext_bo_import_host(k, host, 0x8000, &out) == 0);
    CHECK(f.ncalls == 1 && f.calls[0].sel == 21 && f.calls[0].nsin == 4 && f.calls[0].stinsz == 0);
    CHECK(f.calls[0].sin[0] == 0x100000000ull && f.calls[0].sin[1] == 0x8000 && f.calls[0].sin[2] == 0 && f.calls[0].sin[3] == 0);
@@ -545,7 +550,7 @@ test_service_class(void)
 static void
 test_sparse_prt_va(void)
 {
-   CHECK(RDNA4N_ABI_MINOR >= ACD_ABI_MINOR_VM_PRT);
+   CHECK(acd_abi_at_least(RDNA4N_ABI_VERSION, RDNA4N_ABI_MINOR, 1u, ACD_ABI_MINOR_VM_PRT));
    CHECK(RDNA4N_CAP_VM_PRT == (1u << 4));
 
    /* Old kernel (flags without RDNA4N_CAP_VM_PRT): rejects CLEAR/REPLACE/PRT with -EOPNOTSUPP. */
@@ -622,14 +627,22 @@ test_vcn_abi(void)
    struct acd_kext *kext = mk(&fake);
    struct acd_hello hello;
    struct rdna4n_video_info video;
+   fake.abi_major = 1;
    fake.abi_minor = 14;
-   CHECK(acd_kext_hello(kext, &hello) == 0 && hello.minor == 14);
+   CHECK(acd_kext_hello(kext, &hello) == 0 && hello.abi == 1 && hello.minor == 14);
    CHECK(acd_kext_query_video(kext, &video) == -EOPNOTSUPP && fake.ncalls == 1);
 
+   fake.abi_major = 1;
    fake.abi_minor = 15;
-   CHECK(acd_kext_hello(kext, &hello) == 0 && hello.minor == 15);
+   CHECK(acd_kext_hello(kext, &hello) == 0 && hello.abi == 1 && hello.minor == 15);
    CHECK(acd_kext_query_video(kext, &video) == 0 && video.vcn_fw_version == 0x0910d021 &&
          video.vcn_codec_disable_mask == RDNA4N_VIDEO_DISABLE_VP9 && fake.calls[2].sel == 29);
+
+   /* ABI 2.1 (minor=1 < 15): major > 1 must still satisfy ABI >= 1.15 checks! */
+   fake.abi_major = 2;
+   fake.abi_minor = 1;
+   CHECK(acd_kext_hello(kext, &hello) == 0 && hello.abi == 2 && hello.minor == 1);
+   CHECK(acd_kext_query_video(kext, &video) == 0 && video.vcn_fw_version == 0x0910d021);
    fake.short_video_info = true;
    CHECK(acd_kext_query_video(kext, &video) == -EIO);
 
@@ -894,7 +907,7 @@ test_dynamic_max_bos(void)
 static void
 test_query_timestamp(void)
 {
-   CHECK(RDNA4N_ABI_MINOR >= ACD_ABI_MINOR_TIMESTAMP);
+   CHECK(acd_abi_at_least(RDNA4N_ABI_VERSION, RDNA4N_ABI_MINOR, 1u, ACD_ABI_MINOR_TIMESTAMP));
    CHECK(RDNA4N_SEL_QUERY_TIMESTAMP == 32 && ACD_SEL_QUERY_TIMESTAMP == 32);
    CHECK(RDNA4N_CAP_TIMESTAMP == (1u << 14));
 

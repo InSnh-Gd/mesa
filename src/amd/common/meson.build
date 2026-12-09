@@ -237,6 +237,8 @@ if with_amdgpu_darwin
     'darwin/ac_darwin_kext.h',
     'darwin/ac_darwin_mock.c',
     'darwin/ac_darwin_sync.c',
+    'darwin/ac_darwin_umq.c',
+    'darwin/ac_darwin_umq.h',
     'darwin/amdgpu_vamgr.c',
     'darwin/amdgpu_vamgr_internal.h',
     'darwin/libdrm_util_double_list.h',

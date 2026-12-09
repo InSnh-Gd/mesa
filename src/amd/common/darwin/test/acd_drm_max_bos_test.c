@@ -11,6 +11,7 @@
  *     src/amd/common/darwin/ac_darwin_kext.c \
  *     src/amd/common/darwin/ac_darwin_mock.c \
  *     src/amd/common/darwin/ac_darwin_sync.c \
+ *     src/amd/common/darwin/ac_darwin_umq.c \
  *     src/amd/common/darwin/amdgpu_vamgr.c \
  *     src/amd/common/amdgpu_devices.c \
  *     -lpthread -o acd_drm_max_bos_test && ./acd_drm_max_bos_test

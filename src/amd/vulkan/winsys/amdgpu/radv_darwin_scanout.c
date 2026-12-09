@@ -24,9 +24,8 @@ scan_kext(VkDevice _dev)
    VK_FROM_HANDLE(radv_device, device, _dev);
    if (!device)
       return NULL;
-   uint32_t minor = 0;
-   struct acd_kext *k = ac_drm_darwin_kext(radv_amdgpu_winsys(device->ws)->dev, &minor);
-   return (k && minor >= 1) ? k : NULL;
+   struct acd_kext *k = ac_drm_darwin_kext(radv_amdgpu_winsys(device->ws)->dev, NULL);
+   return (k && acd_kext_abi_at_least(k, 1u, 1u)) ? k : NULL;
 }
 
 static struct acd_kext *
@@ -35,9 +34,8 @@ scanx_kext(VkDevice _dev)
    VK_FROM_HANDLE(radv_device, device, _dev);
    if (!device)
       return NULL;
-   uint32_t minor = 0;
-   struct acd_kext *k = ac_drm_darwin_kext(radv_amdgpu_winsys(device->ws)->dev, &minor);
-   return (k && minor >= ACD_ABI_MINOR_SCANX) ? k : NULL;
+   struct acd_kext *k = ac_drm_darwin_kext(radv_amdgpu_winsys(device->ws)->dev, NULL);
+   return (k && acd_kext_abi_at_least(k, 1u, ACD_ABI_MINOR_SCANX)) ? k : NULL;
 }
 
 /* ABI 1.11 (RDNA4 M6 Stage 1b): the instance-2 (monitor B) scanout selectors 22..26 on the SAME RDNA4N connection. A thin passthrough: any other selector is -EPERM

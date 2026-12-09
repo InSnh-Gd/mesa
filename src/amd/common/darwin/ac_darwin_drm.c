@@ -7,6 +7,7 @@
 #include "ac_darwin_drm.h"
 #include "ac_darwin_kext.h"
 #include "ac_darwin_budget.h"
+#include "ac_darwin_umq.h"
 
 #include <errno.h>
 #include <pthread.h>
@@ -53,6 +54,8 @@ struct amdgpu_bo {
    uint32_t cpu_refs;
    bool host; /* HOST_BO stand-in memory */
    bool userptr; /* ABI 1.9 import of the caller's own memory: cpu is the caller's pointer (never unmapped through the kext) */
+   uint64_t mapped_va;
+   uint64_t mapped_size;
    uint64_t meta_flags, meta_tiling;
    uint32_t meta_size;
    uint8_t meta[ACD_METADATA_MAX];
@@ -71,7 +74,9 @@ struct acd_core {
    const char *marketing;
    uint64_t vram_bytes;
    uint32_t gb_addr_config; /* live GB_ADDR_CONFIG from kext QueryInfo/ReadRegs */
+   uint32_t abi_major; /* ABI major the kernel reported */
    uint32_t minor; /* ABI minor the kernel reported */
+   uint32_t info_flags; /* rdna4n_info.flags snapshot at handshake */
    bool has_vm_prt; /* ABI 1.13+: rdna4n_info.flags & RDNA4N_CAP_VM_PRT */
    bool has_gfx12_dcc; /* rdna4n_info.flags & RDNA4N_CAP_GFX12_DCC */
    bool has_async_compute; /* rdna4n_info.flags & RDNA4N_CAP_ASYNC_COMPUTE */
@@ -82,6 +87,8 @@ struct acd_core {
    bool shared; /* the process-wide core (false: the private HOST_BO stand-in core) */
    struct acd_kext *kext; /* NULL in the HOST_BO stand-in */
    struct amdgpu_va_manager *va_mgr;
+   struct acd_umq_mgr umq;
+   uint32_t active_ctxs;
    struct util_sync_provider *sync; /* master; every device holds a clone */
    pthread_mutex_t bo_lock;
    uint32_t max_bos;
@@ -175,12 +182,15 @@ acd_pci_marketing_name(uint32_t device_id, uint32_t rev)
    }
 }
 
-/* kext wait callback for the sync provider: -ETIME from the kernel means "hung". */
+/* kext / UMQ wait callback for the sync provider: -ETIME means "hung". */
 static int
 acd_backend_wait_seq(void *ctx, uint64_t seq, uint64_t rel_ns, bool *busy, uint64_t *retired)
 {
+   struct acd_core *c = ctx;
+   if (seq != RDNA4N_SEQ_LAST && (seq & ACD_SEQ_RING_UMQ))
+      return acd_umq_wait_seq(&c->umq, seq, rel_ns, busy, retired);
    struct acd_wait_status st = {0};
-   int r = acd_kext_wait_seq(ctx, seq, rel_ns, busy, &st);
+   int r = acd_kext_wait_seq(c->kext, seq, rel_ns, busy, &st);
    if (!r)
       *retired = st.retired;
    return r;
@@ -206,6 +216,7 @@ acd_native_handshake(struct acd_core *c)
               r, strerror(-r));
       return r < 0 ? r : -ENODEV;
    }
+   c->abi_major = h.abi;
    c->minor = h.minor;
    if (h.abi != RDNA4N_ABI_VERSION) {
       fprintf(stderr, "radv-darwin: kext ABI %u != Mesa ABI %u\n", h.abi, RDNA4N_ABI_VERSION);
@@ -227,6 +238,7 @@ acd_native_handshake(struct acd_core *c)
       return -EIO;
    }
    c->max_bos = info.max_bos;
+   c->info_flags = info.flags;
    c->has_vm_prt = (info.flags & RDNA4N_CAP_VM_PRT) != 0;
    c->has_gfx12_dcc = (info.flags & RDNA4N_CAP_GFX12_DCC) != 0;
    c->has_async_compute = (info.flags & RDNA4N_CAP_ASYNC_COMPUTE) != 0;
@@ -309,10 +321,11 @@ acd_native_handshake(struct acd_core *c)
    if (!logged) {
       logged = true;
       fprintf(stderr, "radv-darwin: native kext: ABI %u.%u, build %u, VMID %u, max %u IBs/submit, max %u BOs, "
-                      "GB_ADDR_CONFIG 0x%08x, chip %s, GC 0x%06x, VRAM %llu MiB visible + %llu MiB hi, GTT cap %llu MiB\n",
+                      "GB_ADDR_CONFIG 0x%08x, chip %s, GC 0x%06x, VRAM %llu MiB visible + %llu MiB hi, GTT cap %llu MiB, UMQ %s\n",
               h.abi, h.minor, h.build, h.vmid, h.max_ibs, c->max_bos, gb, c->chip->name, info.gc_version,
               (unsigned long long)(info.vram_vis_total >> 20),
-              (unsigned long long)(info.vram_hi_total >> 20), (unsigned long long)(info.gtt_cap >> 20));
+              (unsigned long long)(info.vram_hi_total >> 20), (unsigned long long)(info.gtt_cap >> 20),
+              acd_umq_should_enable(info.flags) ? "on" : "off");
    }
    return 0;
 }
@@ -357,7 +370,7 @@ acd_core_create(bool host_bo, struct acd_core **out)
       return r;
    }
 
-   const struct acd_sync_backend be = {.wait_seq = acd_backend_wait_seq, .ctx = c->kext};
+   const struct acd_sync_backend be = {.wait_seq = acd_backend_wait_seq, .ctx = c};
    c->sync = acd_sync_provider_create(c->kext ? &be : NULL);
    c->va_mgr = amdgpu_va_manager_alloc();
    if (!c->sync || !c->va_mgr) {
@@ -375,6 +388,7 @@ acd_core_create(bool host_bo, struct acd_core **out)
    /* gfx12: RADV needs half of the VA range reserved for PRT, as on Linux. */
    amdgpu_va_manager_init2(c->va_mgr, di->virtual_address_offset, di->virtual_address_max, di->high_va_offset,
                            di->high_va_max, di->virtual_address_alignment, AMDGPU_VA_MGR_RESERVE_HALF_VA_FOR_PRT);
+   acd_umq_mgr_init(&c->umq, c->kext, c->va_mgr, c->info_flags);
    *out = c;
    return 0;
 }
@@ -382,6 +396,7 @@ acd_core_create(bool host_bo, struct acd_core **out)
 static void
 acd_core_destroy(struct acd_core *c)
 {
+   acd_umq_mgr_fini(&c->umq);
    amdgpu_va_manager_deinit(c->va_mgr);
    free(c->va_mgr);
    /* BOs RADV leaked: the kext frees them at close; only the Mesa side is released here. */
@@ -765,6 +780,36 @@ acd_cmd_gem_va(struct acd_device *dev, struct drm_amdgpu_gem_va *va)
    r = acd_kext_gem_va(dev->core->kext, va);
    if (r)
       return r;
+
+   /* Track simple offset-0 BO mappings so UMQ submits can resolve user-fence GPU VAs. */
+   if (va->handle && !(va->flags & AMDGPU_VM_PAGE_PRT) && dev->core->bos && va->handle < dev->core->max_bos) {
+      pthread_mutex_lock(&dev->core->bo_lock);
+      struct amdgpu_bo *bo = dev->core->bos[va->handle];
+      if (bo) {
+         if ((va->operation == AMDGPU_VA_OP_MAP || va->operation == AMDGPU_VA_OP_REPLACE) &&
+             va->offset_in_bo == 0) {
+            bo->mapped_va = va->va_address;
+            bo->mapped_size = va->map_size;
+         } else if (va->operation == AMDGPU_VA_OP_UNMAP && bo->mapped_va == va->va_address) {
+            bo->mapped_va = 0;
+            bo->mapped_size = 0;
+         }
+      }
+      pthread_mutex_unlock(&dev->core->bo_lock);
+   } else if (va->operation == AMDGPU_VA_OP_CLEAR && dev->core->bos) {
+      pthread_mutex_lock(&dev->core->bo_lock);
+      for (uint32_t h = 1; h < dev->core->max_bos; h++) {
+         struct amdgpu_bo *bo = dev->core->bos[h];
+         if (bo && bo->mapped_va &&
+             va->va_address < bo->mapped_va + bo->mapped_size &&
+             bo->mapped_va < va->va_address + va->map_size) {
+            bo->mapped_va = 0;
+            bo->mapped_size = 0;
+         }
+      }
+      pthread_mutex_unlock(&dev->core->bo_lock);
+   }
+
    /* MAP/UNMAP/CLEAR/REPLACE are synchronous in the kernel: signal binary (point == 0) or timeline point. */
    if (out_handle) {
       int sr = point ? dev->sync->timeline_signal(dev->sync, &out_handle, &point, 1)
@@ -773,6 +818,22 @@ acd_cmd_gem_va(struct acd_device *dev, struct drm_amdgpu_gem_va *va)
          return -errno;
    }
    return 0;
+}
+
+static bool
+bo_resolve_fence_va(struct acd_device *dev, uint32_t handle, uint32_t offset, uint64_t *out_va)
+{
+   if (!handle || !dev->core->bos || handle >= dev->core->max_bos || (offset & 7u) != 0u)
+      return false;
+   bool ok = false;
+   pthread_mutex_lock(&dev->core->bo_lock);
+   struct amdgpu_bo *bo = dev->core->bos[handle];
+   if (bo && bo->mapped_va && (uint64_t)offset + 8ull <= bo->mapped_size) {
+      *out_va = bo->mapped_va + offset;
+      ok = (*out_va & 7ull) == 0ull;
+   }
+   pthread_mutex_unlock(&dev->core->bo_lock);
+   return ok;
 }
 
 static int
@@ -786,18 +847,36 @@ acd_cmd_cs(struct acd_device *dev, union drm_amdgpu_cs *cs)
    if (r)
       return r;
 
-   uint32_t target_ring_mask = 0;
+   uint32_t n_gfx = 0, n_comp = 0, n_video = 0;
    for (uint32_t i = 0; i < plan.n_ibs; i++) {
       if (plan.ibs[i].ip_type == AMDGPU_HW_IP_VCN_ENC) {
          if (!dev->core->video.vcn_num_instances) {
             acd_cs_plan_fini(&plan);
             return -EOPNOTSUPP;
          }
-         target_ring_mask |= 1u << ACD_RING_VCN;
-      } else {
-         target_ring_mask |= 1u << (plan.ibs[i].ip_type == AMDGPU_HW_IP_COMPUTE ? ACD_RING_COMPUTE : ACD_RING_GFX);
+         n_video++;
+      } else if (plan.ibs[i].ip_type == AMDGPU_HW_IP_COMPUTE) {
+         n_comp++;
+      } else if (plan.ibs[i].ip_type == AMDGPU_HW_IP_GFX) {
+         n_gfx++;
       }
    }
+
+   uint64_t user_fence_va = 0;
+   const bool fence_va_ok = !plan.has_fence || bo_resolve_fence_va(dev, plan.fence_handle, plan.fence_offset, &user_fence_va);
+   const bool umq_candidate = (n_video == 0) && dev->core->umq.enabled;
+   const bool use_umq_gfx = umq_candidate && n_gfx > 0 && fence_va_ok &&
+                            acd_umq_ensure_queue(&dev->core->umq, RDNA4N_UMQ_TYPE_GFX) == 0;
+   const bool use_umq_comp = umq_candidate && n_comp > 0 && (n_gfx > 0 || fence_va_ok) &&
+                             acd_umq_ensure_queue(&dev->core->umq, RDNA4N_UMQ_TYPE_COMPUTE) == 0;
+
+   uint32_t target_ring_mask = 0;
+   if (n_video > 0)
+      target_ring_mask |= 1u << ACD_RING_VCN;
+   if (n_gfx > 0)
+      target_ring_mask |= 1u << (use_umq_gfx ? ACD_RING_UMQ_GFX : ACD_RING_GFX);
+   if (n_comp > 0)
+      target_ring_mask |= 1u << (use_umq_comp ? ACD_RING_UMQ_COMPUTE : ACD_RING_COMPUTE);
 
    /* SYNCOBJ_IN / TIMELINE_WAIT: same-ring dependencies are FIFO-ordered in hardware; cross-ring
     * (or gang) dependencies wait for the producer ring's seqno to retire before kicking the consumer. */
@@ -805,12 +884,62 @@ acd_cmd_cs(struct acd_device *dev, union drm_amdgpu_cs *cs)
       r = acd_sync_cs_wait_ready(dev->sync, target_ring_mask, plan.waits[i].handle, plan.waits[i].point, ACD_CS_DEP_TIMEOUT_NS);
 
    uint64_t seq = 0, aux_seq = 0;
-   if (!r)
-      r = acd_kext_submit_ex(dev->core->kext, &plan, &seq, &aux_seq);
+   if (!r) {
+      if (n_video == 0 && n_comp == 0 && n_gfx == plan.n_ibs && use_umq_gfx) {
+         r = acd_umq_submit(&dev->core->umq, RDNA4N_UMQ_TYPE_GFX, plan.ibs, plan.n_ibs,
+                            plan.has_fence, user_fence_va, &seq);
+      } else if (n_video == 0 && n_gfx == 0 && n_comp == plan.n_ibs && use_umq_comp) {
+         r = acd_umq_submit(&dev->core->umq, RDNA4N_UMQ_TYPE_COMPUTE, plan.ibs, plan.n_ibs,
+                            plan.has_fence, user_fence_va, &seq);
+      } else if (n_video == 0 && n_gfx > 0 && n_comp > 0 && (use_umq_gfx || use_umq_comp)) {
+         struct rdna4n_cs_ib *comp_ibs = malloc((size_t)n_comp * sizeof(*comp_ibs));
+         struct rdna4n_cs_ib *gfx_ibs = malloc((size_t)n_gfx * sizeof(*gfx_ibs));
+         if (!comp_ibs || !gfx_ibs) {
+            r = -ENOMEM;
+         } else {
+            uint32_t ci = 0, gi = 0;
+            for (uint32_t i = 0; i < plan.n_ibs; i++) {
+               if (plan.ibs[i].ip_type == AMDGPU_HW_IP_COMPUTE)
+                  comp_ibs[ci++] = plan.ibs[i];
+               else
+                  gfx_ibs[gi++] = plan.ibs[i];
+            }
+            if (use_umq_comp) {
+               r = acd_umq_submit(&dev->core->umq, RDNA4N_UMQ_TYPE_COMPUTE, comp_ibs, n_comp,
+                                  false, 0, &aux_seq);
+            } else {
+               struct acd_cs_plan cplan = {.ctx_id = plan.ctx_id, .ibs = comp_ibs, .n_ibs = n_comp};
+               r = acd_kext_submit(dev->core->kext, &cplan, &aux_seq);
+            }
+            if (!r) {
+               if (use_umq_gfx) {
+                  r = acd_umq_submit(&dev->core->umq, RDNA4N_UMQ_TYPE_GFX, gfx_ibs, n_gfx,
+                                     plan.has_fence, user_fence_va, &seq);
+               } else {
+                  struct acd_cs_plan gplan = {
+                     .ctx_id = plan.ctx_id,
+                     .ibs = gfx_ibs,
+                     .n_ibs = n_gfx,
+                     .has_fence = plan.has_fence,
+                     .fence_handle = plan.fence_handle,
+                     .fence_offset = plan.fence_offset,
+                  };
+                  r = acd_kext_submit(dev->core->kext, &gplan, &seq);
+               }
+            }
+         }
+         free(comp_ibs);
+         free(gfx_ibs);
+      } else {
+         r = acd_kext_submit_ex(dev->core->kext, &plan, &seq, &aux_seq);
+      }
+   }
    if (!r) {
       const uint64_t cseq =
-         (aux_seq != 0ull && aux_seq != RDNA4N_SEQ_LAST && (aux_seq & RDNA4N_SEQ_RING_COMPUTE) != 0ull) ? aux_seq
-         : (seq != 0ull && seq != RDNA4N_SEQ_LAST && (seq & RDNA4N_SEQ_RING_COMPUTE) != 0ull) ? seq : 0ull;
+         (aux_seq != 0ull && aux_seq != RDNA4N_SEQ_LAST && !(aux_seq & ACD_SEQ_RING_UMQ) &&
+          (aux_seq & RDNA4N_SEQ_RING_COMPUTE) != 0ull) ? aux_seq
+         : (seq != 0ull && seq != RDNA4N_SEQ_LAST && !(seq & ACD_SEQ_RING_UMQ) &&
+            (seq & RDNA4N_SEQ_RING_COMPUTE) != 0ull) ? seq : 0ull;
       if (cseq) {
          uint64_t cur = __atomic_load_n(&dev->core->last_compute_seq, __ATOMIC_RELAXED);
          while ((cseq & ~RDNA4N_SEQ_RING_COMPUTE) > (cur & ~RDNA4N_SEQ_RING_COMPUTE) &&
@@ -858,6 +987,16 @@ acd_cmd_ctx(struct acd_device *dev, union drm_amdgpu_ctx *args)
       int r = acd_kext_ctx(dev->core->kext, &in, &out);
       if (r)
          return r;
+      if (args->in.op == AMDGPU_CTX_OP_ALLOC_CTX) {
+         __atomic_add_fetch(&dev->core->active_ctxs, 1u, __ATOMIC_ACQ_REL);
+      } else if (args->in.op == AMDGPU_CTX_OP_FREE_CTX) {
+         uint32_t rem = __atomic_load_n(&dev->core->active_ctxs, __ATOMIC_ACQUIRE);
+         while (rem > 0 && !__atomic_compare_exchange_n(&dev->core->active_ctxs, &rem, rem - 1, false,
+                                                        __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE))
+            ;
+         if (rem == 1)
+            acd_umq_mgr_teardown(&dev->core->umq);
+      }
       memcpy(&args->out, &out, sizeof(out)); /* out overlays in, layouts identical (contract 2.1) */
       return 0;
    }
@@ -872,7 +1011,17 @@ acd_cmd_wait_cs(struct acd_device *dev, union drm_amdgpu_wait_cs *args)
    /* in.handle: a seqno, 0 = nothing to wait for, ~0 = the newest; ip/ring/ctx are ignored. */
    const uint64_t seq = args->in.handle, deadline = args->in.timeout;
    bool busy = false;
-   int r = acd_kext_wait_deadline(dev->core->kext, seq, deadline, &busy);
+   int r;
+   if (seq != RDNA4N_SEQ_LAST && (seq & ACD_SEQ_RING_UMQ)) {
+      r = acd_umq_wait_deadline(&dev->core->umq, seq, deadline, &busy);
+   } else {
+      r = acd_kext_wait_deadline(dev->core->kext, seq, deadline, &busy);
+      if (!r && !busy && seq == RDNA4N_SEQ_LAST) {
+         const uint64_t ugfx = acd_umq_last_seq(&dev->core->umq, RDNA4N_UMQ_TYPE_GFX);
+         if (ugfx)
+            r = acd_umq_wait_deadline(&dev->core->umq, ugfx, deadline, &busy);
+      }
+   }
    if (r)
       return r;
    memset(&args->out, 0, sizeof(args->out));
@@ -883,7 +1032,7 @@ acd_cmd_wait_cs(struct acd_device *dev, union drm_amdgpu_wait_cs *args)
 static int
 acd_cmd_gem_wait_idle(struct acd_device *dev, union drm_amdgpu_gem_wait_idle *args)
 {
-   /* has_vm_always_valid is always true: BO idle = whole ring idle. */
+   /* has_vm_always_valid is always true: BO idle = all rings idle. */
    const uint32_t handle = args->in.handle;
    const uint64_t deadline = args->in.timeout;
    bool busy = false;
@@ -901,6 +1050,22 @@ acd_cmd_gem_wait_idle(struct acd_device *dev, union drm_amdgpu_gem_wait_idle *ar
       const uint64_t video = __atomic_load_n(&dev->core->last_vcn_seq, __ATOMIC_ACQUIRE);
       if (video) {
          r = acd_kext_wait_deadline(dev->core->kext, video, deadline, &busy);
+         if (r)
+            return r;
+      }
+   }
+   if (!busy) {
+      const uint64_t ugfx = acd_umq_last_seq(&dev->core->umq, RDNA4N_UMQ_TYPE_GFX);
+      if (ugfx) {
+         r = acd_umq_wait_deadline(&dev->core->umq, ugfx, deadline, &busy);
+         if (r)
+            return r;
+      }
+   }
+   if (!busy) {
+      const uint64_t ucomp = acd_umq_last_seq(&dev->core->umq, RDNA4N_UMQ_TYPE_COMPUTE);
+      if (ucomp) {
+         r = acd_umq_wait_deadline(&dev->core->umq, ucomp, deadline, &busy);
          if (r)
             return r;
       }
@@ -1180,7 +1345,8 @@ acd_bo_cpu_unmap(acd_device_handle dev, amdgpu_bo_handle bo)
 bool
 acd_device_has_userptr(acd_device_handle dev)
 {
-   return !dev->host_bo && dev->core->kext && dev->core->minor >= ACD_ABI_MINOR_IMPORT_HOST;
+   return !dev->host_bo && dev->core->kext &&
+          acd_abi_at_least(dev->core->abi_major, dev->core->minor, 1u, ACD_ABI_MINOR_IMPORT_HOST);
 }
 
 /* Sparse / PRT VM operations require ABI 1.13+ RDNA4N_CAP_VM_PRT advertised in QueryInfo.flags. */

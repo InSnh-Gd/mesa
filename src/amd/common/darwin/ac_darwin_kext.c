@@ -46,7 +46,14 @@ _Static_assert(sizeof(struct rdna4n_cs_in) == 32, "cs_in size");
 _Static_assert(sizeof(struct rdna4n_buffer_op) == 48, "buffer_op size");
 _Static_assert(offsetof(struct rdna4n_buffer_op, src_offset) == 16, "buffer_op offsets");
 _Static_assert(offsetof(struct rdna4n_buffer_op, reserved) == 40, "buffer_op reserved");
-_Static_assert(sizeof(struct rdna4n_info) == 192, "info size");
+_Static_assert(sizeof(struct rdna4n_info) == 224, "info size");
+_Static_assert(sizeof(struct rdna4n_umq_create_in) == 56, "umq_create_in size");
+_Static_assert(sizeof(struct rdna4n_umq_create_out) == 32, "umq_create_out size");
+_Static_assert(ACD_SEL_UMQ_CREATE == RDNA4N_SEL_UMQ_CREATE && ACD_SEL_UMQ_DESTROY == RDNA4N_SEL_UMQ_DESTROY &&
+               ACD_SEL_TRACE_CTRL == RDNA4N_SEL_TRACE_CTRL && ACD_SEL_TRACE_READ == RDNA4N_SEL_TRACE_READ,
+               "ABI 2.0/2.1 UMQ and trace selector numbers");
+_Static_assert(RDNA4N_CAP_MES_UMQ == (1u << 21) && RDNA4N_MEM_UMQ_DOORBELL_PAGE == 0x80000003u,
+               "ABI 2.0 MES UMQ capability and doorbell handle");
 _Static_assert(sizeof(struct rdna4n_video_info) == 64 && ACD_SEL_QUERY_VIDEO == RDNA4N_SEL_QUERY_VIDEO, "video info ABI");
 _Static_assert(ACD_SEL_SCAN_QUERY == RDNA4N_SEL_SCAN_QUERY && ACD_SEL_SCAN_ACQUIRE == RDNA4N_SEL_SCAN_ACQUIRE &&
                ACD_SEL_SCAN_REGISTER == RDNA4N_SEL_SCAN_REGISTER && ACD_SEL_SCAN_PRESENT == RDNA4N_SEL_SCAN_PRESENT &&
@@ -100,6 +107,7 @@ struct acd_kext {
    struct acd_kext_ops ops;
    void *ctx;
    bool is_accel_route;
+   atomic_uint abi_major;
    atomic_uint abi_minor;
    atomic_uint max_bos;
    atomic_bool submit_lost;
@@ -143,6 +151,7 @@ acd_kext_create(const struct acd_kext_ops *ops, void *ctx)
    k->ops = *ops;
    k->ctx = ctx;
    k->is_accel_route = false;
+   atomic_init(&k->abi_major, 0u);
    atomic_init(&k->abi_minor, 0u);
    atomic_init(&k->max_bos, 0u);
    atomic_init(&k->submit_lost, false);
@@ -159,10 +168,18 @@ acd_kext_set_accel_route(struct acd_kext *k, bool is_accel_route)
       k->is_accel_route = is_accel_route;
 }
 
-uint32_t
-acd_kext_select_app_selector(uint32_t sel, bool is_accel_route, uint32_t abi_minor)
+bool
+acd_kext_abi_at_least(const struct acd_kext *k, uint32_t req_major, uint32_t req_minor)
 {
-   if (!is_accel_route || abi_minor < ACD_ABI_MINOR_WEBKIT_SAFE_APP)
+   if (!k)
+      return false;
+   return acd_abi_at_least(atomic_load(&k->abi_major), atomic_load(&k->abi_minor), req_major, req_minor);
+}
+
+uint32_t
+acd_kext_select_app_selector(uint32_t sel, bool is_accel_route, uint32_t abi_major, uint32_t abi_minor)
+{
+   if (!is_accel_route || !acd_abi_at_least(abi_major, abi_minor, 1u, ACD_ABI_MINOR_WEBKIT_SAFE_APP))
       return sel;
    if (sel == ACD_SEL_BO_CREATE)
       return ACD_SEL_BO_CREATE_APP;
@@ -216,7 +233,7 @@ acd_kr_to_errno(uint32_t sel, int kr_signed)
       return -ENOENT;
    case ACD_KR_UNSUPPORTED:
       return sel == RDNA4N_SEL_BUFFER_COPY || sel == RDNA4N_SEL_BUFFER_COPY_APP || sel == RDNA4N_SEL_BUFFER_FILL ? -ENOSYS :
-             sel == ACD_SEL_QUERY_TIMESTAMP ? -ENOTSUP :
+             sel == ACD_SEL_QUERY_TIMESTAMP || sel == ACD_SEL_UMQ_CREATE || sel == ACD_SEL_UMQ_DESTROY ? -ENOTSUP :
              sel == ACD_SEL_HELLO ? -ENODEV : -EINVAL;
    case ACD_KR_NO_MEMORY:
    case ACD_KR_NO_RESOURCES:
@@ -362,6 +379,7 @@ acd_kext_hello(struct acd_kext *k, struct acd_hello *out)
       out->build = (uint32_t)sout[1];
       out->max_ibs = (uint32_t)sout[2];
       out->vmid = (uint32_t)sout[3];
+      atomic_store(&k->abi_major, out->abi);
       atomic_store(&k->abi_minor, out->minor);
       return 0;
    }
@@ -399,6 +417,8 @@ acd_kext_query_info(struct acd_kext *k, struct rdna4n_info *info)
    if (!atomic_compare_exchange_strong(&k->max_bos, &expected, info->max_bos) &&
        expected != info->max_bos)
       return -EIO;
+   if (atomic_load(&k->abi_major) == 0u && info->abi_version != 0u)
+      atomic_store(&k->abi_major, info->abi_version);
    if (atomic_load(&k->abi_minor) == 0u && info->reserved[2] != 0u)
       atomic_store(&k->abi_minor, info->reserved[2]);
    atomic_store(&k->vm_prt_support, (info->flags & RDNA4N_CAP_VM_PRT) ? 1 : -1);
@@ -527,7 +547,7 @@ acd_apply_chip_info(struct drm_amdgpu_info_device *dev, const struct acd_chip_in
 int
 acd_kext_query_video(struct acd_kext *k, struct rdna4n_video_info *info)
 {
-   if (atomic_load(&k->abi_minor) < 15)
+   if (!acd_kext_abi_at_least(k, 1u, 15u))
       return -EOPNOTSUPP;
    size_t size = sizeof(*info);
    memset(info, 0, size);
@@ -625,7 +645,8 @@ acd_kext_bo_create(struct acd_kext *k, const struct rdna4n_gem_create_in *in, st
 {
    uint64_t sout[4] = {0};
    uint32_t nout = 4;
-   const uint32_t sel = acd_kext_select_app_selector(ACD_SEL_BO_CREATE, k->is_accel_route, atomic_load(&k->abi_minor));
+   const uint32_t sel = acd_kext_select_app_selector(ACD_SEL_BO_CREATE, k->is_accel_route,
+                                                     atomic_load(&k->abi_major), atomic_load(&k->abi_minor));
    int r = kcall(k, sel, NULL, 0, in, sizeof(*in), sout, &nout, NULL, NULL);
    if (r)
       return r;
@@ -655,7 +676,8 @@ acd_kext_bo_import_host(struct acd_kext *k, void *host, uint64_t size, struct ac
    uint64_t sout[4] = {0};
    uint32_t nout = 4;
    acd_sfence();
-   const uint32_t sel = acd_kext_select_app_selector(ACD_SEL_BO_IMPORT_HOST, k->is_accel_route, atomic_load(&k->abi_minor));
+   const uint32_t sel = acd_kext_select_app_selector(ACD_SEL_BO_IMPORT_HOST, k->is_accel_route,
+                                                     atomic_load(&k->abi_major), atomic_load(&k->abi_minor));
    int r = kcall(k, sel, sin, 4, NULL, 0, sout, &nout, NULL, NULL);
    if (r)
       return r;
@@ -672,6 +694,8 @@ acd_kext_bo_import_host(struct acd_kext *k, void *host, uint64_t size, struct ac
 int
 acd_kext_bo_map(struct acd_kext *k, uint32_t handle, bool write_combine, void **addr, size_t *size)
 {
+   if (handle == RDNA4N_MEM_BAR2_DOORBELL_DENY)
+      return -EACCES;
    int kr = k->ops.map(k->ctx, handle, write_combine, addr, size);
    /* the map path is not a selector: use sel 0xffffffff in the unknown-code log line */
    return acd_kr_to_errno(0xffffffffu, kr);
@@ -681,6 +705,88 @@ int
 acd_kext_bo_unmap(struct acd_kext *k, uint32_t handle, void *addr)
 {
    int kr = k->ops.unmap(k->ctx, handle, addr);
+   return acd_kr_to_errno(0xffffffffu, kr);
+}
+
+static bool
+acd_umq_create_out_valid(const struct rdna4n_umq_create_out *out)
+{
+   if (!out || out->status != 0u || out->queue_id == 0u)
+      return false;
+   /* BAR2 Page 0 is kernel-private and must never be accepted. */
+   if (out->doorbell_page_index == 0u)
+      return false;
+   if (out->map_handle != RDNA4N_MEM_UMQ_DOORBELL_PAGE)
+      return false;
+   if (out->doorbell_bar2_byte_offset != (uint64_t)out->doorbell_page_index * 4096ull)
+      return false;
+   if (out->doorbell_in_page_offset >= 4096u || (out->doorbell_in_page_offset & 7u) != 0u)
+      return false;
+   if (out->doorbell_dword_offset !=
+       out->doorbell_page_index * 1024u + (out->doorbell_in_page_offset >> 2))
+      return false;
+   return true;
+}
+
+int
+acd_kext_umq_create(struct acd_kext *k, const struct rdna4n_umq_create_in *in, struct rdna4n_umq_create_out *out)
+{
+   if (!k || !in || !out)
+      return -EINVAL;
+   size_t sz = sizeof(*out);
+   memset(out, 0, sizeof(*out));
+   acd_sfence();
+   int r = kcall(k, ACD_SEL_UMQ_CREATE, NULL, 0, in, sizeof(*in), NULL, NULL, out, &sz);
+   if (r)
+      return r;
+   if (sz != sizeof(*out) || !acd_umq_create_out_valid(out)) {
+      if (out->queue_id != 0u)
+         (void)acd_kext_umq_destroy(k, out->queue_id);
+      memset(out, 0, sizeof(*out));
+      return -EIO;
+   }
+   return 0;
+}
+
+int
+acd_kext_umq_destroy(struct acd_kext *k, uint32_t queue_id)
+{
+   if (!k || queue_id == 0u)
+      return -EINVAL;
+   const uint64_t sin[1] = {queue_id};
+   acd_sfence();
+   return kcall(k, ACD_SEL_UMQ_DESTROY, sin, 1, NULL, 0, NULL, NULL, NULL, NULL);
+}
+
+int
+acd_kext_map_umq_doorbell(struct acd_kext *k, void **addr, size_t *size)
+{
+   if (!k || !addr || !size)
+      return -EINVAL;
+   *addr = NULL;
+   *size = 0;
+   void *a = NULL;
+   size_t s = 0;
+   int kr = k->ops.map(k->ctx, RDNA4N_MEM_UMQ_DOORBELL_PAGE, false, &a, &s);
+   int r = acd_kr_to_errno(0xffffffffu, kr);
+   if (r)
+      return r;
+   if (!a || s != 4096u) {
+      if (a && k->ops.unmap)
+         (void)k->ops.unmap(k->ctx, RDNA4N_MEM_UMQ_DOORBELL_PAGE, a);
+      return -EIO;
+   }
+   *addr = a;
+   *size = s;
+   return 0;
+}
+
+int
+acd_kext_unmap_umq_doorbell(struct acd_kext *k, void *addr)
+{
+   if (!k || !addr)
+      return -EINVAL;
+   int kr = k->ops.unmap(k->ctx, RDNA4N_MEM_UMQ_DOORBELL_PAGE, addr);
    return acd_kr_to_errno(0xffffffffu, kr);
 }
 
@@ -1023,7 +1129,7 @@ acd_kext_submit_ex(struct acd_kext *k, const struct acd_cs_plan *plan, uint64_t 
       else
          return -EOPNOTSUPP;
    }
-   if (n_video && (n_video != plan->n_ibs || plan->has_fence || atomic_load(&k->abi_minor) < 15))
+   if (n_video && (n_video != plan->n_ibs || plan->has_fence || !acd_kext_abi_at_least(k, 1u, 15u)))
       return -EOPNOTSUPP;
    bool any_accepted = false;
    if (n_comp == 0 || n_gfx == 0) {
@@ -1101,7 +1207,7 @@ acd_kext_buffer_op(struct acd_kext *k, const struct rdna4n_buffer_op *op, bool f
    acd_sfence();
    const uint32_t sel = fill ? RDNA4N_SEL_BUFFER_FILL
                              : acd_kext_select_app_selector(RDNA4N_SEL_BUFFER_COPY, k->is_accel_route,
-                                                            atomic_load(&k->abi_minor));
+                                                            atomic_load(&k->abi_major), atomic_load(&k->abi_minor));
    int r = kcall(k, sel, NULL, 0, op, sizeof(*op), &out, &nout, NULL, NULL);
    if (r)
       return r;
