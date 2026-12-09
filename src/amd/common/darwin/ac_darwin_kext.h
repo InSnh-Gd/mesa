@@ -55,7 +55,35 @@ enum acd_sel {
    /* ABI 1.16: 64-bit hardware GPU timestamp counter (100 MHz SMUIO Golden TSC) */
    ACD_SEL_QUERY_TIMESTAMP = 32,
    ACD_SEL_BUFFER_COPY_APP = 39,
+   /* ABI 1.17+: async SDMA transfer rings and IOSurface shadows */
+   ACD_SEL_SDMA_RING_ALLOC = 40,
+   ACD_SEL_SDMA_RING_FREE = 41,
+   ACD_SEL_SDMA_SUBMIT = 42,
+   ACD_SEL_SDMA_QUERY = 43,
+   ACD_SEL_IOSURF_SHADOW_BIND = 44,
+   ACD_SEL_IOSURF_SHADOW_SEED = 45,
+   /* ABI 2.0: 64-bit timeline syncobj and MES 12.1 user-mode queues */
+   ACD_SEL_TIMELINE_CREATE = 46,
+   ACD_SEL_TIMELINE_DESTROY = 47,
+   ACD_SEL_TIMELINE_QUERY = 48,
+   ACD_SEL_TIMELINE_SIGNAL = 49,
+   ACD_SEL_TIMELINE_WAIT = 50,
+   ACD_SEL_TIMELINE_WAIT_ASYNC = 51,
+   ACD_SEL_TIMELINE_EXPORT = 52,
+   ACD_SEL_TIMELINE_IMPORT = 53,
+   ACD_SEL_SUBMIT_TIMELINE = 54,
+   ACD_SEL_UMQ_CREATE = 55,
+   ACD_SEL_UMQ_DESTROY = 56,
+   /* ABI 2.1: dual-clock GPU timeline trace ring */
+   ACD_SEL_TRACE_CTRL = 57,
+   ACD_SEL_TRACE_READ = 58,
 };
+
+static inline bool
+acd_abi_at_least(uint32_t major, uint32_t minor, uint32_t req_major, uint32_t req_minor)
+{
+   return major > req_major || (major == req_major && minor >= req_minor);
+}
 
 /* The first ABI minor with RDNA4N_SEL_QUERY_TIMESTAMP / RDNA4N_CAP_TIMESTAMP. */
 #define ACD_ABI_MINOR_TIMESTAMP 16
@@ -127,7 +155,8 @@ int acd_kext_open(struct acd_kext **out);
 int acd_kext_set_service_class(const char *cls);
 const char *acd_kext_service_class(void);
 void acd_kext_set_accel_route(struct acd_kext *k, bool is_accel_route);
-uint32_t acd_kext_select_app_selector(uint32_t sel, bool is_accel_route, uint32_t abi_minor);
+uint32_t acd_kext_select_app_selector(uint32_t sel, bool is_accel_route, uint32_t abi_major, uint32_t abi_minor);
+bool acd_kext_abi_at_least(const struct acd_kext *k, uint32_t req_major, uint32_t req_minor);
 int acd_kext_open_iokit(struct acd_kext **out);      /* ac_darwin_iokit.c */
 int acd_mock_open(struct acd_kext **out);            /* ac_darwin_mock.c */
 
@@ -183,6 +212,12 @@ struct acd_bo_imported {
 int acd_kext_bo_import_host(struct acd_kext *k, void *host, uint64_t size, struct acd_bo_imported *out);
 int acd_kext_bo_map(struct acd_kext *k, uint32_t handle, bool write_combine, void **addr, size_t *size);
 int acd_kext_bo_unmap(struct acd_kext *k, uint32_t handle, void *addr);
+
+/* ABI 2.0+: MES 12.1 user-mode queues (selectors 55..56) and exclusive BAR2 Page >= 1 doorbell map. */
+int acd_kext_umq_create(struct acd_kext *k, const struct rdna4n_umq_create_in *in, struct rdna4n_umq_create_out *out);
+int acd_kext_umq_destroy(struct acd_kext *k, uint32_t queue_id);
+int acd_kext_map_umq_doorbell(struct acd_kext *k, void **addr, size_t *size);
+int acd_kext_unmap_umq_doorbell(struct acd_kext *k, void *addr);
 
 /* Pure validation & translation of drm_amdgpu_gem_va -> rdna4n_gem_va.
  * Rejects CLEAR/REPLACE/PRT with -EOPNOTSUPP when has_vm_prt is false (ABI <= 1.12 kernels),

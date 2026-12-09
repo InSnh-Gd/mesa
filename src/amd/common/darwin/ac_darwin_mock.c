@@ -76,6 +76,15 @@ struct mock {
    uint64_t s_presents, s_latched, s_replaced, s_repeats, s_vupdates, s_refused, first_latch_ns, last_latch_ns;
    bool hang_mode; /* RADV_DARWIN_MOCK_HANG=1: the first WaitSeq on a submitted seq reports the hang */
    bool hung;
+   /* UMQ model (ABI 2.0/2.1) */
+   struct {
+      bool active;
+      uint32_t queue_id;
+      uint32_t queue_type;
+      uint32_t doorbell_in_page_offset;
+   } umq[2];
+   uint32_t next_umq_id;
+   uint8_t *umq_doorbell;
 };
 
 static pthread_mutex_t g_open_lock = PTHREAD_MUTEX_INITIALIZER;
@@ -729,8 +738,11 @@ mock_call(void *ctx, uint32_t sel, const uint64_t *sin, uint32_t nsin, const voi
       inf.reserved[2] = RDNA4N_ABI_MINOR;
       const char *no_ts = getenv("RADV_DARWIN_MOCK_NO_TIMESTAMP");
       const bool has_ts = !(no_ts && no_ts[0] == '1');
+      const char *mock_umq = getenv("RADV_DARWIN_MOCK_UMQ");
+      const bool has_umq = mock_umq && mock_umq[0] == '1';
       inf.flags = RDNA4N_INFO_S1B_POSITIVE | RDNA4N_INFO_NATIVE_BOOT | RDNA4N_CAP_VM_PRT |
-                  (has_ts ? RDNA4N_CAP_TIMESTAMP : 0u);
+                  (has_ts ? RDNA4N_CAP_TIMESTAMP : 0u) |
+                  (has_umq ? RDNA4N_CAP_MES_UMQ : 0u);
       inf.vmid = 8;
       inf.gb_addr_config = ACD_GB_ADDR_CONFIG_GFX1201;
       const char *gc = getenv("RADV_DARWIN_MOCK_GC");
@@ -863,6 +875,85 @@ mock_call(void *ctx, uint32_t sel, const uint64_t *sin, uint32_t nsin, const voi
       if (!kr)
          *nsout = 2;
       break;
+   case ACD_SEL_UMQ_CREATE: {
+      NEED(shape(0, 0, sizeof(struct rdna4n_umq_create_in), sizeof(struct rdna4n_umq_create_out)));
+      const char *fail_umq = getenv("RADV_DARWIN_MOCK_UMQ_FAIL");
+      if (fail_umq && fail_umq[0] == '1') {
+         kr = ACD_KR_NO_RESOURCES;
+         goto out;
+      }
+      struct rdna4n_umq_create_in uin;
+      memcpy(&uin, stin, sizeof(uin));
+      if (uin.abi != RDNA4N_ABI_VERSION) {
+         kr = ACD_KR_UNSUPPORTED;
+         goto out;
+      }
+      if (uin.flags != 0 || uin.reserved != 0 ||
+          (uin.queue_type != RDNA4N_UMQ_TYPE_GFX && uin.queue_type != RDNA4N_UMQ_TYPE_COMPUTE) ||
+          uin.ring_size_bytes < 16384u || uin.ring_size_bytes > 262144u ||
+          (uin.ring_size_bytes & (uin.ring_size_bytes - 1u)) != 0u ||
+          (uin.queue_type == RDNA4N_UMQ_TYPE_COMPUTE && uin.eop_gpu_va == 0ull)) {
+         kr = ACD_KR_BAD_ARGUMENT;
+         goto out;
+      }
+      if (!ib_covered(m, uin.ring_gpu_va, uin.ring_size_bytes) ||
+          !ib_covered(m, uin.rptr_gpu_va, 8ull) ||
+          !ib_covered(m, uin.wptr_gpu_va, 8ull) ||
+          (uin.eop_gpu_va != 0ull && !ib_covered(m, uin.eop_gpu_va, 4096ull))) {
+         kr = ACD_KR_NOT_PERMITTED;
+         goto out;
+      }
+      int slot = -1;
+      for (int i = 0; i < 2; i++) {
+         if (!m->umq[i].active) {
+            slot = i;
+            break;
+         }
+      }
+      if (slot < 0) {
+         kr = ACD_KR_BUSY;
+         goto out;
+      }
+      const uint32_t page_idx = 1u;
+      const uint32_t base_off = (uin.queue_type == RDNA4N_UMQ_TYPE_GFX) ? 0x480u : 0x000u;
+      const uint32_t in_page = base_off + (uint32_t)slot * 64u;
+      const uint32_t qid = ++m->next_umq_id;
+      m->umq[slot].active = true;
+      m->umq[slot].queue_id = qid;
+      m->umq[slot].queue_type = uin.queue_type;
+      m->umq[slot].doorbell_in_page_offset = in_page;
+      struct rdna4n_umq_create_out uout = {
+         .queue_id = qid,
+         .status = 0,
+         .doorbell_page_index = page_idx,
+         .doorbell_dword_offset = page_idx * 1024u + (in_page >> 2),
+         .doorbell_bar2_byte_offset = (uint64_t)page_idx * 4096ull,
+         .doorbell_in_page_offset = in_page,
+         .map_handle = RDNA4N_MEM_UMQ_DOORBELL_PAGE,
+      };
+      memcpy(stout, &uout, sizeof(uout));
+      *stoutsz = sizeof(uout);
+      break;
+   }
+   case ACD_SEL_UMQ_DESTROY: {
+      NEED(shape(1, 0, 0, 0));
+      if (sin[0] == 0 || sin[0] > UINT32_MAX) {
+         kr = ACD_KR_BAD_ARGUMENT;
+         goto out;
+      }
+      bool found = false;
+      for (int i = 0; i < 2; i++) {
+         if (m->umq[i].active && m->umq[i].queue_id == (uint32_t)sin[0]) {
+            m->umq[i].active = false;
+            m->umq[i].queue_id = 0;
+            found = true;
+            break;
+         }
+      }
+      if (!found)
+         kr = ACD_KR_NOT_FOUND;
+      break;
+   }
    default:
       kr = ACD_KR_BAD_ARGUMENT;
       break;
@@ -880,17 +971,35 @@ mock_map(void *ctx, uint32_t handle, bool write_combine, void **addr, size_t *si
    struct mock *m = ctx;
    pthread_mutex_lock(&m->lock);
    int kr;
-   struct mock_bo *b = m->hello ? find_bo(m, handle) : NULL;
-   if (!m->hello)
+   if (!m->hello) {
       kr = ACD_KR_NOT_READY;
-   else if (!b)
-      kr = ACD_KR_NOT_FOUND;
-   else if (b->bits & RDNA4N_PLACED_HI_POOL)
+   } else if (handle == RDNA4N_MEM_BAR2_DOORBELL_DENY) {
       kr = ACD_KR_NOT_PERMITTED;
-   else {
-      *addr = b->mem;
-      *size = b->size;
-      kr = ACD_KR_SUCCESS;
+   } else if (handle == RDNA4N_MEM_UMQ_DOORBELL_PAGE) {
+      if (!m->umq[0].active && !m->umq[1].active) {
+         kr = ACD_KR_NOT_FOUND;
+      } else {
+         if (!m->umq_doorbell)
+            m->umq_doorbell = calloc(1, 4096);
+         if (!m->umq_doorbell) {
+            kr = ACD_KR_NO_MEMORY;
+         } else {
+            *addr = m->umq_doorbell;
+            *size = 4096;
+            kr = ACD_KR_SUCCESS;
+         }
+      }
+   } else {
+      struct mock_bo *b = find_bo(m, handle);
+      if (!b)
+         kr = ACD_KR_NOT_FOUND;
+      else if (b->bits & RDNA4N_PLACED_HI_POOL)
+         kr = ACD_KR_NOT_PERMITTED;
+      else {
+         *addr = b->mem;
+         *size = b->size;
+         kr = ACD_KR_SUCCESS;
+      }
    }
    pthread_mutex_unlock(&m->lock);
    return kr;
@@ -912,6 +1021,7 @@ mock_close(void *ctx)
             free(m->bo[h].mem);
       free(m->bo);
    }
+   free(m->umq_doorbell);
    fprintf(stderr, "radv-darwin: mock client closed: %llu submits, %llu seqs\n",
            (unsigned long long)m->submits, (unsigned long long)m->emitted);
    pthread_mutex_destroy(&m->lock);
