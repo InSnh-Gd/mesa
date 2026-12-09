@@ -67,6 +67,7 @@ struct spirv_to_nir_options {
    bool amd_shader_ballot;
    bool amd_trinary_minmax;
    bool amd_shader_explicit_vertex_parameter;
+   bool garnet_rdna4_swmmac;
 
    /* Whether or not printf is supported */
    bool printf;

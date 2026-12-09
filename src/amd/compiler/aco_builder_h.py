@@ -610,6 +610,39 @@ public:
       else
          return vop2(aco_opcode::v_writelane_b32, dst, val, lane, vsrc);
    }
+
+   Result swmmac(aco_opcode opcode, Definition dst, Op a, Op b, Op idx, Op c,
+                 bool index_key = false, bitarray8 neg_lo = 0, bitarray8 neg_hi = 0,
+                 bool clamp = false)
+   {
+      assert(is_swmmac_opcode(opcode));
+      assert(!(opcode == aco_opcode::v_swmmac_i32_16x16x64_iu4 && program->wave_size == 32 &&
+               index_key));
+      auto to_vgpr = [&](Op op, RegClass rc) -> Op {
+         if ((op.op.isTemp() && op.op.regClass().type() == RegType::vgpr) ||
+             (op.op.isFixed() && op.op.physReg() >= 256))
+            return op;
+         if (op.op.isConstant() && rc.size() > 1) {
+            aco_ptr<Instruction> vec{
+               create_instruction(aco_opcode::p_create_vector, Format::PSEUDO, rc.size(), 1)};
+            for (unsigned i = 0; i < rc.size(); i++)
+               vec->operands[i] = op.op;
+            vec->definitions[0] = def(rc);
+            return insert(std::move(vec)).def(0).getTemp();
+         }
+         return copy(def(rc), op);
+      };
+      a = to_vgpr(a, a.op.hasRegClass() ? RegClass(RegType::vgpr, a.op.size()) : v1);
+      b = to_vgpr(b, b.op.hasRegClass() ? RegClass(RegType::vgpr, b.op.size()) : v1);
+      idx = to_vgpr(idx, v1);
+      c = to_vgpr(c, dst.regClass());
+      Result res = vop3p(opcode, dst, a, b, idx, c, index_key ? 0x1 : 0x0, 0x7);
+      VALU_instruction& vop3p_instr = res->valu();
+      vop3p_instr.neg_lo = neg_lo;
+      vop3p_instr.neg_hi = neg_hi;
+      vop3p_instr.clamp = clamp;
+      return res;
+   }
 <%
 import itertools
 formats = [("pseudo", [Format.PSEUDO], list(itertools.product(range(5), range(7))) + [(8, 1), (1, 8), (1, 7)]),
@@ -636,7 +669,7 @@ formats = [("pseudo", [Format.PSEUDO], list(itertools.product(range(5), range(7)
            ("vopc", [Format.VOPC], itertools.product([1, 2], [2])),
            ("vopc_sdwa", [Format.VOPC, Format.SDWA], itertools.product([1, 2], [2])),
            ("vop3", [Format.VOP3], [(1, 3), (1, 2), (1, 1), (2, 2)]),
-           ("vop3p", [Format.VOP3P], [(1, 2), (1, 3)]),
+           ("vop3p", [Format.VOP3P], [(1, 2), (1, 3), (1, 4)]),
            ("vopd", [Format.VOPD], [(2, 2), (2, 3), (2, 4), (2, 5), (2, 6)]),
            ("vinterp_inreg", [Format.VINTERP_INREG], [(1, 3)]),
            ("vintrp", [Format.VINTRP], [(1, 2), (1, 3)]),

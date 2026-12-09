@@ -215,3 +215,97 @@ vtn_handle_amd_shader_explicit_vertex_parameter_instruction(struct vtn_builder *
 
    return true;
 }
+
+/* SPV_GARNET_rdna4_swmmac:
+ *   %res = OpExtInst %ResType %set <op 0..10> %A %B %idx %C [%flags_const]
+ *
+ * Opcodes 0..10 map 1:1 to GFX12 VOP3P 0x50..0x5a (v_swmmac_*).
+ * Flags bitmask:
+ *   bit 0 (0x1): index_key (0 = idx[15:0], 1 = idx[31:16]; illegal on Wave32 op 6)
+ *   bit 1 (0x2): a_signed  (integer ops 4..6 only -> neg_lo[0])
+ *   bit 2 (0x4): b_signed  (integer ops 4..6 only -> neg_lo[1])
+ *   bit 3 (0x8): clamp     (integer ops 4..6 only -> saturating i32)
+ */
+bool
+vtn_handle_garnet_rdna4_swmmac_instruction(struct vtn_builder *b, SpvOp ext_opcode,
+                                           const uint32_t *w, unsigned count)
+{
+   static const struct {
+      uint8_t w32_d, w32_a, w32_b;
+      uint8_t w64_d, w64_a, w64_b;
+      bool is_int;
+   } swmmac_specs[11] = {
+      /* 0: f32_16x16x32_f16     */ {8, 4, 8, 4, 2, 4, false},
+      /* 1: f32_16x16x32_bf16    */ {8, 4, 8, 4, 2, 4, false},
+      /* 2: f16_16x16x32_f16     */ {4, 4, 8, 2, 2, 4, false},
+      /* 3: bf16_16x16x32_bf16   */ {4, 4, 8, 2, 2, 4, false},
+      /* 4: i32_16x16x32_iu8     */ {8, 2, 4, 4, 1, 2, true},
+      /* 5: i32_16x16x32_iu4     */ {8, 1, 2, 4, 1, 1, true},
+      /* 6: i32_16x16x64_iu4     */ {8, 2, 4, 4, 1, 2, true},
+      /* 7: f32_16x16x32_fp8_fp8 */ {8, 2, 4, 4, 1, 2, false},
+      /* 8: f32_16x16x32_fp8_bf8 */ {8, 2, 4, 4, 1, 2, false},
+      /* 9: f32_16x16x32_bf8_fp8 */ {8, 2, 4, 4, 1, 2, false},
+      /* 10: f32_16x16x32_bf8_bf8*/ {8, 2, 4, 4, 1, 2, false},
+   };
+
+   const uint32_t op = (uint32_t)ext_opcode;
+   vtn_fail_if(op >= ARRAY_SIZE(swmmac_specs),
+               "SPV_GARNET_rdna4_swmmac: invalid opcode %u (expected 0..10)", op);
+   vtn_fail_if(count != 9 && count != 10,
+               "SPV_GARNET_rdna4_swmmac: expected 4 or 5 operands (A, B, idx, C[, flags])");
+
+   const uint32_t flags = count == 10 ? vtn_constant_uint(b, w[9]) : 0u;
+   const uint32_t allowed_flags = swmmac_specs[op].is_int ? 0xfu : 0x1u;
+   vtn_fail_if(flags & ~allowed_flags,
+               "SPV_GARNET_rdna4_swmmac: invalid flags 0x%x for opcode %u", flags, op);
+
+   const struct glsl_type *dest_type = vtn_get_type(b, w[1])->type;
+   vtn_fail_if(!glsl_type_is_vector_or_scalar(dest_type) || glsl_get_bit_size(dest_type) != 32,
+               "SPV_GARNET_rdna4_swmmac: result type must be a 32-bit vector");
+
+   nir_def *a = vtn_get_nir_ssa(b, w[5]);
+   nir_def *b_src = vtn_get_nir_ssa(b, w[6]);
+   nir_def *idx = vtn_get_nir_ssa(b, w[7]);
+   nir_def *c = vtn_get_nir_ssa(b, w[8]);
+
+   vtn_fail_if(a->bit_size != 32 || b_src->bit_size != 32 ||
+               idx->bit_size != 32 || c->bit_size != 32,
+               "SPV_GARNET_rdna4_swmmac: all operands must have 32-bit components");
+   vtn_fail_if(idx->num_components != 1,
+               "SPV_GARNET_rdna4_swmmac: idx operand must be a 32-bit scalar");
+
+   const unsigned d_comps = glsl_get_vector_elements(dest_type);
+   vtn_fail_if(c->num_components != d_comps,
+               "SPV_GARNET_rdna4_swmmac: C operand component count must match result");
+
+   const bool match_w32 = d_comps == swmmac_specs[op].w32_d &&
+                          a->num_components == swmmac_specs[op].w32_a &&
+                          b_src->num_components == swmmac_specs[op].w32_b;
+   const bool match_w64 = d_comps == swmmac_specs[op].w64_d &&
+                          a->num_components == swmmac_specs[op].w64_a &&
+                          b_src->num_components == swmmac_specs[op].w64_b;
+   vtn_fail_if(!match_w32 && !match_w64,
+               "SPV_GARNET_rdna4_swmmac: operand counts (%u,%u,%u) do not match Wave32 or Wave64 layout for op %u",
+               d_comps, a->num_components, b_src->num_components, op);
+   const uint8_t op_wave_size = match_w32 ? 32 : 64;
+   vtn_fail_if(b->swmmac_wave_size && b->swmmac_wave_size != op_wave_size,
+               "SPV_GARNET_rdna4_swmmac: cannot mix Wave32 and Wave64 layouts in one shader");
+   b->swmmac_wave_size = op_wave_size;
+   vtn_fail_if(match_w32 && op == 6 && (flags & 0x1u),
+               "SPV_GARNET_rdna4_swmmac: index_key:1 is illegal for Wave32 v_swmmac_i32_16x16x64_iu4");
+
+   nir_intrinsic_instr *intrin = nir_intrinsic_instr_create(b->nb.shader, nir_intrinsic_swmmac_amd);
+   intrin->num_components = d_comps;
+   nir_def_init(&intrin->instr, &intrin->def, d_comps, 32);
+   intrin->src[0] = nir_src_for_ssa(a);
+   intrin->src[1] = nir_src_for_ssa(b_src);
+   intrin->src[2] = nir_src_for_ssa(idx);
+   intrin->src[3] = nir_src_for_ssa(c);
+   nir_intrinsic_set_base(intrin, op);
+   nir_intrinsic_set_flags(intrin, flags);
+
+   nir_builder_instr_insert(&b->nb, &intrin->instr);
+   vtn_push_nir_ssa(b, w[2], &intrin->def);
+
+   return true;
+}

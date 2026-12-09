@@ -1679,3 +1679,56 @@ BEGIN_TEST(assembler.gfx11_7)
 
    finish_assembler_test();
 END_TEST
+
+BEGIN_TEST(assembler.gfx12.swmmac_4op)
+   if (!setup_cs(NULL, GFX12, CHIP_UNKNOWN, "", 32))
+      return;
+
+   Definition dst_v0_8(PhysReg(256 + 0), v8);
+   Definition dst_v0_4(PhysReg(256 + 0), v4);
+   Operand op_c_8(PhysReg(256 + 0), v8);
+   Operand op_c_4(PhysReg(256 + 0), v4);
+   Operand op_a_4(PhysReg(256 + 8), v4);
+   Operand op_a_2(PhysReg(256 + 8), v2);
+   Operand op_a_1(PhysReg(256 + 8), v1);
+   Operand op_b_8(PhysReg(256 + 12), v8);
+   Operand op_b_4(PhysReg(256 + 12), v4);
+   Operand op_b_2(PhysReg(256 + 12), v2);
+   Operand op_idx(PhysReg(256 + 20), v1);
+
+   //>> BB0:
+   //! v_swmmac_f32_16x16x32_f16 v[0:7], v[8:11], v[12:19], v20 ; cc504000 1c521908
+   //! v_swmmac_f32_16x16x32_bf16 v[0:7], v[8:11], v[12:19], v20 ; cc514000 1c521908
+   //! v_swmmac_f16_16x16x32_f16 v[0:3], v[8:11], v[12:19], v20 ; cc524000 1c521908
+   //! v_swmmac_bf16_16x16x32_bf16 v[0:3], v[8:11], v[12:19], v20 ; cc534000 1c521908
+   //! v_swmmac_i32_16x16x32_iu8 v[0:7], v[8:9], v[12:15], v20 ; cc544000 1c521908
+   //! v_swmmac_i32_16x16x32_iu4 v[0:7], v8, v[12:13], v20 ; cc554000 1c521908
+   //! v_swmmac_i32_16x16x64_iu4 v[0:7], v[8:9], v[12:15], v20 ; cc564000 1c521908
+   //! v_swmmac_f32_16x16x32_fp8_fp8 v[0:7], v[8:9], v[12:15], v20 ; cc574000 1c521908
+   //! v_swmmac_f32_16x16x32_fp8_bf8 v[0:7], v[8:9], v[12:15], v20 ; cc584000 1c521908
+   //! v_swmmac_f32_16x16x32_bf8_fp8 v[0:7], v[8:9], v[12:15], v20 ; cc594000 1c521908
+   //! v_swmmac_f32_16x16x32_bf8_bf8 v[0:7], v[8:9], v[12:15], v20 ; cc5a4000 1c521908
+   bld.swmmac(aco_opcode::v_swmmac_f32_16x16x32_f16, dst_v0_8, op_a_4, op_b_8, op_idx, op_c_8);
+   bld.swmmac(aco_opcode::v_swmmac_f32_16x16x32_bf16, dst_v0_8, op_a_4, op_b_8, op_idx, op_c_8);
+   bld.swmmac(aco_opcode::v_swmmac_f16_16x16x32_f16, dst_v0_4, op_a_4, op_b_8, op_idx, op_c_4);
+   bld.swmmac(aco_opcode::v_swmmac_bf16_16x16x32_bf16, dst_v0_4, op_a_4, op_b_8, op_idx, op_c_4);
+   bld.swmmac(aco_opcode::v_swmmac_i32_16x16x32_iu8, dst_v0_8, op_a_2, op_b_4, op_idx, op_c_8);
+   bld.swmmac(aco_opcode::v_swmmac_i32_16x16x32_iu4, dst_v0_8, op_a_1, op_b_2, op_idx, op_c_8);
+   bld.swmmac(aco_opcode::v_swmmac_i32_16x16x64_iu4, dst_v0_8, op_a_2, op_b_4, op_idx, op_c_8);
+   bld.swmmac(aco_opcode::v_swmmac_f32_16x16x32_fp8_fp8, dst_v0_8, op_a_2, op_b_4, op_idx, op_c_8);
+   bld.swmmac(aco_opcode::v_swmmac_f32_16x16x32_fp8_bf8, dst_v0_8, op_a_2, op_b_4, op_idx, op_c_8);
+   bld.swmmac(aco_opcode::v_swmmac_f32_16x16x32_bf8_fp8, dst_v0_8, op_a_2, op_b_4, op_idx, op_c_8);
+   bld.swmmac(aco_opcode::v_swmmac_f32_16x16x32_bf8_bf8, dst_v0_8, op_a_2, op_b_4, op_idx, op_c_8);
+
+   /* Verify index_key:1 (DW0 bit 11), neg_lo (signed A/B), and clamp (DW0 bit 15). */
+   //! v_swmmac_f32_16x16x32_f16 v[0:7], v[8:11], v[12:19], v20 index_key:1 ; cc504800 1c521908
+   //! v_swmmac_i32_16x16x32_iu8 v[0:7], v[8:9], v[12:15], v20 index_key:1 neg_lo:[1,1,0] clamp ; cc54c800 7c521908
+   //! v_swmmac_i32_16x16x64_iu4 v[0:7], v[8:9], v[12:15], v20 neg_lo:[1,0,0] ; cc564000 3c521908
+   bld.swmmac(aco_opcode::v_swmmac_f32_16x16x32_f16, dst_v0_8, op_a_4, op_b_8, op_idx, op_c_8, true);
+   bld.swmmac(aco_opcode::v_swmmac_i32_16x16x32_iu8, dst_v0_8, op_a_2, op_b_4, op_idx, op_c_8, true,
+              0x3, 0x0, true);
+   bld.swmmac(aco_opcode::v_swmmac_i32_16x16x64_iu4, dst_v0_8, op_a_2, op_b_4, op_idx, op_c_8,
+              false, 0x1, 0x0, false);
+
+   finish_assembler_test();
+END_TEST

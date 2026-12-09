@@ -733,6 +733,9 @@ struct vtn_builder {
    /* Shader hash stored by dxvk/vkd3d-proton in OpString */
    enum shader_info_hash_type shader_hash_type;
    uint64_t shader_hash;
+
+   /* Wave size (32 or 64) inferred from SPV_GARNET_rdna4_swmmac operands, 0 if unused */
+   uint8_t swmmac_wave_size;
 };
 
 const char *
@@ -1073,6 +1076,9 @@ bool vtn_handle_amd_shader_explicit_vertex_parameter_instruction(struct vtn_buil
                                                                  SpvOp ext_opcode,
                                                                  const uint32_t *words,
                                                                  unsigned count);
+
+bool vtn_handle_garnet_rdna4_swmmac_instruction(struct vtn_builder *b, SpvOp ext_opcode,
+                                                const uint32_t *w, unsigned count);
 
 SpvMemorySemanticsMask vtn_mode_to_memory_semantics(enum vtn_variable_mode mode);
 

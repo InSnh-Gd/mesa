@@ -2352,3 +2352,47 @@ BEGIN_TEST(insert_nops.fpatomic_to_denorm_mode)
       finish_insert_nops_test();
    }
 END_TEST
+
+BEGIN_TEST(insert_nops.swmmac_raw_gfx12)
+   if (!setup_cs(NULL, GFX12, CHIP_UNKNOWN, "", 32))
+      return;
+
+   Operand A(PhysReg(256 + 0), v4);
+   Operand B(PhysReg(256 + 8), v8);
+   Operand Idx(PhysReg(256 + 16), v1);
+   Operand C(PhysReg(256 + 20), v8);
+
+   /* RAW hazard on operands[2] (sparse idx) -> must insert v_nop. */
+   //>> p_unit_test 0
+   //! v8: %_:v[20-27] = v_swmmac_f32_16x16x32_f16 %_:v[0-3], %_:v[8-15], %_:v[16], %_:v[20-27]
+   //! v_nop
+   //! v8: %_:v[32-39] = v_swmmac_f32_16x16x32_f16 %_:v[0-3], %_:v[8-15], %_:v[20], %_:v[32-39]
+   bld.pseudo(aco_opcode::p_unit_test, Operand::c32(0));
+   bld.vop3p(aco_opcode::v_swmmac_f32_16x16x32_f16, Definition(C.physReg(), C.regClass()), A, B,
+             Idx, C, 0x0, 0x7);
+   bld.vop3p(aco_opcode::v_swmmac_f32_16x16x32_f16, Definition(PhysReg(256 + 32), v8), A, B,
+             Operand(PhysReg(256 + 20), v1), Operand(PhysReg(256 + 32), v8), 0x0, 0x7);
+
+   /* RAW hazard on operands[0] (A) -> must insert v_nop. */
+   //! p_unit_test 1
+   //! v8: %_:v[20-27] = v_swmmac_f32_16x16x32_f16 %_:v[0-3], %_:v[8-15], %_:v[16], %_:v[20-27]
+   //! v_nop
+   //! v8: %_:v[32-39] = v_swmmac_f32_16x16x32_f16 %_:v[20-23], %_:v[8-15], %_:v[16], %_:v[32-39]
+   bld.pseudo(aco_opcode::p_unit_test, Operand::c32(1));
+   bld.vop3p(aco_opcode::v_swmmac_f32_16x16x32_f16, Definition(C.physReg(), C.regClass()), A, B,
+             Idx, C, 0x0, 0x7);
+   bld.vop3p(aco_opcode::v_swmmac_f32_16x16x32_f16, Definition(PhysReg(256 + 32), v8),
+             Operand(PhysReg(256 + 20), v4), B, Idx, Operand(PhysReg(256 + 32), v8), 0x0, 0x7);
+
+   /* Accumulator chaining (same vdst/C, disjoint A/B/idx) -> no v_nop. */
+   //! p_unit_test 2
+   //! v8: %_:v[20-27] = v_swmmac_f32_16x16x32_f16 %_:v[0-3], %_:v[8-15], %_:v[16], %_:v[20-27]
+   //! v8: %_:v[20-27] = v_swmmac_f32_16x16x32_f16 %_:v[0-3].yy, %_:v[8-15], %_:v[16], %_:v[20-27]
+   bld.pseudo(aco_opcode::p_unit_test, Operand::c32(2));
+   bld.vop3p(aco_opcode::v_swmmac_f32_16x16x32_f16, Definition(C.physReg(), C.regClass()), A, B,
+             Idx, C, 0x0, 0x7);
+   bld.vop3p(aco_opcode::v_swmmac_f32_16x16x32_f16, Definition(C.physReg(), C.regClass()), A, B,
+             Idx, C, 0x1, 0x7);
+
+   finish_insert_nops_test();
+END_TEST
