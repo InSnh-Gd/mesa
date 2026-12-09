@@ -128,6 +128,9 @@ struct radv_physical_device {
    /* Whether to inline the compute dispatch size in user sgprs. */
    bool load_grid_size_from_user_sgpr;
 
+   /* Whether GFX12 intra-CB GPU->GPU shader barriers may skip whole-L2 flushes. */
+   bool gfx12_l2_barrier_opt;
+
    /* Number of threads per wave. */
    uint8_t ps_wave_size;
    uint8_t cs_wave_size;
