@@ -266,6 +266,9 @@ if with_amdgpu_darwin
   libradv_files += files(
     'radv_darwin_argument_limits.c',
     'radv_darwin_argument_limits_core.h',
+    'winsys/amdgpu/radv_darwin_pm4.c',
+    'winsys/amdgpu/radv_darwin_pm4.h',
+    'winsys/amdgpu/radv_darwin_pm4_validate.h',
     'winsys/amdgpu/radv_darwin_scanout.c',
     'winsys/amdgpu/radv_darwin_scanout.h',
   )

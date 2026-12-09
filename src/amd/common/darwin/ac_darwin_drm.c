@@ -91,6 +91,8 @@ struct acd_core {
    struct acd_kext *kext; /* NULL in the HOST_BO stand-in */
    struct amdgpu_va_manager *va_mgr;
    struct acd_umq_mgr umq;
+   pthread_mutex_t pm4_lock;
+   uint64_t last_pm4_kern_seq[ACD_UMQ_NUM_QUEUES];
    uint32_t active_ctxs;
    struct util_sync_provider *sync; /* master; every device holds a clone */
    pthread_mutex_t bo_lock;
@@ -417,6 +419,7 @@ acd_core_create(bool host_bo, struct acd_core **out)
    if (!c)
       return -ENOMEM;
    pthread_mutex_init(&c->bo_lock, NULL);
+   pthread_mutex_init(&c->pm4_lock, NULL);
    c->refcount = 1;
 
    int r;
@@ -436,6 +439,7 @@ acd_core_create(bool host_bo, struct acd_core **out)
    if (r) {
       free(c->bos);
       acd_kext_destroy(c->kext);
+      pthread_mutex_destroy(&c->pm4_lock);
       pthread_mutex_destroy(&c->bo_lock);
       free(c);
       return r;
@@ -457,6 +461,7 @@ acd_core_create(bool host_bo, struct acd_core **out)
          c->sync->finalize(c->sync);
       free(c->bos);
       acd_kext_destroy(c->kext);
+      pthread_mutex_destroy(&c->pm4_lock);
       pthread_mutex_destroy(&c->bo_lock);
       free(c);
       return -ENOMEM;
@@ -485,6 +490,7 @@ acd_core_destroy(struct acd_core *c)
    }
    acd_kext_destroy(c->kext); /* IOServiceClose */
    c->sync->finalize(c->sync); /* clones keep the syncobj state alive as long as they need it */
+   pthread_mutex_destroy(&c->pm4_lock);
    pthread_mutex_destroy(&c->bo_lock);
    free(c);
 }
@@ -1769,4 +1775,174 @@ acd_bo_import_handle(acd_device_handle dev, uint32_t bo_handle, uint64_t bo_size
    }
    *bo = b;
    return 0;
+}
+
+int
+acd_submit_pm4_timeline(acd_device_handle dev, const struct acd_cs_plan *plan,
+                        const struct rdna4n_timeline_dep *waits, uint32_t num_waits,
+                        const struct rdna4n_timeline_dep *signals, uint32_t num_signals,
+                        uint64_t timeout_ns, struct rdna4n_cs_timeline_out *out)
+{
+   if (!dev || !dev->core || !plan || !out)
+      return -EINVAL;
+   memset(out, 0, sizeof(*out));
+   struct acd_core *core = dev->core;
+   if (!core->kext)
+      return -ENODEV;
+   if (!plan->ibs || plan->n_ibs == 0u || plan->n_ibs > RDNA4N_MAX_IBS)
+      return -EINVAL;
+   if (num_waits > RDNA4N_TIMELINE_MAX_DEPS || num_signals > RDNA4N_TIMELINE_MAX_DEPS ||
+       (num_waits > 0u && !waits) || (num_signals > 0u && !signals))
+      return -EINVAL;
+
+   uint32_t n_gfx = 0u, n_comp = 0u;
+   for (uint32_t i = 0u; i < plan->n_ibs; i++) {
+      if (plan->ibs[i].ip_type == AMDGPU_HW_IP_GFX)
+         n_gfx++;
+      else if (plan->ibs[i].ip_type == AMDGPU_HW_IP_COMPUTE)
+         n_comp++;
+      else
+         return -EINVAL;
+   }
+   if ((n_gfx > 0u && n_comp > 0u) || (n_gfx == 0u && n_comp == 0u))
+      return -EINVAL;
+
+   const bool is_comp = n_comp > 0u;
+   const uint32_t expected_mask = is_comp ? (1u << ACD_RING_COMPUTE) : (1u << ACD_RING_GFX);
+   if (plan->ring_mask != 0u && plan->ring_mask != expected_mask)
+      return -EINVAL;
+
+   const uint32_t qtype = is_comp ? RDNA4N_UMQ_TYPE_COMPUTE : RDNA4N_UMQ_TYPE_GFX;
+
+   pthread_mutex_lock(&core->pm4_lock);
+
+   /* Route eligible 0-wait / 0-signal PM4 submissions through Same-VMID UMQ. */
+   if (num_waits == 0u && num_signals == 0u && !plan->has_fence && core->umq.enabled) {
+      if (core->last_pm4_kern_seq[qtype] != 0ull) {
+         const uint64_t dl = acd_kext_now_ns(core->kext) + ACD_CS_DEP_TIMEOUT_NS;
+         bool busy = false;
+         int dr = acd_kext_wait_deadline(core->kext, core->last_pm4_kern_seq[qtype], dl, &busy);
+         if (dr || busy) {
+            pthread_mutex_unlock(&core->pm4_lock);
+            return dr ? dr : -ETIME;
+         }
+         core->last_pm4_kern_seq[qtype] = 0ull;
+      }
+      if (acd_umq_ensure_queue(&core->umq, qtype) == 0) {
+         uint64_t umq_seq = 0ull;
+         int r = acd_umq_submit(&core->umq, qtype, plan->ibs, plan->n_ibs, false, 0ull, &umq_seq);
+         if (r == 0) {
+            out->seqno = umq_seq;
+            out->flags = 0u;
+            pthread_mutex_unlock(&core->pm4_lock);
+            return 0;
+         }
+         if (r == -ECANCELED || r == -ETIME) {
+            pthread_mutex_unlock(&core->pm4_lock);
+            return r;
+         }
+      }
+   }
+
+   /* Switching from UMQ to kernel submit: drain in-flight UMQ work on this queue first. */
+   const uint64_t active_umq_seq = acd_umq_last_seq(&core->umq, qtype);
+   if (active_umq_seq != 0ull) {
+      const uint64_t dl = acd_kext_now_ns(core->kext) + ACD_CS_DEP_TIMEOUT_NS;
+      bool busy = false;
+      int dr = acd_umq_wait_deadline(&core->umq, active_umq_seq, dl, &busy);
+      if (dr || busy) {
+         pthread_mutex_unlock(&core->pm4_lock);
+         return dr ? dr : -ETIME;
+      }
+   }
+
+   const bool has_tl = (core->info_flags & RDNA4N_CAP_TIMELINE_SYNCOBJ) != 0u &&
+                       acd_kext_abi_at_least(core->kext, 2u, 0u);
+   if ((num_waits > 0u || num_signals > 0u) && !has_tl) {
+      pthread_mutex_unlock(&core->pm4_lock);
+      return -ENOSYS;
+   }
+
+   int r;
+   if (has_tl) {
+      r = acd_kext_submit_timeline(core->kext, plan->ctx_id, plan->ibs, plan->n_ibs,
+                                   plan->has_fence, plan->fence_handle, plan->fence_offset,
+                                   waits, num_waits, signals, num_signals, timeout_ns, out);
+      if (r == 0 && (out->flags & RDNA4N_CS_TL_OUT_DEFERRED) == 0u && out->seqno != 0ull)
+         core->last_pm4_kern_seq[qtype] = out->seqno;
+   } else {
+      uint64_t seq = 0ull;
+      r = acd_kext_submit(core->kext, plan, &seq);
+      if (r == 0) {
+         out->seqno = seq;
+         out->flags = 0u;
+         if (seq != 0ull)
+            core->last_pm4_kern_seq[qtype] = seq;
+      }
+   }
+
+   if (r == 0 && is_comp && out->seqno != 0ull && out->seqno != RDNA4N_SEQ_LAST &&
+       (out->seqno & RDNA4N_SEQ_RING_COMPUTE) != 0ull) {
+      uint64_t cur = __atomic_load_n(&core->last_compute_seq, __ATOMIC_RELAXED);
+      while ((out->seqno & ~RDNA4N_SEQ_RING_COMPUTE) > (cur & ~RDNA4N_SEQ_RING_COMPUTE) &&
+             !__atomic_compare_exchange_n(&core->last_compute_seq, &cur, out->seqno, false,
+                                          __ATOMIC_RELEASE, __ATOMIC_RELAXED))
+         ;
+   }
+
+   pthread_mutex_unlock(&core->pm4_lock);
+   return r;
+}
+
+int
+acd_submit_pm4_plan(acd_device_handle dev, const struct acd_cs_plan *plan, uint64_t *out_seqno)
+{
+   struct rdna4n_cs_timeline_out out;
+   int r = acd_submit_pm4_timeline(dev, plan, NULL, 0u, NULL, 0u, 0ull, &out);
+   if (r != 0)
+      return r;
+   if (out_seqno)
+      *out_seqno = out.seqno;
+   return 0;
+}
+
+int
+acd_wait_seqno(acd_device_handle dev, uint64_t seqno, uint64_t timeout_ns, bool *busy)
+{
+   if (!dev || !dev->core || !busy)
+      return -EINVAL;
+   *busy = false;
+   if (seqno == 0ull)
+      return 0;
+   struct acd_core *core = dev->core;
+   if (!core->kext)
+      return -ENODEV;
+
+   uint64_t abs_deadline = ACD_TIMEOUT_INFINITE;
+   if (timeout_ns == 0ull) {
+      abs_deadline = 0ull;
+   } else if (timeout_ns != ACD_TIMEOUT_INFINITE) {
+      const uint64_t now = acd_kext_now_ns(core->kext);
+      abs_deadline = (timeout_ns > UINT64_MAX - now) ? ACD_TIMEOUT_INFINITE : (now + timeout_ns);
+   }
+
+   if (seqno != RDNA4N_SEQ_LAST && (seqno & ACD_SEQ_RING_UMQ) != 0ull) {
+      if (timeout_ns == 0ull)
+         return acd_umq_wait_seq(&core->umq, seqno, 0ull, busy, NULL);
+      return acd_umq_wait_deadline(&core->umq, seqno, abs_deadline, busy);
+   }
+
+   int r = (timeout_ns == 0ull) ? acd_kext_wait_seq(core->kext, seqno, 0ull, busy, NULL)
+                                : acd_kext_wait_deadline(core->kext, seqno, abs_deadline, busy);
+   if (!r && !*busy && seqno == RDNA4N_SEQ_LAST) {
+      const uint32_t qtypes[2] = {RDNA4N_UMQ_TYPE_GFX, RDNA4N_UMQ_TYPE_COMPUTE};
+      for (unsigned i = 0u; i < 2u && !r && !*busy; i++) {
+         const uint64_t useq = acd_umq_last_seq(&core->umq, qtypes[i]);
+         if (useq != 0ull) {
+            r = (timeout_ns == 0ull) ? acd_umq_wait_seq(&core->umq, useq, 0ull, busy, NULL)
+                                     : acd_umq_wait_deadline(&core->umq, useq, abs_deadline, busy);
+         }
+      }
+   }
+   return r;
 }
