@@ -5,9 +5,15 @@
  */
 
 #include "wsi_common_metal_layer.h"
+#include "wsi_common_metal_iosurface.h"
+#include "wsi_common_metal_timing.h"
 
 #include "vk_format.h"
 
+#import <CoreGraphics/CGDirectDisplay.h>
+#import <IOKit/IOKitLib.h>
+#import <IOSurface/IOSurface.h>
+#import <QuartzCore/CABase.h>
 #import <QuartzCore/CAMetalLayer.h>
 #import <Metal/Metal.h>
 
@@ -175,7 +181,11 @@ wsi_metal_layer_configure(const CAMetalLayer *metal_layer,
       metal_layer.allowsNextDrawableTimeout = YES;
       metal_layer.framebufferOnly = framebuffer_only;
 
-      metal_layer.maximumDrawableCount = image_count;
+      /* CAMetalLayer only permits 2 or 3 drawables; clamp larger swapchains
+       * so lazy drawable acquisition can expose more swapchain images without
+       * raising NSInvalidArgumentException. */
+      uint32_t drawable_count = image_count < 2 ? 2 : (image_count > 3 ? 3 : image_count);
+      metal_layer.maximumDrawableCount = drawable_count;
       metal_layer.drawableSize = (CGSize){.width = width, .height = height};
       metal_layer.opaque = enable_opaque;
       metal_layer.displaySyncEnabled = !enable_immediate;
@@ -304,14 +314,148 @@ wsi_metal_layer_release(const CAMetalLayer *metal_layer)
 
 void
 wsi_metal_layer_add_presented_handler(CAMetalDrawable *drawable_ptr,
-                                      void (*presented_handler)(void *, uint64_t),
-                                      void *present_info_ptr, uint64_t present_id)
+                                      wsi_metal_presented_handler_t presented_handler,
+                                      void *present_info_ptr,
+                                      uint64_t present_id,
+                                      uint64_t timing_serial,
+                                      uint32_t image_index)
 {
    @autoreleasepool {
       id<CAMetalDrawable> drawable = (id<CAMetalDrawable>)drawable_ptr;
       [drawable addPresentedHandler: ^(id<MTLDrawable> mtlDrwbl) {
-         presented_handler(present_info_ptr, present_id);
+         presented_handler(present_info_ptr, present_id, timing_serial,
+                           image_index, mtlDrwbl.presentedTime);
       }];
+   }
+}
+
+double
+wsi_metal_layer_current_media_time(void)
+{
+   return CACurrentMediaTime();
+}
+
+/* Informal protocols avoid linking AppKit into libvulkan_wsi while keeping
+ * Objective-C ABI-correct dispatch (including struct returns on x86_64). */
+@protocol wsi_metal_screen_protocol
+- (NSDictionary *)deviceDescription;
+- (NSInteger)maximumFramesPerSecond;
+@end
+
+@protocol wsi_metal_window_protocol
+- (id)screen;
+- (CGRect)frame;
+@end
+
+@protocol wsi_metal_view_protocol
+- (id)window;
+@end
+
+static CGDirectDisplayID
+wsi_metal_layer_resolve_display_id(const CAMetalLayer *metal_layer,
+                                   double *out_screen_max_fps)
+{
+   CGDirectDisplayID main_id = CGMainDisplayID();
+   if (out_screen_max_fps)
+      *out_screen_max_fps = 0.0;
+
+   if (!metal_layer)
+      return main_id;
+
+   uint32_t screen_display_id = 0;
+   id window = nil;
+
+   /* Walk up the layer tree (bounded to guard against malformed hierarchies)
+    * to find an AppKit view delegate owning the hosting NSWindow. */
+   CALayer *layer = (CALayer *)metal_layer;
+   for (unsigned depth = 0; layer != nil && depth < 64u; depth++) {
+      id delegate = layer.delegate;
+      if (delegate != nil && [delegate respondsToSelector:@selector(window)]) {
+         window = [(id<wsi_metal_view_protocol>)delegate window];
+         if (window != nil)
+            break;
+      }
+      layer = layer.superlayer;
+   }
+
+   if (window != nil && [window respondsToSelector:@selector(screen)]) {
+      id screen = [(id<wsi_metal_window_protocol>)window screen];
+      if (screen != nil) {
+         if ([screen respondsToSelector:@selector(deviceDescription)]) {
+            id desc = [(id<wsi_metal_screen_protocol>)screen deviceDescription];
+            if ([desc isKindOfClass:[NSDictionary class]]) {
+               id screen_num = [(NSDictionary *)desc objectForKey:@"NSScreenNumber"];
+               if ([screen_num isKindOfClass:[NSNumber class]])
+                  screen_display_id = [(NSNumber *)screen_num unsignedIntValue];
+            }
+         }
+         if (out_screen_max_fps && [screen respondsToSelector:@selector(maximumFramesPerSecond)]) {
+            NSInteger max_fps = [(id<wsi_metal_screen_protocol>)screen maximumFramesPerSecond];
+            if (max_fps > 0)
+               *out_screen_max_fps = (double)max_fps;
+         }
+      }
+   }
+
+   if (screen_display_id != 0)
+      return (CGDirectDisplayID)screen_display_id;
+
+   if (window != nil && [window respondsToSelector:@selector(frame)]) {
+      CGRect cocoa_frame = [(id<wsi_metal_window_protocol>)window frame];
+      CGRect main_bounds = CGDisplayBounds(main_id);
+      struct wsi_metal_display_rect cg_rect = wsi_metal_cocoa_rect_to_cg_rect(
+         (struct wsi_metal_display_rect){
+            .x = cocoa_frame.origin.x,
+            .y = cocoa_frame.origin.y,
+            .width = cocoa_frame.size.width,
+            .height = cocoa_frame.size.height,
+         },
+         main_bounds.size.height);
+
+      if (cg_rect.width > 0.0 && cg_rect.height > 0.0) {
+         CGDirectDisplayID cg_ids[16];
+         uint32_t count = 0;
+         CGRect query_rect = CGRectMake(cg_rect.x, cg_rect.y, cg_rect.width, cg_rect.height);
+         if (CGGetDisplaysWithRect(query_rect, 16, cg_ids, &count) == kCGErrorSuccess && count > 0) {
+            struct wsi_metal_display_candidate candidates[16];
+            if (count > 16)
+               count = 16;
+            for (uint32_t i = 0; i < count; i++) {
+               CGRect b = CGDisplayBounds(cg_ids[i]);
+               candidates[i] = (struct wsi_metal_display_candidate){
+                  .display_id = (uint32_t)cg_ids[i],
+                  .bounds = {b.origin.x, b.origin.y, b.size.width, b.size.height},
+               };
+            }
+            return (CGDirectDisplayID)wsi_metal_select_display_id(
+               0u, &cg_rect, candidates, count, (uint32_t)main_id);
+         }
+      }
+   }
+
+   return main_id;
+}
+
+uint64_t
+wsi_metal_layer_refresh_duration_ns(const CAMetalLayer *metal_layer)
+{
+   @autoreleasepool {
+      double screen_max_fps = 0.0;
+      CGDirectDisplayID main_id = CGMainDisplayID();
+      CGDirectDisplayID display_id = wsi_metal_layer_resolve_display_id(metal_layer, &screen_max_fps);
+      CGDisplayModeRef mode = CGDisplayCopyDisplayMode(display_id);
+      if (!mode && display_id != main_id) {
+         screen_max_fps = 0.0;
+         mode = CGDisplayCopyDisplayMode(main_id);
+      }
+
+      double mode_hz = 0.0;
+      if (mode) {
+         mode_hz = CGDisplayModeGetRefreshRate(mode);
+         CGDisplayModeRelease(mode);
+      }
+
+      return wsi_metal_select_refresh_duration_ns(mode_hz, screen_max_fps);
    }
 }
 
@@ -320,8 +464,140 @@ struct wsi_metal_layer_blit_context {
    id<MTLCommandQueue> commandQueue;
 };
 
+static bool
+wsi_iokit_read_u32_prop(io_registry_entry_t entry, CFStringRef key, uint32_t *out)
+{
+   CFTypeRef prop = IORegistryEntrySearchCFProperty(
+      entry, kIOServicePlane, key, kCFAllocatorDefault,
+      kIORegistryIterateRecursively | kIORegistryIterateParents);
+   if (!prop)
+      return false;
+   bool ok = false;
+   if (CFGetTypeID(prop) == CFDataGetTypeID()) {
+      CFDataRef data = (CFDataRef)prop;
+      if (CFDataGetLength(data) >= 4) {
+         const uint8_t *b = CFDataGetBytePtr(data);
+         *out = (uint32_t)b[0] | ((uint32_t)b[1] << 8) |
+                ((uint32_t)b[2] << 16) | ((uint32_t)b[3] << 24);
+         ok = true;
+      }
+   } else if (CFGetTypeID(prop) == CFNumberGetTypeID()) {
+      uint32_t v = 0;
+      if (CFNumberGetValue((CFNumberRef)prop, kCFNumberSInt32Type, &v)) {
+         *out = v;
+         ok = true;
+      }
+   }
+   CFRelease(prop);
+   return ok;
+}
+
+static uint64_t
+wsi_iokit_find_gpu_registry_id(uint32_t vendor_id, uint32_t device_id)
+{
+   static const char *const kClasses[] = { "GarnetAccelerator", "GarnetDriver" };
+   for (unsigned i = 0; i < 2u; i++) {
+      CFMutableDictionaryRef match = IOServiceMatching(kClasses[i]);
+      if (!match)
+         continue;
+      io_iterator_t iter = IO_OBJECT_NULL;
+      if (IOServiceGetMatchingServices(0, match, &iter) != KERN_SUCCESS)
+         continue;
+      uint64_t best_id = 0;
+      io_service_t svc;
+      while ((svc = IOIteratorNext(iter)) != IO_OBJECT_NULL) {
+         uint32_t v = 0, d = 0;
+         bool ok_v = wsi_iokit_read_u32_prop(svc, CFSTR("vendor-id"), &v);
+         bool ok_d = wsi_iokit_read_u32_prop(svc, CFSTR("device-id"), &d);
+         uint64_t reg_id = 0;
+         if (IORegistryEntryGetRegistryEntryID(svc, &reg_id) == KERN_SUCCESS && reg_id != 0) {
+            if ((vendor_id == 0 || (ok_v && v == vendor_id)) &&
+                (device_id == 0 || (ok_d && d == device_id))) {
+               best_id = reg_id;
+               IOObjectRelease(svc);
+               break;
+            }
+            if (best_id == 0)
+               best_id = reg_id;
+         }
+         IOObjectRelease(svc);
+      }
+      IOObjectRelease(iter);
+      if (best_id != 0)
+         return best_id;
+   }
+   return 0;
+}
+
+static id<MTLDevice>
+wsi_metal_select_device(const CAMetalLayer *metal_layer,
+                        uint32_t vendor_id, uint32_t device_id)
+{
+   /* 1. Honor an explicitly attached layer device. */
+   if (metal_layer && metal_layer.device)
+      return [metal_layer.device retain];
+
+   /* 2. Match MTLCopyAllDevices() by registryID, then (vendor_id, device_id),
+    *    then vendor_id (preferring discrete over low-power iGPU). */
+   NSArray<id<MTLDevice>> *devices = MTLCopyAllDevices();
+   if (devices) {
+      if ([devices count] > 0) {
+         uint64_t target_reg_id = wsi_iokit_find_gpu_registry_id(vendor_id, device_id);
+         id<MTLDevice> reg_match = nil;
+         id<MTLDevice> pci_match = nil;
+         id<MTLDevice> vendor_match = nil;
+
+         for (id<MTLDevice> dev in devices) {
+            uint64_t dev_reg_id = dev.registryID;
+            if (target_reg_id != 0 && dev_reg_id == target_reg_id) {
+               reg_match = dev;
+               break;
+            }
+            if (dev_reg_id != 0 && (vendor_id != 0 || device_id != 0)) {
+               CFMutableDictionaryRef id_match = IORegistryEntryIDMatching(dev_reg_id);
+               if (id_match) {
+                  io_service_t svc = IOServiceGetMatchingService(0, id_match);
+                  if (svc != IO_OBJECT_NULL) {
+                     uint32_t v = 0, d = 0;
+                     bool ok_v = wsi_iokit_read_u32_prop(svc, CFSTR("vendor-id"), &v);
+                     bool ok_d = wsi_iokit_read_u32_prop(svc, CFSTR("device-id"), &d);
+                     IOObjectRelease(svc);
+                     if (ok_v && ok_d &&
+                         (vendor_id == 0 || v == vendor_id) &&
+                         (device_id == 0 || d == device_id)) {
+                        if (!pci_match)
+                           pci_match = dev;
+                     } else if (ok_v && vendor_id != 0 && v == vendor_id) {
+                        if (!vendor_match || (vendor_match.isLowPower && !dev.isLowPower))
+                           vendor_match = dev;
+                     }
+                  }
+               }
+            }
+         }
+
+         id<MTLDevice> picked = reg_match ?: (pci_match ?: vendor_match);
+         if (picked) {
+            [picked retain];
+            [devices release];
+            return picked;
+         }
+      }
+      [devices release];
+   }
+
+   /* 3. Fall back to layer preferredDevice, then system default device. */
+   if (metal_layer && metal_layer.preferredDevice)
+      return [metal_layer.preferredDevice retain];
+
+   return MTLCreateSystemDefaultDevice();
+}
+
 struct wsi_metal_layer_blit_context *
-wsi_create_metal_layer_blit_context(const CAMetalLayer *metal_layer, VkResult *result)
+wsi_create_metal_layer_blit_context_for_gpu(const CAMetalLayer *metal_layer,
+                                            uint32_t vendor_id,
+                                            uint32_t device_id,
+                                            VkResult *result)
 {
    @autoreleasepool {
       struct wsi_metal_layer_blit_context *context = malloc(sizeof(struct wsi_metal_layer_blit_context));
@@ -331,8 +607,7 @@ wsi_create_metal_layer_blit_context(const CAMetalLayer *metal_layer, VkResult *r
       }
       memset((void*)context, 0, sizeof(*context));
 
-      id<MTLDevice> layer_dev = metal_layer ? (metal_layer.device ?: metal_layer.preferredDevice) : nil;
-      context->device = layer_dev ? [layer_dev retain] : MTLCreateSystemDefaultDevice();
+      context->device = wsi_metal_select_device(metal_layer, vendor_id, device_id);
       if (!context->device) {
          free(context);
          *result = VK_ERROR_INITIALIZATION_FAILED;
@@ -351,6 +626,12 @@ wsi_create_metal_layer_blit_context(const CAMetalLayer *metal_layer, VkResult *r
       *result = VK_SUCCESS;
       return context;
    }
+}
+
+struct wsi_metal_layer_blit_context *
+wsi_create_metal_layer_blit_context(const CAMetalLayer *metal_layer, VkResult *result)
+{
+   return wsi_create_metal_layer_blit_context_for_gpu(metal_layer, 0, 0, result);
 }
 
 void
@@ -387,7 +668,8 @@ wsi_metal_layer_wait_blit(struct wsi_metal_pending_blit *pending)
 void
 wsi_metal_layer_blit_and_present(struct wsi_metal_layer_blit_context *context,
    CAMetalDrawable **drawable_ptr, struct wsi_metal_pending_blit *pending,
-   void *buffer, uint32_t width, uint32_t height, uint32_t row_pitch)
+   void *buffer, uint32_t width, uint32_t height, uint32_t row_pitch,
+   double target_ca_sec)
 {
    @autoreleasepool {
       if (pending && (pending->command_buffer || pending->staging_buffer))
@@ -429,7 +711,10 @@ wsi_metal_layer_blit_and_present(struct wsi_metal_layer_blit_context *context,
                destinationLevel:0
                destinationOrigin:MTLOriginMake(0, 0, 0)];
             [commandEncoder endEncoding];
-            [commandBuffer presentDrawable:drawable];
+            if (target_ca_sec > 0.0)
+               [commandBuffer presentDrawable:drawable atTime:target_ca_sec];
+            else
+               [commandBuffer presentDrawable:drawable];
             [commandBuffer commit];
             if (pending) {
                /* Keep commandBuffer and its no-copy staging wrapper alive until this
@@ -448,19 +733,90 @@ wsi_metal_layer_blit_and_present(struct wsi_metal_layer_blit_context *context,
                           mipmapLevel:0
                             withBytes:buffer
                           bytesPerRow:row_pitch];
-      [drawable present];
+      if (target_ca_sec > 0.0)
+         [drawable presentAtTime:target_ca_sec];
+      else
+         [drawable present];
    }
 }
 
 void
-wsi_metal_layer_present(CAMetalDrawable **drawable_ptr)
+wsi_metal_layer_present(CAMetalDrawable **drawable_ptr, double target_ca_sec)
 {
    @autoreleasepool {
       id<CAMetalDrawable> drawable = [(id<CAMetalDrawable>)*drawable_ptr autorelease];
-      [drawable present];
+      if (target_ca_sec > 0.0)
+         [drawable presentAtTime:target_ca_sec];
+      else
+         [drawable present];
 
       *drawable_ptr = nil;
    }
+}
+
+bool
+wsi_metal_drawable_get_iosurface_info(CAMetalDrawable *drawable_ptr,
+                                      struct wsi_metal_iosurface_info *out)
+{
+   if (!out)
+      return false;
+   memset(out, 0, sizeof(*out));
+   if (!drawable_ptr)
+      return false;
+
+   @autoreleasepool {
+      id<CAMetalDrawable> drawable = (id<CAMetalDrawable>)drawable_ptr;
+      id<MTLTexture> tex = drawable.texture;
+      if (!tex)
+         return false;
+
+      IOSurfaceRef surf = [tex iosurface];
+      if (!surf)
+         return false;
+
+      uint32_t sid = IOSurfaceGetID(surf);
+      void *base = IOSurfaceGetBaseAddressOfPlane(surf, 0);
+      if (!base)
+         base = IOSurfaceGetBaseAddress(surf);
+      size_t pitch = IOSurfaceGetBytesPerRowOfPlane(surf, 0);
+      if (!pitch)
+         pitch = IOSurfaceGetBytesPerRow(surf);
+      size_t alloc_size = IOSurfaceGetAllocSize(surf);
+      size_t width = IOSurfaceGetWidth(surf);
+      size_t height = IOSurfaceGetHeight(surf);
+
+      if (sid == 0 || !base || !pitch || !alloc_size || !width || !height)
+         return false;
+
+      /* Guardrail #2 (16091f9): CFRetain ONLY — NEVER IOSurfaceIncrementUseCount. */
+      CFRetain(surf);
+      out->iosurface_ref = (void *)surf;
+      out->iosurface_id = sid;
+      out->base_va = base;
+      out->alloc_size = alloc_size;
+      out->bytes_per_row = (uint32_t)pitch;
+      out->width = (uint32_t)width;
+      out->height = (uint32_t)height;
+      out->mtl_format = (uint32_t)tex.pixelFormat;
+      return true;
+   }
+}
+
+void
+wsi_metal_iosurface_release(void *iosurface_ref)
+{
+   if (iosurface_ref)
+      CFRelease((IOSurfaceRef)iosurface_ref);
+}
+
+void
+wsi_metal_iosurface_bump_seed(void *iosurface_ref)
+{
+   if (!iosurface_ref)
+      return;
+   IOSurfaceRef surf = (IOSurfaceRef)iosurface_ref;
+   IOSurfaceLock(surf, kIOSurfaceLockAvoidSync, NULL);
+   IOSurfaceUnlock(surf, kIOSurfaceLockAvoidSync, NULL);
 }
 
 void

@@ -68,6 +68,8 @@ struct wsi_device {
 
    VkPhysicalDeviceDrmPropertiesEXT drm_info;
    VkPhysicalDevicePCIBusInfoPropertiesEXT pci_bus_info;
+   uint32_t vendor_id;
+   uint32_t device_id;
 
    VkExternalSemaphoreHandleTypeFlags semaphore_export_handle_types;
    VkExternalSemaphoreHandleTypeFlags timeline_semaphore_export_handle_types;
@@ -164,6 +166,8 @@ struct wsi_device {
       void (*cmd_blit_image)(VkCommandBuffer cmd,
                              const VkBlitImageInfo2 *blit_info,
                              bool opaque_alpha);
+      /* Garnet Darwin zero-copy IOSurface present (Tier 1). */
+      bool enable_iosurface_present;
    } metal;
 
 
