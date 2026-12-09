@@ -303,18 +303,41 @@ acd_native_handshake(struct acd_core *c)
       c->vram_bytes = chip.vram_bytes;
    }
 
-   /* The canned VA ranges must lie inside the kernel's. */
-   const struct drm_amdgpu_info_device *di = &c->canned->dev;
-   if (di->virtual_address_offset < info.va_low_first || di->virtual_address_max - 1 > info.va_low_last ||
-       (di->high_va_offset &&
-        (di->high_va_offset < info.va_high_first || di->high_va_max - 1 > info.va_high_last))) {
-      fprintf(stderr, "radv-darwin: canned VA ranges [0x%llx,0x%llx) [0x%llx,0x%llx) are not inside the kernel's "
-                      "[0x%llx,0x%llx] [0x%llx,0x%llx]\n",
+   /* Intersect the canned VA ranges with the kernel's allowed ranges so a kernel
+    * that reserves extra low/high VA space (e.g. kVaFirst=0x40000 for VCN5 IBs)
+    * narrows the client VA window instead of failing handshake. */
+   struct drm_amdgpu_info_device *di = &c->device_info;
+   const uint64_t va_align = di->virtual_address_alignment ? di->virtual_address_alignment : 4096ull;
+   uint64_t low_start = MAX2(di->virtual_address_offset, info.va_low_first);
+   low_start = (low_start + va_align - 1ull) & ~(va_align - 1ull);
+   uint64_t low_end = MIN2(di->virtual_address_max,
+                           info.va_low_last == UINT64_MAX ? UINT64_MAX : info.va_low_last + 1ull);
+   low_end &= ~(va_align - 1ull);
+   if (low_start < info.va_low_first || low_start >= low_end || low_end - 1ull > info.va_low_last) {
+      fprintf(stderr, "radv-darwin: canned low VA range [0x%llx,0x%llx) has no valid overlap with kernel's "
+                      "[0x%llx,0x%llx]\n",
               (unsigned long long)di->virtual_address_offset, (unsigned long long)di->virtual_address_max,
-              (unsigned long long)di->high_va_offset, (unsigned long long)di->high_va_max,
-              (unsigned long long)info.va_low_first, (unsigned long long)info.va_low_last,
-              (unsigned long long)info.va_high_first, (unsigned long long)info.va_high_last);
+              (unsigned long long)info.va_low_first, (unsigned long long)info.va_low_last);
       return -ENODEV;
+   }
+   di->virtual_address_offset = low_start;
+   di->virtual_address_max = low_end;
+
+   if (di->high_va_offset) {
+      uint64_t high_start = MAX2(di->high_va_offset, info.va_high_first);
+      high_start = (high_start + va_align - 1ull) & ~(va_align - 1ull);
+      uint64_t high_end = MIN2(di->high_va_max,
+                               info.va_high_last == UINT64_MAX ? UINT64_MAX : info.va_high_last + 1ull);
+      high_end &= ~(va_align - 1ull);
+      if (high_start < info.va_high_first || high_start >= high_end || high_end - 1ull > info.va_high_last) {
+         fprintf(stderr, "radv-darwin: canned high VA range [0x%llx,0x%llx) has no valid overlap with kernel's "
+                         "[0x%llx,0x%llx]\n",
+                 (unsigned long long)di->high_va_offset, (unsigned long long)di->high_va_max,
+                 (unsigned long long)info.va_high_first, (unsigned long long)info.va_high_last);
+         return -ENODEV;
+      }
+      di->high_va_offset = high_start;
+      di->high_va_max = high_end;
    }
 
    static bool logged;
@@ -384,7 +407,7 @@ acd_core_create(bool host_bo, struct acd_core **out)
       return -ENOMEM;
    }
 
-   const struct drm_amdgpu_info_device *di = &c->canned->dev;
+   const struct drm_amdgpu_info_device *di = &c->device_info;
    /* gfx12: RADV needs half of the VA range reserved for PRT, as on Linux. */
    amdgpu_va_manager_init2(c->va_mgr, di->virtual_address_offset, di->virtual_address_max, di->high_va_offset,
                            di->high_va_max, di->virtual_address_alignment, AMDGPU_VA_MGR_RESERVE_HALF_VA_FOR_PRT);
@@ -495,8 +518,8 @@ acd_query_sw_info(acd_device_handle dev, enum amdgpu_sw_info info, void *value)
 {
    switch (info) {
    case amdgpu_sw_info_address32_hi:
-      *(uint32_t *)value = (dev->canned->dev.high_va_offset ? dev->canned->dev.high_va_offset
-                                                             : dev->canned->dev.virtual_address_offset) >> 32;
+      *(uint32_t *)value = (dev->core->device_info.high_va_offset ? dev->core->device_info.high_va_offset
+                                                                  : dev->core->device_info.virtual_address_offset) >> 32;
       return 0;
    case amdgpu_sw_info_address_prt_wa_control_bit:
       return amdgpu_va_manager_query_sw_info(dev->core->va_mgr, amdgpu_va_manager_sw_info_address_prt_wa_control_bit,
@@ -519,8 +542,8 @@ acd_va_range_query(acd_device_handle dev, enum amdgpu_gpu_va_range type, uint64_
 {
    if (type != amdgpu_gpu_va_range_general)
       return -EINVAL;
-   *start = dev->canned->dev.virtual_address_offset;
-   *end = dev->canned->dev.virtual_address_max;
+   *start = dev->core->device_info.virtual_address_offset;
+   *end = dev->core->device_info.virtual_address_max;
    return 0;
 }
 

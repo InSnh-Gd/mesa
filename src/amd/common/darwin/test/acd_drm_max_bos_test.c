@@ -93,6 +93,10 @@ run_capacity_case(uint32_t max_bos, const uint32_t *probe_handles, unsigned n_pr
    struct acd_kext *k = acd_device_kext(dev, NULL);
    CHECK(k != NULL && acd_kext_max_bos(k) == max_bos);
 
+   uint64_t va_start = 0, va_end = 0;
+   CHECK(acd_va_range_query(dev, amdgpu_gpu_va_range_general, &va_start, &va_end) == 0);
+   CHECK(va_start == 0x40000ull && va_end == 0x800000000000ull);
+
    const uint32_t usable = max_bos - 1;
    amdgpu_bo_handle *bos = calloc(usable, sizeof(*bos));
    CHECK(bos != NULL);
