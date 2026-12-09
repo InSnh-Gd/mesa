@@ -188,6 +188,10 @@ ac_nir_lower_indirect_derefs_early(nir_shader *shader);
 bool
 ac_nir_lower_indirect_derefs(nir_shader *shader);
 
+bool
+ac_nir_lower_indirect_derefs_cs(nir_shader *shader, const struct ac_compiler_info *info,
+                                unsigned scratch_threshold, unsigned max_lds_bytes);
+
 typedef struct {
    const struct ac_compiler_info *compiler_info;
 

@@ -131,6 +131,12 @@ struct radv_physical_device {
    /* Whether GFX12 intra-CB GPU->GPU shader barriers may skip whole-L2 flushes. */
    bool gfx12_l2_barrier_opt;
 
+   /* Whether GFX12 compute shaders promote indirect private stacks to LDS/scratch. */
+   bool gfx12_cs_private_stack_opt;
+
+   /* Whether GFX12 subgroup-invariant compute shaders with indirect private stack loops use Wave32. */
+   bool gfx12_cs_divergent_wave32;
+
    /* Number of threads per wave. */
    uint8_t ps_wave_size;
    uint8_t cs_wave_size;

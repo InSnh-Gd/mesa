@@ -71,7 +71,12 @@ radv_compile_cs(const struct radv_compiler_info *compiler_info, struct radv_shad
    /* Compile SPIR-V shader to NIR. */
    cs_stage->nir = radv_shader_spirv_to_nir(compiler_info, cs_stage, NULL, is_internal);
 
-   NIR_PASS(_, cs_stage->nir, ac_nir_lower_indirect_derefs);
+   if (compiler_info->ac->gfx_level >= GFX12 && compiler_info->key.gfx12_cs_private_stack_opt) {
+      NIR_PASS(_, cs_stage->nir, ac_nir_lower_indirect_derefs_cs, compiler_info->ac, 256,
+               MIN2(compiler_info->ac->lds_size_per_workgroup, 32768u));
+   } else {
+      NIR_PASS(_, cs_stage->nir, ac_nir_lower_indirect_derefs);
+   }
    NIR_PASS(_, cs_stage->nir, nir_lower_vars_to_ssa);
 
    radv_optimize_nir(cs_stage->nir, cs_stage->key.optimisations_disabled);

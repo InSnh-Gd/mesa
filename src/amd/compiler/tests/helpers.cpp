@@ -1310,3 +1310,72 @@ PipelineBuilder::print_ir(VkShaderStageFlagBits stage_flags, const char* name, b
       create_pipeline();
    print_pipeline_ir(device, pipeline, stage_flags, name, remove_encoding);
 }
+
+std::string
+PipelineBuilder::get_ir(VkShaderStageFlagBits stage_flags, const char* name)
+{
+   if (!pipeline)
+      create_pipeline();
+   uint32_t executable_count = 16;
+   VkPipelineExecutablePropertiesKHR executables[16];
+   VkPipelineInfoKHR pipeline_info = {};
+   pipeline_info.sType = VK_STRUCTURE_TYPE_PIPELINE_INFO_KHR;
+   pipeline_info.pipeline = pipeline;
+   ASSERTED VkResult result =
+      GetPipelineExecutablePropertiesKHR(device, &pipeline_info, &executable_count, executables);
+   assert(result == VK_SUCCESS);
+
+   uint32_t executable = 0;
+   for (; executable < executable_count; executable++) {
+      if (executables[executable].stages == stage_flags)
+         break;
+   }
+   assert(executable != executable_count);
+
+   VkPipelineExecutableInfoKHR exec_info = {};
+   exec_info.sType = VK_STRUCTURE_TYPE_PIPELINE_EXECUTABLE_INFO_KHR;
+   exec_info.pipeline = pipeline;
+   exec_info.executableIndex = executable;
+
+   uint32_t ir_count = 16;
+   VkPipelineExecutableInternalRepresentationKHR ir[16];
+   memset(ir, 0, sizeof(ir));
+   result = GetPipelineExecutableInternalRepresentationsKHR(device, &exec_info, &ir_count, ir);
+   assert(result == VK_SUCCESS);
+
+   VkPipelineExecutableInternalRepresentationKHR* requested_ir = nullptr;
+   for (unsigned i = 0; i < ir_count; ++i) {
+      if (strcmp(ir[i].name, name) == 0) {
+         requested_ir = &ir[i];
+         break;
+      }
+   }
+   assert(requested_ir && "Could not find requested IR");
+
+   std::string data(requested_ir->dataSize, '\0');
+   requested_ir->pData = data.data();
+   result = GetPipelineExecutableInternalRepresentationsKHR(device, &exec_info, &ir_count, ir);
+   assert(result == VK_SUCCESS);
+   return data;
+}
+
+uint32_t
+PipelineBuilder::get_subgroup_size(VkShaderStageFlagBits stage_flags)
+{
+   if (!pipeline)
+      create_pipeline();
+   uint32_t executable_count = 16;
+   VkPipelineExecutablePropertiesKHR executables[16];
+   VkPipelineInfoKHR pipeline_info = {};
+   pipeline_info.sType = VK_STRUCTURE_TYPE_PIPELINE_INFO_KHR;
+   pipeline_info.pipeline = pipeline;
+   ASSERTED VkResult result =
+      GetPipelineExecutablePropertiesKHR(device, &pipeline_info, &executable_count, executables);
+   assert(result == VK_SUCCESS);
+   for (uint32_t i = 0; i < executable_count; i++) {
+      if (executables[i].stages == stage_flags)
+         return executables[i].subgroupSize;
+   }
+   assert(false && "Could not find stage executable");
+   return 0;
+}

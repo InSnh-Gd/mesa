@@ -8,6 +8,7 @@
 #include "ac_nir.h"
 #include "ac_nir_helpers.h"
 #include "nir_builder.h"
+#include "nir_deref.h"
 #include "nir_intrinsics.h"
 
 #if AMD_LLVM_AVAILABLE
@@ -305,6 +306,373 @@ ac_nir_lower_indirect_derefs(nir_shader *shader)
             glsl_get_natural_size_align_bytes, glsl_get_natural_size_align_bytes);
 
    /* This lowers indirect indexing to if-else ladders. */
+   NIR_PASS(progress, shader, nir_lower_indirect_derefs_to_if_else_trees,
+            nir_var_function_temp, UINT32_MAX);
+   return progress;
+}
+
+static bool
+ac_nir_deref_only_load_store(nir_deref_instr *deref)
+{
+   nir_foreach_use(src, &deref->def) {
+      nir_instr *use = nir_src_use_instr(src);
+      if (!use)
+         return false;
+      if (use->type == nir_instr_type_deref) {
+         if (!ac_nir_deref_only_load_store(nir_instr_as_deref(use)))
+            return false;
+      } else if (use->type != nir_instr_type_intrinsic) {
+         return false;
+      } else {
+         nir_intrinsic_instr *intrin = nir_instr_as_intrinsic(use);
+         if (intrin->intrinsic != nir_intrinsic_load_deref &&
+             intrin->intrinsic != nir_intrinsic_store_deref)
+            return false;
+      }
+   }
+   return true;
+}
+
+struct ac_nir_lds_promoted_var {
+   nir_variable *var;
+   unsigned shared_offset;
+   unsigned stride;
+   unsigned var_size;
+   nir_def *thread_base;
+};
+
+/* Mirror ACO's WGP LDS occupancy model (aco_live_var_analysis.cpp:max_suitable_waves)
+ * so LDS promotion knows the exact wave-per-SIMD impact on GFX12. */
+static unsigned
+ac_nir_gfx12_lds_waves_per_simd(uint64_t wg_size, unsigned wave_size,
+                                unsigned total_lds_bytes,
+                                const struct ac_compiler_info *info)
+{
+   const unsigned max_waves = (info && info->max_waves_per_simd) ? info->max_waves_per_simd : 16u;
+   const unsigned num_simd = (info && info->num_simd_per_compute_unit)
+                                ? (info->num_simd_per_compute_unit * 2u) : 4u;
+   const unsigned lds_granule = info ? ac_shader_get_lds_alloc_granularity(info->gfx_level) : 1024u;
+   const unsigned wgp_lds_limit = info ? (info->lds_size_per_workgroup * 2u) : 131072u;
+   const unsigned waves_per_wg = (unsigned)DIV_ROUND_UP(wg_size, wave_size);
+   const unsigned lds_wg = align(total_lds_bytes, lds_granule);
+   if (lds_wg == 0u)
+      return max_waves;
+   unsigned max_wgs = MIN2((max_waves * num_simd) / waves_per_wg, wgp_lds_limit / lds_wg);
+   if (waves_per_wg > 1u)
+      max_wgs = MIN2(max_wgs, 32u); /* GFX12 WGP cap: 32 multi-wave workgroups */
+   return MIN2(DIV_ROUND_UP(max_wgs * waves_per_wg, num_simd), max_waves);
+}
+
+static bool
+ac_nir_instr_is_vmem_access(const nir_instr *instr)
+{
+   if (instr->type == nir_instr_type_tex)
+      return true;
+   if (instr->type != nir_instr_type_intrinsic)
+      return false;
+
+   const nir_intrinsic_instr *intrin = nir_instr_as_intrinsic(instr);
+   switch (intrin->intrinsic) {
+   case nir_intrinsic_load_ssbo:
+   case nir_intrinsic_load_global:
+   case nir_intrinsic_load_global_constant:
+   case nir_intrinsic_load_buffer_amd:
+   case nir_intrinsic_image_deref_load:
+   case nir_intrinsic_image_load:
+   case nir_intrinsic_bindless_image_load:
+   case nir_intrinsic_ssbo_atomic:
+   case nir_intrinsic_ssbo_atomic_swap:
+   case nir_intrinsic_global_atomic:
+   case nir_intrinsic_global_atomic_swap:
+   case nir_intrinsic_image_atomic:
+   case nir_intrinsic_image_atomic_swap:
+   case nir_intrinsic_image_deref_atomic:
+   case nir_intrinsic_image_deref_atomic_swap:
+   case nir_intrinsic_bindless_image_atomic:
+   case nir_intrinsic_bindless_image_atomic_swap:
+   case nir_intrinsic_bvh64_intersect_ray_amd:
+   case nir_intrinsic_bvh8_intersect_ray_amd:
+      return true;
+   case nir_intrinsic_load_deref: {
+      nir_deref_instr *deref = nir_src_as_deref(intrin->src[0]);
+      return deref && nir_deref_mode_is_one_of(deref, nir_var_mem_ssbo | nir_var_mem_global);
+   }
+   default:
+      return false;
+   }
+}
+
+static bool
+ac_nir_cf_list_scan_var_vmem(const struct exec_list *cf_list, const nir_variable *var,
+                             bool *uses_var, bool *has_vmem)
+{
+   foreach_list_typed (nir_cf_node, node, node, cf_list) {
+      switch (node->type) {
+      case nir_cf_node_block: {
+         nir_block *block = nir_cf_node_as_block(node);
+         nir_foreach_instr (instr, block) {
+            if (ac_nir_instr_is_vmem_access(instr))
+               *has_vmem = true;
+            if (instr->type != nir_instr_type_intrinsic)
+               continue;
+            const nir_intrinsic_instr *intrin = nir_instr_as_intrinsic(instr);
+            if (intrin->intrinsic != nir_intrinsic_load_deref &&
+                intrin->intrinsic != nir_intrinsic_store_deref)
+               continue;
+            nir_deref_instr *deref = nir_src_as_deref(intrin->src[0]);
+            if (deref && nir_deref_instr_has_indirect(deref) &&
+                nir_deref_instr_get_variable(deref) == var)
+               *uses_var = true;
+         }
+         break;
+      }
+      case nir_cf_node_if: {
+         nir_if *nif = nir_cf_node_as_if(node);
+         if (ac_nir_cf_list_scan_var_vmem(&nif->then_list, var, uses_var, has_vmem) ||
+             ac_nir_cf_list_scan_var_vmem(&nif->else_list, var, uses_var, has_vmem))
+            return true;
+         break;
+      }
+      case nir_cf_node_loop: {
+         nir_loop *loop = nir_cf_node_as_loop(node);
+         bool loop_uses_var = false;
+         bool loop_has_vmem = false;
+         if (ac_nir_cf_list_scan_var_vmem(&loop->body, var, &loop_uses_var, &loop_has_vmem) ||
+             ac_nir_cf_list_scan_var_vmem(&loop->continue_list, var, &loop_uses_var, &loop_has_vmem))
+            return true;
+         if (loop_uses_var && loop_has_vmem)
+            return true;
+         *uses_var |= loop_uses_var;
+         *has_vmem |= loop_has_vmem;
+         break;
+      }
+      default:
+         break;
+      }
+   }
+   return false;
+}
+
+static bool
+ac_nir_var_used_in_vmem_loop(nir_function_impl *impl, const nir_variable *var)
+{
+   bool uses_var = false;
+   bool has_vmem = false;
+   return ac_nir_cf_list_scan_var_vmem(&impl->body, var, &uses_var, &has_vmem);
+}
+
+/* Promote dynamically-indexed compute function-temp arrays (64..512 B) to
+ * bank-conflict-free LDS using a 3-tier GFX12 occupancy/profitability gate:
+ *  1. Scratch-avoidance (var_size > scratch_threshold): avoid VMEM scratch if
+ *     LDS fits within max_lds_bytes and keeps >= 4 waves/SIMD.
+ *  2. Zero-occupancy-loss (var_size <= scratch_threshold, new_waves >= base_waves):
+ *     promote if total LDS <= min(max_lds_bytes, 16 KiB).
+ *  3. Occupancy-reducing (var_size <= scratch_threshold, new_waves < base_waves):
+ *     promote only when the variable is NOT accessed in a VMEM-latency loop and
+ *     keeps >= 4 waves/SIMD within max_lds_bytes.
+ */
+static bool
+ac_nir_promote_indirect_temp_to_lds(nir_shader *shader, const struct ac_compiler_info *info,
+                                    unsigned scratch_threshold, unsigned max_lds_bytes)
+{
+   if (shader->info.stage != MESA_SHADER_COMPUTE || shader->info.workgroup_size_variable ||
+       max_lds_bytes == 0 || exec_list_length(&shader->functions) != 1)
+      return false;
+
+   const uint64_t wg_size = (uint64_t)shader->info.workgroup_size[0] *
+                            (uint64_t)shader->info.workgroup_size[1] *
+                            (uint64_t)shader->info.workgroup_size[2];
+   if (wg_size == 0 || wg_size > 1024)
+      return false;
+
+   const unsigned wave_size = shader->info.max_subgroup_size ? shader->info.max_subgroup_size : 64u;
+   nir_function_impl *impl = nir_shader_get_entrypoint(shader);
+   nir_foreach_function_temp_variable(var, impl)
+      var->data.pass_flags = 0;
+
+   struct util_dynarray candidates;
+   util_dynarray_init(&candidates, NULL);
+
+   nir_foreach_block(block, impl) {
+      nir_foreach_instr(instr, block) {
+         if (instr->type != nir_instr_type_intrinsic)
+            continue;
+         nir_intrinsic_instr *intrin = nir_instr_as_intrinsic(instr);
+         if (intrin->intrinsic != nir_intrinsic_load_deref &&
+             intrin->intrinsic != nir_intrinsic_store_deref)
+            continue;
+         nir_deref_instr *deref = nir_src_as_deref(intrin->src[0]);
+         if (!nir_deref_mode_is_one_of(deref, nir_var_function_temp) ||
+             !nir_deref_instr_has_indirect(deref))
+            continue;
+         nir_variable *var = nir_deref_instr_get_variable(deref);
+         if (!var || var->data.pass_flags)
+            continue;
+         var->data.pass_flags = 1;
+         util_dynarray_append(&candidates, var);
+      }
+   }
+
+   if (candidates.size == 0) {
+      util_dynarray_fini(&candidates);
+      return false;
+   }
+
+   nir_foreach_block(block, impl) {
+      nir_foreach_instr_safe(instr, block) {
+         if (instr->type != nir_instr_type_deref)
+            continue;
+         nir_deref_instr *deref = nir_instr_as_deref(instr);
+         if (nir_deref_instr_remove_if_unused(deref))
+            continue;
+         if (deref->deref_type == nir_deref_type_var && deref->var->data.pass_flags &&
+             !ac_nir_deref_only_load_store(deref))
+            deref->var->data.pass_flags = 0;
+      }
+   }
+
+   struct util_dynarray promoted;
+   util_dynarray_init(&promoted, NULL);
+
+   util_dynarray_foreach(&candidates, nir_variable *, var_ptr) {
+      nir_variable *var = *var_ptr;
+      if (!var->data.pass_flags)
+         continue;
+
+      unsigned var_size = 0, var_align = 0;
+      glsl_get_natural_size_align_bytes(var->type, &var_size, &var_align);
+      if (var_size < 64u || var_size > 512u) {
+         var->data.pass_flags = 0;
+         continue;
+      }
+
+      const unsigned elem_align = MAX2(var_align, 4u);
+      unsigned stride = ALIGN_POT(var_size, elem_align);
+      if ((stride & 127u) == 0u)
+         stride += elem_align; /* avoid 32-way LDS bank conflict on 128 B strides */
+
+      const unsigned shared_offset = align(shader->info.shared_size, elem_align);
+      const uint64_t total_bytes = wg_size * (uint64_t)stride;
+      const uint64_t new_lds = (uint64_t)shared_offset + total_bytes;
+      if (new_lds > (uint64_t)max_lds_bytes) {
+         var->data.pass_flags = 0;
+         continue;
+      }
+
+      const unsigned base_waves =
+         ac_nir_gfx12_lds_waves_per_simd(wg_size, wave_size, shader->info.shared_size, info);
+      const unsigned new_waves =
+         ac_nir_gfx12_lds_waves_per_simd(wg_size, wave_size, (unsigned)new_lds, info);
+
+      bool promote = false;
+      if (var_size > scratch_threshold) {
+         promote = (new_waves >= 4u);
+      } else if (new_waves >= base_waves) {
+         promote = (new_lds <= (uint64_t)MIN2(max_lds_bytes, 16384u));
+      } else {
+         promote = (!ac_nir_var_used_in_vmem_loop(impl, var) && new_waves >= 4u);
+      }
+
+      if (!promote) {
+         var->data.pass_flags = 0;
+         continue;
+      }
+
+      shader->info.shared_size = (unsigned)new_lds;
+      struct ac_nir_lds_promoted_var entry = {
+         .var = var,
+         .shared_offset = shared_offset,
+         .stride = stride,
+         .var_size = var_size,
+         .thread_base = NULL,
+      };
+      var->data.pass_flags = (unsigned)(util_dynarray_num_elements(&promoted, struct ac_nir_lds_promoted_var) + 1);
+      util_dynarray_append(&promoted, entry);
+      exec_node_remove(&var->node);
+   }
+
+   util_dynarray_fini(&candidates);
+
+   if (promoted.size == 0) {
+      util_dynarray_fini(&promoted);
+      return false;
+   }
+
+   nir_builder b = nir_builder_create(impl);
+   b.cursor = nir_before_impl(impl);
+   nir_def *tid = nir_load_local_invocation_index(&b);
+
+   util_dynarray_foreach(&promoted, struct ac_nir_lds_promoted_var, entry) {
+      entry->thread_base = nir_imul_imm(&b, tid, entry->stride);
+   }
+
+   nir_foreach_block(block, impl) {
+      nir_foreach_instr_safe(instr, block) {
+         if (instr->type != nir_instr_type_intrinsic)
+            continue;
+         nir_intrinsic_instr *intrin = nir_instr_as_intrinsic(instr);
+         if (intrin->intrinsic != nir_intrinsic_load_deref &&
+             intrin->intrinsic != nir_intrinsic_store_deref)
+            continue;
+
+         nir_deref_instr *deref = nir_src_as_deref(intrin->src[0]);
+         nir_variable *var = nir_deref_instr_get_variable(deref);
+         if (!var || !var->data.pass_flags)
+            continue;
+
+         struct ac_nir_lds_promoted_var *entry =
+            util_dynarray_element(&promoted, struct ac_nir_lds_promoted_var, var->data.pass_flags - 1);
+
+         b.cursor = nir_before_instr(&intrin->instr);
+         nir_def *rel_offset = nir_build_deref_offset(&b, deref, glsl_get_natural_size_align_bytes);
+
+         unsigned elem_size = 0, elem_align = 0;
+         glsl_get_natural_size_align_bytes(deref->type, &elem_size, &elem_align);
+         if (elem_size > 0 && elem_size <= entry->var_size) {
+            const unsigned max_off = entry->var_size - elem_size;
+            if (!nir_src_is_const(nir_src_for_ssa(rel_offset)) ||
+                nir_src_as_uint(nir_src_for_ssa(rel_offset)) > max_off)
+               rel_offset = nir_umin(&b, rel_offset, nir_imm_int(&b, max_off));
+         }
+
+         nir_def *addr = nir_iadd(&b, entry->thread_base, rel_offset);
+
+         if (intrin->intrinsic == nir_intrinsic_load_deref) {
+            unsigned bit_size = intrin->def.bit_size;
+            nir_def *val = nir_load_shared(&b, intrin->num_components, bit_size == 1 ? 32 : bit_size, addr,
+                                           .base = entry->shared_offset, .align_mul = MAX2(elem_align, 1u));
+            if (bit_size == 1)
+               val = nir_b2b1(&b, val);
+            nir_def_rewrite_uses(&intrin->def, val);
+         } else {
+            nir_def *val = intrin->src[1].ssa;
+            if (val->bit_size == 1)
+               val = nir_b2b32(&b, val);
+            nir_store_shared(&b, val, addr, .base = entry->shared_offset, .align_mul = MAX2(elem_align, 1u),
+                             .write_mask = nir_intrinsic_write_mask(intrin));
+         }
+
+         nir_instr_remove(&intrin->instr);
+         nir_deref_instr_remove_if_unused(deref);
+      }
+   }
+
+   BITSET_SET(shader->info.system_values_read, SYSTEM_VALUE_LOCAL_INVOCATION_INDEX);
+   nir_progress(true, impl, nir_metadata_control_flow);
+   util_dynarray_fini(&promoted);
+   return true;
+}
+
+bool
+ac_nir_lower_indirect_derefs_cs(nir_shader *shader, const struct ac_compiler_info *info,
+                                unsigned scratch_threshold, unsigned max_lds_bytes)
+{
+   bool progress = false;
+
+   NIR_PASS(progress, shader, ac_nir_promote_indirect_temp_to_lds, info, scratch_threshold,
+            max_lds_bytes);
+   NIR_PASS(progress, shader, nir_lower_vars_to_scratch, scratch_threshold,
+            glsl_get_natural_size_align_bytes, glsl_get_natural_size_align_bytes);
    NIR_PASS(progress, shader, nir_lower_indirect_derefs_to_if_else_trees,
             nir_var_function_temp, UINT32_MAX);
    return progress;

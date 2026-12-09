@@ -367,6 +367,97 @@ radv_spirv_nir_debug(void *private_data, enum nir_spirv_debug_level level, size_
    vk_debug_report(debug_data->debug_report, vk_flags[level], debug_data->object, 0, 0, "radv", buffer);
 }
 
+static bool
+radv_cs_is_subgroup_invariant(const nir_shader *nir)
+{
+   if (nir->info.uses_wide_subgroup_intrinsics || nir->info.cs.has_cooperative_matrix)
+      return false;
+
+   static const gl_system_value subgroup_sysvals[] = {
+      SYSTEM_VALUE_SUBGROUP_SIZE,     SYSTEM_VALUE_SUBGROUP_INVOCATION, SYSTEM_VALUE_SUBGROUP_ID,
+      SYSTEM_VALUE_NUM_SUBGROUPS,     SYSTEM_VALUE_SUBGROUP_EQ_MASK,    SYSTEM_VALUE_SUBGROUP_GE_MASK,
+      SYSTEM_VALUE_SUBGROUP_GT_MASK,  SYSTEM_VALUE_SUBGROUP_LE_MASK,    SYSTEM_VALUE_SUBGROUP_LT_MASK,
+   };
+   for (unsigned i = 0; i < ARRAY_SIZE(subgroup_sysvals); i++) {
+      if (BITSET_TEST(nir->info.system_values_read, subgroup_sysvals[i]))
+         return false;
+   }
+
+   /* Before nir_lower_system_values(), SPIR-V subgroup builtins still exist as nir_var_system_value vars. */
+   nir_foreach_variable_with_modes (var, nir, nir_var_system_value) {
+      for (unsigned i = 0; i < ARRAY_SIZE(subgroup_sysvals); i++) {
+         if (var->data.location == (int)subgroup_sysvals[i])
+            return false;
+      }
+   }
+
+   return true;
+}
+
+static bool
+radv_cf_list_has_indirect_private_stack_loop(const struct exec_list *cf_list, bool in_loop)
+{
+   foreach_list_typed (nir_cf_node, node, node, cf_list) {
+      switch (node->type) {
+      case nir_cf_node_block: {
+         if (!in_loop)
+            break;
+         nir_block *block = nir_cf_node_as_block(node);
+         nir_foreach_instr (instr, block) {
+            if (instr->type != nir_instr_type_intrinsic)
+               continue;
+            const nir_intrinsic_instr *intrin = nir_instr_as_intrinsic(instr);
+            if (intrin->intrinsic == nir_intrinsic_load_scratch ||
+                intrin->intrinsic == nir_intrinsic_store_scratch)
+               return true;
+            if (intrin->intrinsic != nir_intrinsic_load_deref &&
+                intrin->intrinsic != nir_intrinsic_store_deref)
+               continue;
+            nir_deref_instr *deref = nir_src_as_deref(intrin->src[0]);
+            if (!nir_deref_mode_is_one_of(deref, nir_var_shader_temp | nir_var_function_temp) ||
+                !nir_deref_instr_has_indirect(deref))
+               continue;
+            nir_variable *var = nir_deref_instr_get_variable(deref);
+            if (!var)
+               continue;
+            unsigned var_size = 0, var_align = 0;
+            glsl_get_natural_size_align_bytes(var->type, &var_size, &var_align);
+            if (var_size >= 64)
+               return true;
+         }
+         break;
+      }
+      case nir_cf_node_if: {
+         nir_if *nif = nir_cf_node_as_if(node);
+         if (radv_cf_list_has_indirect_private_stack_loop(&nif->then_list, in_loop) ||
+             radv_cf_list_has_indirect_private_stack_loop(&nif->else_list, in_loop))
+            return true;
+         break;
+      }
+      case nir_cf_node_loop: {
+         nir_loop *loop = nir_cf_node_as_loop(node);
+         if (radv_cf_list_has_indirect_private_stack_loop(&loop->body, true) ||
+             radv_cf_list_has_indirect_private_stack_loop(&loop->continue_list, true))
+            return true;
+         break;
+      }
+      default:
+         break;
+      }
+   }
+   return false;
+}
+
+static bool
+radv_cs_has_indirect_private_stack_loop(const nir_shader *nir)
+{
+   nir_foreach_function_impl (impl, nir) {
+      if (radv_cf_list_has_indirect_private_stack_loop(&impl->body, false))
+         return true;
+   }
+   return false;
+}
+
 static void
 radv_shader_choose_subgroup_size(const struct radv_compiler_info *compiler_info, nir_shader *nir,
                                  const struct radv_shader_stage_key *stage_key, unsigned spirv_version)
@@ -400,6 +491,10 @@ radv_shader_choose_subgroup_size(const struct radv_compiler_info *compiler_info,
          default_wave_size = compiler_info->key.rt_wave_size;
       else if (nir->info.stage == MESA_SHADER_MESH)
          default_wave_size = compiler_info->key.ge_wave_size;
+      else if (compiler_info->ac->gfx_level >= GFX12 && nir->info.stage == MESA_SHADER_COMPUTE &&
+               compiler_info->key.gfx12_cs_divergent_wave32 && radv_cs_is_subgroup_invariant(nir) &&
+               radv_cs_has_indirect_private_stack_loop(nir))
+         default_wave_size = 32;
       else
          default_wave_size = compiler_info->key.cs_wave_size;
 
