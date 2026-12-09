@@ -180,6 +180,7 @@ libradv_files = files(
   'radv_instance.c',
   'radv_instance.h',
   'radv_perfcounter.c',
+  'radv_darwin_timestamp_gate.h',
   'radv_physical_device.c',
   'radv_pipeline.c',
   'radv_pipeline.h',

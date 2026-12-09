@@ -33,6 +33,7 @@
 #include "radv_device.h"
 #include "radv_entrypoints.h"
 #include "radv_darwin_argument_limits_core.h"
+#include "radv_darwin_timestamp_gate.h"
 #include "radv_instance.h"
 #include "radv_physical_device.h"
 #include "radv_pipeline_rt.h"
@@ -248,22 +249,26 @@ radv_vrs_attachment_enabled(const struct radv_physical_device *pdev)
 static bool
 radv_calibrated_timestamps_enabled(const struct radv_physical_device *pdev)
 {
+   bool is_darwin = false;
+   bool has_timestamp = false;
 #ifdef HAVE_AMDGPU_DARWIN
-   /* Expose calibrated timestamps on Darwin only when the native kext advertises RDNA4N_CAP_TIMESTAMP
-    * (ABI 1.16+) and the hardware GPU clock query probe succeeded. */
+   /* Expose calibrated timestamps, EXT_present_timing, and AMD_anti_lag on Darwin only when
+    * the native kext advertises RDNA4N_CAP_TIMESTAMP (ABI 1.16+) and the hardware GPU clock
+    * query probe succeeded. */
    if (pdev->drm_device_type == RADV_DRM_DEVICE_AMDGPU_DARWIN) {
       struct radv_physical_device *mpdev = (struct radv_physical_device *)(uintptr_t)pdev;
-      bool has_timestamp = false;
+      is_darwin = true;
       simple_mtx_lock(&mpdev->drm_device_mtx);
       radv_create_drm_device_locked(mpdev);
       if (mpdev->drm_device)
          has_timestamp = ac_drm_darwin_has_timestamp(mpdev->drm_device);
       simple_mtx_unlock(&mpdev->drm_device_mtx);
-      if (!has_timestamp || !pdev->info.clock_crystal_freq)
-         return false;
    }
 #endif
-   return RADV_SUPPORT_CALIBRATED_TIMESTAMPS && !(pdev->info.family == CHIP_RAVEN || pdev->info.family == CHIP_RAVEN2);
+   return radv_timestamp_extensions_supported(
+      is_darwin, has_timestamp, pdev->info.clock_crystal_freq,
+      RADV_SUPPORT_CALIBRATED_TIMESTAMPS,
+      pdev->info.family == CHIP_RAVEN || pdev->info.family == CHIP_RAVEN2);
 }
 
 static bool
@@ -1078,7 +1083,7 @@ radv_physical_device_get_supported_extensions(const struct radv_physical_device 
       .EXT_ycbcr_2plane_444_formats = true,
       .EXT_ycbcr_image_arrays = true,
       .EXT_zero_initialize_device_memory = true,
-      .AMD_anti_lag = true,
+      .AMD_anti_lag = radv_calibrated_timestamps_enabled(pdev),
       .AMD_buffer_marker = true,
       .AMD_device_coherent_memory = radv_device_coherent_memory_enabled(pdev),
       .AMD_draw_indirect_count = true,
@@ -1836,7 +1841,7 @@ radv_physical_device_get_features(const struct radv_physical_device *pdev, struc
       .extendedFlags = true,
 
       /* VK_AMD_anti_lag */
-      .antiLag = true,
+      .antiLag = radv_calibrated_timestamps_enabled(pdev),
 
       /* VK_KHR_maintenance12 */
       .maintenance12 = true,

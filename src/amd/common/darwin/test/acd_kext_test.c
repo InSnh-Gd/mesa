@@ -45,6 +45,7 @@ struct fake {
    int first_refuse;
    uint32_t info_flags;
    uint32_t chip_words;
+   bool chip_zero_masks;
    uint32_t abi_major;
    uint32_t abi_minor;
    bool short_video_info;
@@ -107,10 +108,12 @@ fake_call(void *ctx, uint32_t sel, const uint64_t *sin, uint32_t nsin, const voi
       memcpy(stout, &inf, sizeof(inf));
       *stoutsz = sizeof(inf);
       if (nsout && *nsout == 8) {
-         const uint64_t chip[] = {0x7550, 0xc2, 48, 12ull << 30,
-                                  0x3f000000f3ull, 0xfc0000003full,
-                                  0xf3000000fcull, 0xcf0000003full};
-         memcpy(sout, chip, sizeof(chip));
+         const uint64_t chip_full[] = {0x7550, 0xc2, 48, 12ull << 30,
+                                       0x3f000000f3ull, 0xfc0000003full,
+                                       0xf3000000fcull, 0xcf0000003full};
+         const uint64_t chip_zero[] = {0x7550, 0xc0, 56, 16ull << 30,
+                                       0, 0, 0, 0};
+         memcpy(sout, f->chip_zero_masks ? chip_zero : chip_full, sizeof(chip_full));
          *nsout = f->chip_words;
       }
       break;
@@ -696,7 +699,17 @@ test_chip_info(void)
    CHECK(acd_kext_query_chip_info(k, &chip) == 0);
    CHECK(chip.device_id == 0x7550 && chip.pci_rev == 0xc2 && chip.cu_count == 48);
    CHECK(chip.vram_bytes == (12ull << 30) && chip.se_masks[2] == 0xf3000000fcull);
+   /* Zero se_masks with valid cu_count must succeed so acd_apply_chip_info synthesizes balanced CUs. */
+   fake.chip_zero_masks = true;
+   CHECK(acd_kext_query_chip_info(k, &chip) == 0);
+   CHECK(chip.device_id == 0x7550 && chip.pci_rev == 0xc0 && chip.cu_count == 56 &&
+         chip.vram_bytes == (16ull << 30) && chip.se_masks[0] == 0 && chip.se_masks[3] == 0);
+   fake.chip_zero_masks = false;
    fake.chip_words = 7;
+   CHECK(acd_kext_query_chip_info(k, &chip) == -EIO);
+   /* Missing RDNA4N_CAP_CHIP_INFO fails closed. */
+   fake.chip_words = 8;
+   fake.info_flags = 0;
    CHECK(acd_kext_query_chip_info(k, &chip) == -EIO);
    acd_kext_destroy(k);
 }
@@ -899,7 +912,65 @@ test_multi_sku_topology_and_vmid(void)
    CHECK(acd_apply_chip_info(&dev, &r9700, gb_2rb_per_se) == 0);
    CHECK(dev.enabled_rb_pipes_mask == 0x5555u && __builtin_popcount(dev.enabled_rb_pipes_mask) == 8);
 
-   /* Fail-closed rejections: out-of-range SE mask on Navi 44, CU count mismatch. */
+   /* Harvested Navi 48/44 SKUs with zero se_masks must distribute fallback CUs
+    * round-robin across all active max_se * max_sa SAs so SE3/SA1 RBs are not
+    * erroneously zeroed (56-CU RX 9070: 7/SA -> 16 RBs; 48-CU GRE 12G: 6/SA -> 12 RBs;
+    * 48-CU 16G stays 256-bit -> 16 RBs). */
+   dev = n48_base;
+   const struct acd_chip_info rx9070_zero = {
+      .device_id = 0x7550, .pci_rev = 0xc0, .cu_count = 56, .vram_bytes = 16ull << 30,
+   };
+   CHECK(acd_apply_chip_info(&dev, &rx9070_zero, ACD_GB_ADDR_CONFIG_GFX1201) == 0);
+   CHECK(dev.cu_active_number == 56 && dev.vram_bit_width == 256 && dev.tcc_disabled_mask == 0 &&
+         dev.enabled_rb_pipes_mask == 0xffffu);
+   for (unsigned se = 0; se < 4u; ++se)
+      for (unsigned sa = 0; sa < 2u; ++sa)
+         CHECK(dev.cu_bitmap[se][sa] == 0x7fu);
+
+   dev = n48_base;
+   const struct acd_chip_info gre_zero = {
+      .device_id = 0x7550, .pci_rev = 0xc0, .cu_count = 48, .vram_bytes = 12ull << 30,
+   };
+   CHECK(acd_apply_chip_info(&dev, &gre_zero, ACD_GB_ADDR_CONFIG_GFX1201) == 0);
+   CHECK(dev.cu_active_number == 48 && dev.vram_bit_width == 192 &&
+         dev.tcc_disabled_mask == UINT64_C(0xff000000) && dev.mall_size == (UINT64_C(48) << 20) &&
+         dev.enabled_rb_pipes_mask == 0x7777u);
+   for (unsigned se = 0; se < 4u; ++se)
+      for (unsigned sa = 0; sa < 2u; ++sa)
+         CHECK(dev.cu_bitmap[se][sa] == 0x3fu);
+
+   /* 16 GiB 48-CU Navi 48 uses VRAM size / pci_rev, NOT cu_count <= 48 heuristic -> 256-bit. */
+   dev = n48_base;
+   const struct acd_chip_info n48_16g_48cu = {
+      .device_id = 0x7550, .pci_rev = 0xc0, .cu_count = 48, .vram_bytes = 16ull << 30,
+   };
+   CHECK(acd_apply_chip_info(&dev, &n48_16g_48cu, ACD_GB_ADDR_CONFIG_GFX1201) == 0);
+   CHECK(dev.vram_bit_width == 256 && dev.tcc_disabled_mask == 0 && dev.enabled_rb_pipes_mask == 0xffffu);
+
+   /* Non-divisible CU count distributes remainder round-robin across leading SAs. */
+   dev = n48_base;
+   const struct acd_chip_info odd_cu = {
+      .device_id = 0x7550, .pci_rev = 0xc0, .cu_count = 53, .vram_bytes = 16ull << 30,
+   };
+   CHECK(acd_apply_chip_info(&dev, &odd_cu, ACD_GB_ADDR_CONFIG_GFX1201) == 0);
+   CHECK(dev.enabled_rb_pipes_mask == 0xffffu);
+   CHECK(dev.cu_bitmap[0][0] == 0x7fu && dev.cu_bitmap[0][1] == 0x7fu &&
+         dev.cu_bitmap[1][0] == 0x7fu && dev.cu_bitmap[1][1] == 0x7fu &&
+         dev.cu_bitmap[2][0] == 0x7fu && dev.cu_bitmap[2][1] == 0x3fu &&
+         dev.cu_bitmap[3][0] == 0x3fu && dev.cu_bitmap[3][1] == 0x3fu);
+
+   /* Zero-mask Navi 44 (28 CU, 8 GiB): 7 CUs/SA across 4 SAs -> 128-bit, 0x00ff RBs. */
+   dev = n44_base;
+   const struct acd_chip_info rx9060_zero = {
+      .device_id = 0x7590, .pci_rev = 0xc7, .cu_count = 28, .vram_bytes = 8ull << 30,
+   };
+   CHECK(acd_apply_chip_info(&dev, &rx9060_zero, ACD_GB_ADDR_CONFIG_GFX1201) == 0);
+   CHECK(dev.vram_bit_width == 128 && dev.tcc_disabled_mask == 0 && dev.enabled_rb_pipes_mask == 0x00ffu);
+   for (unsigned se = 0; se < 2u; ++se)
+      for (unsigned sa = 0; sa < 2u; ++sa)
+         CHECK(dev.cu_bitmap[se][sa] == 0x7fu);
+
+   /* Fail-closed rejections: out-of-range SE mask on Navi 44, CU count mismatch, CU overflow. */
    dev = n44_base;
    struct acd_chip_info bad = rx9060;
    bad.se_masks[2] = 0x3;
@@ -908,6 +979,10 @@ test_multi_sku_topology_and_vmid(void)
    bad = rx9060;
    bad.cu_count = 32; /* disagrees with se_masks popcount (28) */
    CHECK(acd_apply_chip_info(&dev, &bad, ACD_GB_ADDR_CONFIG_GFX1201) == -EINVAL);
+   struct acd_chip_info bad_overflow = {
+      .device_id = 0x7590, .pci_rev = 0xc0, .cu_count = 33, .vram_bytes = 8ull << 30,
+   };
+   CHECK(acd_apply_chip_info(&dev, &bad_overflow, ACD_GB_ADDR_CONFIG_GFX1201) == -EINVAL);
 }
 
 static void
