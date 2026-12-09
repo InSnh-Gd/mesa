@@ -531,11 +531,44 @@ test_scanx_call(void)
    dummy_out_sz = 32;
    CHECK(acd_kext_call(k, ACD_SEL_IOACCEL_RES_SYNC_STATE, NULL, 0, dummy_in, 40, NULL, NULL, dummy_out, &dummy_out_sz) == 0);
    CHECK(f.ncalls == 5 && f.calls[4].sel == 60 && f.calls[4].stinsz == 40);
+   /* Session-reuse probe/timeline/UMQ selectors (0, 1, 46..50, 52..53, 55..56) pass through */
+   const uint64_t hello_in[2] = {RDNA4N_ABI_VERSION, RDNA4N_HELLO_F_MINOR};
+   uint32_t hnout = 4;
+   CHECK(acd_kext_call(k, ACD_SEL_HELLO, hello_in, 2, NULL, 0, sout, &hnout, NULL, NULL) == 0);
+   struct rdna4n_info qinf = {0};
+   size_t qsz = sizeof(qinf);
+   CHECK(acd_kext_call(k, ACD_SEL_QUERY_INFO, NULL, 0, NULL, 0, NULL, NULL, &qinf, &qsz) == 0);
+   struct rdna4n_timeline_create_in tcin = {0};
+   struct rdna4n_timeline_create_out tcout = {0};
+   size_t tcsz = sizeof(tcout);
+   CHECK(acd_kext_call(k, ACD_SEL_TIMELINE_CREATE, NULL, 0, &tcin, sizeof(tcin), NULL, NULL, &tcout, &tcsz) == 0);
+   CHECK(acd_kext_call(k, ACD_SEL_TIMELINE_DESTROY, one, 1, NULL, 0, NULL, NULL, NULL, NULL) == 0);
+   nout = 2;
+   CHECK(acd_kext_call(k, ACD_SEL_TIMELINE_QUERY, one, 1, NULL, 0, sout, &nout, NULL, NULL) == 0);
+   const uint64_t sig_in[2] = {77u, 1u};
+   nout = 1;
+   CHECK(acd_kext_call(k, ACD_SEL_TIMELINE_SIGNAL, sig_in, 2, NULL, 0, sout, &nout, NULL, NULL) == 0);
+   struct rdna4n_timeline_wait_in twin = {.handle = 77u, .target_value = 1u};
+   struct rdna4n_timeline_wait_out twout = {0};
+   size_t twsz = sizeof(twout);
+   CHECK(acd_kext_call(k, ACD_SEL_TIMELINE_WAIT, NULL, 0, &twin, sizeof(twin), NULL, NULL, &twout, &twsz) == 0);
+   nout = 1;
+   CHECK(acd_kext_call(k, ACD_SEL_TIMELINE_EXPORT, one, 1, NULL, 0, sout, &nout, NULL, NULL) == 0);
+   nout = 2;
+   CHECK(acd_kext_call(k, ACD_SEL_TIMELINE_IMPORT, one, 1, NULL, 0, sout, &nout, NULL, NULL) == 0);
+   CHECK(acd_kext_call(k, ACD_SEL_UMQ_CREATE, NULL, 0, dummy_in, 32, NULL, NULL, dummy_out, &dummy_out_sz) == 0);
+   CHECK(acd_kext_call(k, ACD_SEL_UMQ_DESTROY, one, 1, NULL, 0, NULL, NULL, NULL, NULL) == 0);
+   const unsigned calls_before_bad = f.ncalls;
    /* anything else is refused BEFORE the kernel is asked */
-   const uint32_t bad[] = {0, 2, 3, 7, 9, 10, 12, 13, 14, 15, 16, 19, 20, 21, 27, 58, 61, 255};
+   const uint32_t bad[] = {2, 3, 4, 5, 6, 7, 8, 9, 10, 12, 13, 14, 15, 16, 19, 20, 21, 27, 45, 51, 54, 57, 58, 61, 255};
    for (unsigned i = 0; i < sizeof(bad) / sizeof(bad[0]); i++)
       CHECK(acd_kext_call(k, bad[i], one, 1, NULL, 0, sout, &nout, NULL, NULL) == -EPERM);
-   CHECK(f.ncalls == 5);
+   CHECK(f.ncalls == calls_before_bad);
+   /* acd_kext_get_conn returns -ENOSYS when ops.get_conn is absent, -EINVAL on NULL args. */
+   uint32_t conn_out = 99u;
+   CHECK(acd_kext_get_conn(k, &conn_out) == -ENOSYS && conn_out == 0u);
+   CHECK(acd_kext_get_conn(NULL, &conn_out) == -EINVAL);
+   CHECK(acd_kext_get_conn(k, NULL) == -EINVAL);
    f.next_kr = (int)ACD_KR_UNSUPPORTED;
    CHECK(acd_kext_call(k, ACD_SEL_SCANX_ACQUIRE, one, 1, NULL, 0, sout, &nout, NULL, NULL) == -EINVAL); /* a latch OFF in the kernel */
    f.next_kr = (int)ACD_KR_BUSY;

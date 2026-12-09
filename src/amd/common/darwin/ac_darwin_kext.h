@@ -136,6 +136,8 @@ struct acd_kext_ops {
    void (*close)(void *ctx);
    /* CLOCK_MONOTONIC in ns; NULL = clock_gettime. */
    uint64_t (*now_ns)(void *ctx);
+   /* Borrowed IOKit io_connect_t (mach_port_t); NULL for mock/test doubles. */
+   uint32_t (*get_conn)(void *ctx);
 };
 
 struct acd_kext;
@@ -310,6 +312,9 @@ int acd_kext_scan_release(struct acd_kext *k, uint64_t out[2]);
  * (the instance, the latches, the session). Same argument conventions as kcall. */
 int acd_kext_call(struct acd_kext *k, uint32_t sel, const uint64_t *sin, uint32_t nsin, const void *stin, size_t stinsz,
                   uint64_t *sout, uint32_t *nsout, void *stout, size_t *stoutsz);
+
+/* Borrowed IOKit io_connect_t behind this kext client (never closed by caller). */
+int acd_kext_get_conn(const struct acd_kext *k, uint32_t *out_conn);
 
 uint64_t acd_kext_now_ns(struct acd_kext *k);
 

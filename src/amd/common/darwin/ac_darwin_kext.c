@@ -1492,16 +1492,43 @@ int
 acd_kext_call(struct acd_kext *k, uint32_t sel, const uint64_t *sin, uint32_t nsin, const void *stin, size_t stinsz,
               uint64_t *sout, uint32_t *nsout, void *stout, size_t *stoutsz)
 {
-   const bool ok = sel == ACD_SEL_SCAN_REGISTER ||
+   if (!k)
+      return -EINVAL;
+   const bool ok = sel == ACD_SEL_HELLO ||
+                   sel == ACD_SEL_QUERY_INFO ||
+                   sel == ACD_SEL_SCAN_REGISTER ||
                    (sel >= ACD_SEL_SCANX_ACQUIRE && sel <= ACD_SEL_SCANX_RELEASE) ||
+                   (sel >= ACD_SEL_TIMELINE_CREATE && sel <= ACD_SEL_TIMELINE_WAIT) ||
+                   sel == ACD_SEL_TIMELINE_EXPORT ||
+                   sel == ACD_SEL_TIMELINE_IMPORT ||
+                   sel == ACD_SEL_UMQ_CREATE ||
+                   sel == ACD_SEL_UMQ_DESTROY ||
                    sel == ACD_SEL_IOACCEL_RES_IMPORT ||
                    sel == ACD_SEL_IOACCEL_RES_SYNC_STATE;
    if (!ok)
       return -EPERM;
    if (sel == ACD_SEL_SCAN_REGISTER || sel == ACD_SEL_SCANX_REGISTER || sel == ACD_SEL_SCANX_PRESENT ||
+       sel == ACD_SEL_UMQ_CREATE || sel == ACD_SEL_UMQ_DESTROY ||
        sel == ACD_SEL_IOACCEL_RES_IMPORT || sel == ACD_SEL_IOACCEL_RES_SYNC_STATE)
-      acd_sfence(); /* CPU-written (WC) pixels / metadata must be visible before flip or SDMA sync */
+      acd_sfence(); /* CPU-written (WC) pixels / metadata must be visible before flip, UMQ, or SDMA sync */
    return kcall(k, sel, sin, nsin, stin, stinsz, sout, nsout, stout, stoutsz);
+}
+
+int
+acd_kext_get_conn(const struct acd_kext *k, uint32_t *out_conn)
+{
+   if (!out_conn)
+      return -EINVAL;
+   *out_conn = 0u;
+   if (!k)
+      return -EINVAL;
+   if (!k->ops.get_conn)
+      return -ENOSYS;
+   const uint32_t conn = k->ops.get_conn(k->ctx);
+   if (conn == 0u)
+      return -ENODEV;
+   *out_conn = conn;
+   return 0;
 }
 
 /* ---- ABI 1.1 scanout ---- */
