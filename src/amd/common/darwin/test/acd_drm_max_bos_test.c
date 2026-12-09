@@ -18,6 +18,7 @@
  */
 #include "ac_darwin_drm.h"
 #include "ac_darwin_kext.h"
+#include "vulkan/radv_darwin_timestamp_gate.h"
 #include "util/u_sync_provider.h"
 
 #include <errno.h>
@@ -182,6 +183,13 @@ test_timestamp_info(void)
       /* 100 MHz SMUIO Golden TSC -> 100,000 kHz -> timestampPeriod = 10.0 ns. */
       CHECK(dinfo.gpu_counter_freq == 100000u);
 
+      /* ABI 1.16+ with valid Golden TSC enables calibrated timestamps, EXT_present_timing, and AMD_anti_lag. */
+      CHECK(radv_timestamp_extensions_supported(true, acd_device_has_timestamp(dev),
+                                                dinfo.gpu_counter_freq, true, false));
+      /* Missing GPU clock probe (freq == 0) must still fail closed even on ABI 1.16+. */
+      CHECK(!radv_timestamp_extensions_supported(true, acd_device_has_timestamp(dev),
+                                                 0, true, false));
+
       uint64_t ts1 = 0, ts2 = 0;
       req = (struct drm_amdgpu_info){
          .return_pointer = (uintptr_t)&ts1,
@@ -216,6 +224,21 @@ test_timestamp_info(void)
    CHECK(acd_device_initialize(&maj, &min, &dev) == 0 && dev != NULL);
    if (dev) {
       CHECK(!acd_device_has_timestamp(dev));
+
+      struct drm_amdgpu_info_device dinfo;
+      memset(&dinfo, 0, sizeof(dinfo));
+      struct drm_amdgpu_info dev_req = {
+         .return_pointer = (uintptr_t)&dinfo,
+         .return_size = sizeof(dinfo),
+         .query = AMDGPU_INFO_DEV_INFO,
+      };
+      CHECK(acd_ioctl(dev, DRM_AMDGPU_INFO, &dev_req, sizeof(dev_req)) == 0);
+      CHECK(dinfo.gpu_counter_freq == 100000u);
+      /* ABI <= 1.15 lacks RDNA4N_CAP_TIMESTAMP: AMD_anti_lag & calibrated timestamps must be disabled
+       * even though gpu_counter_freq is populated. */
+      CHECK(!radv_timestamp_extensions_supported(true, acd_device_has_timestamp(dev),
+                                                 dinfo.gpu_counter_freq, true, false));
+
       uint64_t ts = 0xfeedfaceull;
       struct drm_amdgpu_info req = {
          .return_pointer = (uintptr_t)&ts,
@@ -230,6 +253,11 @@ test_timestamp_info(void)
       acd_device_deinitialize(dev);
    }
    CHECK(unsetenv("RADV_DARWIN_MOCK_NO_TIMESTAMP") == 0);
+
+   /* Non-Darwin and Raven-family boundary checks for the shared gate. */
+   CHECK(radv_timestamp_extensions_supported(false, false, 0, true, false));
+   CHECK(!radv_timestamp_extensions_supported(false, false, 0, true, true));
+   CHECK(!radv_timestamp_extensions_supported(false, true, 100000u, false, false));
 }
 
 int

@@ -506,15 +506,18 @@ acd_kext_query_chip_info(struct acd_kext *k, struct acd_chip_info *chip)
    if (count != RDNA4N_CHIP_INFO_WORDS || size != sizeof(info) ||
        info.abi_version != RDNA4N_ABI_VERSION || !(info.flags & RDNA4N_CAP_CHIP_INFO) ||
        !words[0] || words[0] > UINT16_MAX || words[1] > UINT8_MAX || !words[2] ||
+       words[2] > 64u || !words[3] ||
        info.vram_vis_total > words[3] || info.vram_hi_total > words[3] - info.vram_vis_total)
       return -EIO;
-   unsigned cu_count = 0;
+   unsigned mask_cus = 0;
    for (unsigned se = 0; se < 4; ++se)
-      cu_count += __builtin_popcountll(words[4 + se]);
-   if (cu_count != words[2] || !words[3])
+      mask_cus += (unsigned)__builtin_popcountll(words[4 + se]);
+   /* Accept either exact per-SE fuse masks (mask_cus == words[2]) or zero masks
+    * (mask_cus == 0) so acd_apply_chip_info can synthesize a balanced CU bitmap. */
+   if (mask_cus != 0u && mask_cus != words[2])
       return -EIO;
-   *chip = (struct acd_chip_info){.device_id = words[0], .pci_rev = words[1],
-                                  .cu_count = cu_count, .vram_bytes = words[3]};
+   *chip = (struct acd_chip_info){.device_id = (uint32_t)words[0], .pci_rev = (uint32_t)words[1],
+                                  .cu_count = (uint32_t)words[2], .vram_bytes = words[3]};
    memcpy(chip->se_masks, words + 4, sizeof(chip->se_masks));
    return 0;
 }
@@ -540,8 +543,33 @@ acd_apply_chip_info(struct drm_amdgpu_info_device *dev, const struct acd_chip_in
          return -EINVAL;
       cu_sum += (unsigned)__builtin_popcountll(chip->se_masks[se]);
    }
-   if (cu_sum != chip->cu_count)
-      return -EINVAL;
+
+   uint32_t eff_cu_bitmap[4][2] = {{0}};
+   if (cu_sum == 0u) {
+      /* Harvested SKUs without per-SE fuse masks distribute CUs round-robin across
+       * all active max_se * max_sa SAs so trailing SE/SA RBs are not erroneously zeroed. */
+      const uint32_t total_sa = max_se * max_sa;
+      const uint32_t max_per_sa = 8u;
+      if (chip->cu_count > total_sa * max_per_sa)
+         return -EINVAL;
+      const uint32_t base = chip->cu_count / total_sa;
+      const uint32_t extra = chip->cu_count % total_sa;
+      uint32_t sa_idx = 0u;
+      for (unsigned se = 0; se < max_se; ++se) {
+         for (unsigned sa = 0; sa < max_sa; ++sa) {
+            uint32_t take = base + (sa_idx < extra ? 1u : 0u);
+            eff_cu_bitmap[se][sa] = take ? ((1u << take) - 1u) : 0u;
+            sa_idx++;
+         }
+      }
+   } else {
+      if (cu_sum != chip->cu_count)
+         return -EINVAL;
+      for (unsigned se = 0; se < 4u; ++se) {
+         eff_cu_bitmap[se][0] = (uint32_t)chip->se_masks[se];
+         eff_cu_bitmap[se][1] = (uint32_t)(chip->se_masks[se] >> 32);
+      }
+   }
 
    const unsigned rbs_per_se = max_rb / max_se;
    const unsigned rbs_per_sa = rbs_per_se / max_sa;
@@ -551,10 +579,9 @@ acd_apply_chip_info(struct drm_amdgpu_info_device *dev, const struct acd_chip_in
    unsigned active_ses = 0;
    unsigned active_sas = 0;
    for (unsigned se = 0; se < max_se; ++se) {
-      const uint32_t sa_masks[2] = {(uint32_t)chip->se_masks[se], (uint32_t)(chip->se_masks[se] >> 32)};
       bool se_active = false;
       for (unsigned sa = 0; sa < max_sa; ++sa) {
-         if (sa_masks[sa]) {
+         if (eff_cu_bitmap[se][sa]) {
             se_active = true;
             active_sas++;
             rb_mask |= sa_rb_bits << ((se * max_sa + sa) * rbs_per_sa);
@@ -575,9 +602,8 @@ acd_apply_chip_info(struct drm_amdgpu_info_device *dev, const struct acd_chip_in
          const uint32_t trimmed_sa_bits = (1u << active_rbs_per_sa) - 1u;
          uint32_t trimmed = 0;
          for (unsigned se = 0; se < max_se; ++se) {
-            const uint32_t sa_masks[2] = {(uint32_t)chip->se_masks[se], (uint32_t)(chip->se_masks[se] >> 32)};
             for (unsigned sa = 0; sa < max_sa; ++sa) {
-               if (sa_masks[sa])
+               if (eff_cu_bitmap[se][sa])
                   trimmed |= trimmed_sa_bits << ((se * max_sa + sa) * rbs_per_sa);
             }
          }
@@ -590,14 +616,16 @@ acd_apply_chip_info(struct drm_amdgpu_info_device *dev, const struct acd_chip_in
    dev->cu_active_number = chip->cu_count;
    memset(dev->cu_bitmap, 0, sizeof(dev->cu_bitmap));
    for (unsigned se = 0; se < 4u; ++se) {
-      dev->cu_bitmap[se][0] = (uint32_t)chip->se_masks[se];
-      dev->cu_bitmap[se][1] = (uint32_t)(chip->se_masks[se] >> 32);
+      dev->cu_bitmap[se][0] = eff_cu_bitmap[se][0];
+      dev->cu_bitmap[se][1] = eff_cu_bitmap[se][1];
    }
 
-   if (chip->device_id == 0x7550u && chip->pci_rev == 0xc2u) {
-      /* RX 9070 GRE: 192-bit bus, 48 MiB MALL, 6 MiB GL2 (24/32 TCCs), 12 RBs.
-       * 3-SE (6 active SAs) and 4-SE/6-SA variants already derive 12 RB bits from se_masks;
-       * only a 4-SE/8-SA variant trims 1 RB per SE (0x7777) to match the 12-RB budget. */
+   const bool is_navi44 = (chip->device_id == 0x7590u);
+   if (!is_navi44 && ((chip->device_id == 0x7550u && chip->pci_rev == 0xc2u) ||
+                      (chip->vram_bytes > 0 && chip->vram_bytes <= (12ull << 30)))) {
+      /* 192-bit Navi 48 SKU (RX 9070 GRE 12 GiB): 192-bit bus, 48 MiB MALL, 6 MiB GL2
+       * (24/32 TCCs), 12 RBs. 3-SE (6 active SAs) and 4-SE/6-SA variants already derive
+       * 12 RB bits from se_masks; only a 4-SE/8-SA variant trims 1 RB per SE (0x7777). */
       dev->vram_bit_width = 192u;
       dev->mall_size = UINT64_C(48) * 1024 * 1024;
       dev->tcc_disabled_mask = UINT64_C(0xff000000);
