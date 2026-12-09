@@ -389,8 +389,8 @@ dri2_initialize_surfaceless(struct _egl_display *disp)
     */
    driver_loaded = surfaceless_probe_device(disp, disp->Options.ForceSoftware,
                                             disp->Options.Zink);
-   if (!driver_loaded && disp->Options.ForceSoftware) {
-      _eglLog(_EGL_DEBUG, "Falling back to surfaceless swrast without DRM.");
+   if (!driver_loaded && (disp->Options.ForceSoftware || disp->Options.Zink)) {
+      _eglLog(_EGL_DEBUG, "Falling back to surfaceless non-DRM driver.");
       driver_loaded = surfaceless_probe_device_sw(disp);
    }
 
