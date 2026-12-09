@@ -759,7 +759,7 @@ mock_call(void *ctx, uint32_t sel, const uint64_t *sin, uint32_t nsin, const voi
       inf.pt_cap = MOCK_PT_CAP;
       inf.seq_emitted = m->emitted;
       inf.seq_retired = retired_locked(m);
-      inf.va_low_first = 0x10000;
+      inf.va_low_first = 0x40000;
       inf.va_low_last = 0x7FFFFFFFFFFFull;
       inf.va_high_first = 0xFFFF800000000000ull;
       inf.va_high_last = 0xFFFFFFFFFFFFFFFFull;
