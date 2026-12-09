@@ -119,27 +119,31 @@ test_umq_pm4_builder(void)
       .ip_type = AMDGPU_HW_IP_GFX,
    };
 
-   /* 1 IB (4 dw) + 1 RELEASE_MEM (8 dw) = 12 dw -> padded to 16 dw (multiple of 8). */
+   /* GFX: HDP_FLUSH (2) + ACQUIRE_MEM (8) + PFP_SYNC_ME (2) + 1 IB (4) + 1 RELEASE_MEM (8) = 24 dw. */
    uint32_t n = acd_umq_build_submit_dwords(pkt, 64, RDNA4N_UMQ_TYPE_GFX, &ib, 1,
                                             false, 0, 0, 0x200080ull, 42ull);
-   CHECK(n == 16u && (n % ACD_UMQ_RPTR_BLOCK_DWORDS) == 0u);
-   CHECK(pkt[0] == ACD_PM4_INDIRECT_BUFFER);
-   CHECK(pkt[1] == 0x100000u && pkt[2] == 0u);
-   CHECK(pkt[3] == 16u); /* GFX: no VALID bit */
-   CHECK(pkt[4] == ACD_PM4_RELEASE_MEM && pkt[5] == ACD_PM4_RM_DW1 && pkt[6] == ACD_PM4_RM_DW2_64);
-   CHECK(pkt[7] == 0x200080u && pkt[8] == 0u && pkt[9] == 42u && pkt[10] == 0u && pkt[11] == 0u);
-   CHECK(pkt[12] == ACD_PM4_NOP1 && pkt[13] == ACD_PM4_NOP1 &&
-         pkt[14] == ACD_PM4_NOP1 && pkt[15] == ACD_PM4_NOP1);
+   CHECK(n == 24u && (n % ACD_UMQ_RPTR_BLOCK_DWORDS) == 0u);
+   CHECK(pkt[0] == ACD_PM4_HDP_FLUSH && pkt[1] == 0u);
+   CHECK(pkt[2] == ACD_PM4_ACQUIRE_MEM && pkt[5] == 0x00FFFFFFu && pkt[9] == ACD_PM4_GFX12_GCR_CNTL);
+   CHECK(pkt[10] == ACD_PM4_PFP_SYNC_ME && pkt[11] == 0u);
+   CHECK(pkt[12] == ACD_PM4_INDIRECT_BUFFER);
+   CHECK(pkt[13] == 0x100000u && pkt[14] == 0u);
+   CHECK(pkt[15] == (ACD_PM4_IB_INHERIT_VMID_PFP | 16u)); /* GFX: INHERIT_VMID_PFP (bit 22), no VALID bit */
+   CHECK(pkt[16] == ACD_PM4_RELEASE_MEM && pkt[17] == ACD_PM4_RM_DW1 && pkt[18] == ACD_PM4_RM_DW2_64);
+   CHECK(pkt[19] == 0x200080u && pkt[20] == 0u && pkt[21] == 42u && pkt[22] == 0u && pkt[23] == 0u);
 
-   /* Compute IB sets ACD_PM4_IB_VALID and emits optional user fence before seq fence. */
+   /* Compute: HDP_FLUSH (2) + ACQUIRE_MEM (8) + 1 IB (4) + 2 RELEASE_MEM (16) = 30 -> padded to 32 dw. */
    ib.ip_type = AMDGPU_HW_IP_COMPUTE;
    n = acd_umq_build_submit_dwords(pkt, 64, RDNA4N_UMQ_TYPE_COMPUTE, &ib, 1,
                                    true, 0x300000ull, 0x55aaull, 0x200080ull, 7ull);
-   CHECK(n == 24u && (n % ACD_UMQ_RPTR_BLOCK_DWORDS) == 0u);
-   CHECK(pkt[3] == (ACD_PM4_IB_VALID | 16u));
-   CHECK(pkt[4] == ACD_PM4_RELEASE_MEM && pkt[7] == 0x300000u && pkt[9] == 0x55aau);
-   CHECK(pkt[12] == ACD_PM4_RELEASE_MEM && pkt[15] == 0x200080u && pkt[17] == 7u);
-   CHECK(pkt[20] == ACD_PM4_NOP1 && pkt[23] == ACD_PM4_NOP1);
+   CHECK(n == 32u && (n % ACD_UMQ_RPTR_BLOCK_DWORDS) == 0u);
+   CHECK(pkt[0] == ACD_PM4_HDP_FLUSH && pkt[1] == 0u);
+   CHECK(pkt[2] == ACD_PM4_ACQUIRE_MEM && pkt[5] == 0x000000FFu && pkt[9] == ACD_PM4_GFX12_GCR_CNTL);
+   CHECK(pkt[10] == ACD_PM4_INDIRECT_BUFFER);
+   CHECK(pkt[13] == (ACD_PM4_IB_VALID | ACD_PM4_IB_INHERIT_VMID_MEC | 16u));
+   CHECK(pkt[14] == ACD_PM4_RELEASE_MEM && pkt[17] == 0x300000u && pkt[19] == 0x55aau);
+   CHECK(pkt[22] == ACD_PM4_RELEASE_MEM && pkt[25] == 0x200080u && pkt[27] == 7u);
+   CHECK(pkt[30] == ACD_PM4_NOP1 && pkt[31] == ACD_PM4_NOP1);
 }
 
 /* ---- 4. Fake transport testing executable BO flags, BAR2 Page 0 refusal, ring & doorbell ---- */
@@ -337,21 +341,23 @@ test_umq_lifecycle_ring_doorbell_and_exec_pte(void)
    CHECK((f.bos[gfx_ctrl_h].vm_flags & AMDGPU_VM_PAGE_EXECUTABLE) != 0);
 
    /* Verify ring PM4 words, monotonic wptr, and BAR2 doorbell write at 0x480! */
-   CHECK(mgr.q[RDNA4N_UMQ_TYPE_GFX].ring_cpu[0] == ACD_PM4_INDIRECT_BUFFER);
-   CHECK(mgr.q[RDNA4N_UMQ_TYPE_GFX].ring_cpu[1] == 0x400000u);
-   CHECK(mgr.q[RDNA4N_UMQ_TYPE_GFX].ring_cpu[3] == 32u);
-   CHECK(mgr.q[RDNA4N_UMQ_TYPE_GFX].ring_cpu[4] == ACD_PM4_RELEASE_MEM);
-   CHECK(*mgr.q[RDNA4N_UMQ_TYPE_GFX].wptr_cpu == 16ull);
+   CHECK(mgr.q[RDNA4N_UMQ_TYPE_GFX].ring_cpu[0] == ACD_PM4_HDP_FLUSH);
+   CHECK(mgr.q[RDNA4N_UMQ_TYPE_GFX].ring_cpu[2] == ACD_PM4_ACQUIRE_MEM);
+   CHECK(mgr.q[RDNA4N_UMQ_TYPE_GFX].ring_cpu[12] == ACD_PM4_INDIRECT_BUFFER);
+   CHECK(mgr.q[RDNA4N_UMQ_TYPE_GFX].ring_cpu[13] == 0x400000u);
+   CHECK(mgr.q[RDNA4N_UMQ_TYPE_GFX].ring_cpu[15] == (ACD_PM4_IB_INHERIT_VMID_PFP | 32u));
+   CHECK(mgr.q[RDNA4N_UMQ_TYPE_GFX].ring_cpu[16] == ACD_PM4_RELEASE_MEM);
+   CHECK(*mgr.q[RDNA4N_UMQ_TYPE_GFX].wptr_cpu == 24ull);
    uint64_t db_val = 0;
    memcpy(&db_val, f.doorbell_page + 0x480u, sizeof(db_val));
-   CHECK(db_val == 16ull);
+   CHECK(db_val == 24ull);
 
    /* Wait sees busy=true before fence updates, then busy=false once GPU writes fence! */
    bool busy = false;
    uint64_t retired = 0;
    CHECK(acd_umq_wait_seq(&mgr, gseq, 0, &busy, &retired) == 0 && busy == true);
    *mgr.q[RDNA4N_UMQ_TYPE_GFX].fence_cpu = 1ull;
-   *mgr.q[RDNA4N_UMQ_TYPE_GFX].rptr_cpu = 16u;
+   *mgr.q[RDNA4N_UMQ_TYPE_GFX].rptr_cpu = 24u;
    CHECK(acd_umq_wait_seq(&mgr, gseq, 0, &busy, &retired) == 0 && busy == false && retired == gseq);
 
    /* Compute UMQ allocates executable EOP BO and reuses the already-mapped BAR2 doorbell page. */
@@ -363,9 +369,9 @@ test_umq_lifecycle_ring_doorbell_and_exec_pte(void)
    CHECK(f.last_create_in.eop_gpu_va != 0ull);
    const uint32_t comp_eop_h = mgr.q[RDNA4N_UMQ_TYPE_COMPUTE].eop_bo.handle;
    CHECK((f.bos[comp_eop_h].vm_flags & AMDGPU_VM_PAGE_EXECUTABLE) != 0);
-   CHECK(mgr.q[RDNA4N_UMQ_TYPE_COMPUTE].ring_cpu[3] == (ACD_PM4_IB_VALID | 16u));
+   CHECK(mgr.q[RDNA4N_UMQ_TYPE_COMPUTE].ring_cpu[13] == (ACD_PM4_IB_VALID | ACD_PM4_IB_INHERIT_VMID_MEC | 16u));
    memcpy(&db_val, f.doorbell_page + 0x040u, sizeof(db_val));
-   CHECK(db_val == 16ull);
+   CHECK(db_val == 24ull);
    *mgr.q[RDNA4N_UMQ_TYPE_COMPUTE].fence_cpu = 1ull;
 
    /* Teardown unmaps doorbell, calls UMQ_DESTROY for both queues, and frees all 5 BOs. */
