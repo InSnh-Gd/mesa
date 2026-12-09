@@ -230,6 +230,8 @@ if with_amdgpu_darwin
   c_args += ['-DHAVE_AMDGPU_DARWIN']
   amd_common_files += files(
     'amdgpu_devices.c',
+    'darwin/ac_darwin_denylist.c',
+    'darwin/ac_darwin_denylist.h',
     'darwin/ac_darwin_drm.c',
     'darwin/ac_darwin_drm.h',
     'darwin/ac_darwin_iokit.c',
