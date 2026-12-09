@@ -80,8 +80,11 @@ struct acd_core {
    bool has_vm_prt; /* ABI 1.13+: rdna4n_info.flags & RDNA4N_CAP_VM_PRT */
    bool has_gfx12_dcc; /* rdna4n_info.flags & RDNA4N_CAP_GFX12_DCC */
    bool has_async_compute; /* rdna4n_info.flags & RDNA4N_CAP_ASYNC_COMPUTE */
+   bool has_async_sdma; /* ABI 1.17+: rdna4n_info.flags & RDNA4N_CAP_ASYNC_SDMA and SDMA_QUERY passed */
    bool has_timestamp; /* ABI 1.16+: rdna4n_info.flags & RDNA4N_CAP_TIMESTAMP and initial probe passed */
    uint64_t last_compute_seq; /* highest compute-tagged seqno submitted on this core (atomic) */
+   uint64_t last_sdma_seq; /* highest SDMA-tagged seqno submitted on this core (atomic) */
+   struct rdna4n_sdma_query_out sdma_info;
    struct rdna4n_video_info video;
    uint64_t last_vcn_seq;
    bool shared; /* the process-wide core (false: the private HOST_BO stand-in core) */
@@ -287,6 +290,15 @@ acd_native_handshake(struct acd_core *c)
       if (acd_kext_query_video(kext, &c->video) ||
           (!acd_video_caps(&c->video, false, &caps) && !acd_video_caps(&c->video, true, &caps)))
          memset(&c->video, 0, sizeof(c->video));
+   }
+   if (info.flags & RDNA4N_CAP_ASYNC_SDMA) {
+      if (acd_kext_sdma_query(kext, &c->sdma_info) == 0 &&
+          c->sdma_info.num_queues > 0 && c->sdma_info.sdma_instances > 0) {
+         const uint32_t max_q = (c->sdma_info.sdma_instances >= 2u) ? 4u : 2u;
+         if (c->sdma_info.num_queues > max_q)
+            c->sdma_info.num_queues = max_q;
+         c->has_async_sdma = true;
+      }
    }
 
    r = acd_select_chip(c, info.gc_version, true);
@@ -690,6 +702,21 @@ acd_info(struct acd_device *dev, const struct drm_amdgpu_info *info)
          /* Expose compute ring 0 only when the kernel advertises RDNA4N_CAP_ASYNC_COMPUTE. */
          if (dev->core->kext)
             ((struct drm_amdgpu_info_hw_ip *)out)->available_rings = dev->core->has_async_compute ? 1u : 0u;
+      } else if (info->query_hw_ip.type == AMDGPU_HW_IP_DMA) {
+         if (info->return_size < sizeof(struct drm_amdgpu_info_hw_ip))
+            return -EINVAL;
+         struct drm_amdgpu_info_hw_ip *ip = out;
+         *ip = (struct drm_amdgpu_info_hw_ip){0};
+         if (dev->core->has_async_sdma) {
+            const uint32_t v = dev->core->sdma_info.sdma_ip_version ? dev->core->sdma_info.sdma_ip_version : 0x070000u;
+            const uint32_t n = dev->core->sdma_info.num_queues;
+            ip->hw_ip_version_major = (v >> 16) & 0xFFu;
+            ip->hw_ip_version_minor = (v >> 8) & 0xFFu;
+            ip->ib_start_alignment = 256u;
+            ip->ib_size_alignment = 4u;
+            ip->available_rings = (n >= 32u) ? 0xFFFFFFFFu : ((1u << n) - 1u);
+            ip->ip_discovery_version = v;
+         }
       } else if (info->query_hw_ip.type == AMDGPU_HW_IP_VCN_ENC) {
          if (info->return_size < sizeof(struct drm_amdgpu_info_hw_ip) || info->query_hw_ip.ip_instance)
             return -EINVAL;
@@ -708,7 +735,10 @@ acd_info(struct acd_device *dev, const struct drm_amdgpu_info *info)
       return 0;
    case AMDGPU_INFO_HW_IP_COUNT:
       *(uint32_t *)out = info->query_hw_ip.type == AMDGPU_HW_IP_VCN_ENC ? !!dev->core->video.vcn_num_instances :
-                         info->query_hw_ip.type == AMDGPU_HW_IP_VCN_DEC ? 0 : 1;
+                         info->query_hw_ip.type == AMDGPU_HW_IP_VCN_DEC ? 0 :
+                         info->query_hw_ip.type == AMDGPU_HW_IP_DMA
+                            ? (dev->core->has_async_sdma ? dev->core->sdma_info.sdma_instances : 0u)
+                            : 1;
       return 0;
    case AMDGPU_INFO_FW_VERSION:
       if (info->query_fw.fw_type == AMDGPU_INFO_FW_GFX_ME)
@@ -717,7 +747,13 @@ acd_info(struct acd_device *dev, const struct drm_amdgpu_info *info)
          *(struct drm_amdgpu_info_firmware *)out = d->fw_gfx_pfp;
       else if (info->query_fw.fw_type == AMDGPU_INFO_FW_GFX_MEC)
          *(struct drm_amdgpu_info_firmware *)out = d->fw_gfx_mec;
-      else if (info->query_fw.fw_type == AMDGPU_INFO_FW_VCN) {
+      else if (info->query_fw.fw_type == AMDGPU_INFO_FW_SDMA) {
+         if (info->return_size < sizeof(struct drm_amdgpu_info_firmware))
+            return -EINVAL;
+         if (!dev->core->has_async_sdma)
+            return -ENOTSUP;
+         *(struct drm_amdgpu_info_firmware *)out = (struct drm_amdgpu_info_firmware){.ver = 1u, .feature = 0u};
+      } else if (info->query_fw.fw_type == AMDGPU_INFO_FW_VCN) {
          if (info->return_size < sizeof(struct drm_amdgpu_info_firmware))
             return -EINVAL;
          *(struct drm_amdgpu_info_firmware *)out = (struct drm_amdgpu_info_firmware){ .ver = dev->core->video.vcn_fw_version };
@@ -796,6 +832,21 @@ acd_info(struct acd_device *dev, const struct drm_amdgpu_info *info)
       if (r)
          return r;
       *(uint64_t *)out = ticks;
+      return 0;
+   }
+   case AMDGPU_INFO_MAX_IBS: {
+      if (!out || info->return_size == 0)
+         return -EINVAL;
+      uint32_t max_ibs[16] = {0};
+      max_ibs[AMDGPU_HW_IP_GFX] = RDNA4N_MAX_IBS;
+      if (dev->host_bo || dev->core->has_async_compute)
+         max_ibs[AMDGPU_HW_IP_COMPUTE] = RDNA4N_MAX_IBS;
+      if (dev->core->video.vcn_num_instances)
+         max_ibs[AMDGPU_HW_IP_VCN_ENC] = RDNA4N_MAX_IBS;
+      if (dev->core->has_async_sdma)
+         max_ibs[AMDGPU_HW_IP_DMA] = RDNA4N_MAX_IBS;
+      const size_t n = info->return_size < sizeof(max_ibs) ? info->return_size : sizeof(max_ibs);
+      memcpy(out, max_ibs, n);
       return 0;
    }
    default:
@@ -930,7 +981,7 @@ acd_cmd_cs(struct acd_device *dev, union drm_amdgpu_cs *cs)
    if (r)
       return r;
 
-   uint32_t n_gfx = 0, n_comp = 0, n_video = 0;
+   uint32_t n_gfx = 0, n_comp = 0, n_video = 0, n_sdma = 0;
    for (uint32_t i = 0; i < plan.n_ibs; i++) {
       if (plan.ibs[i].ip_type == AMDGPU_HW_IP_VCN_ENC) {
          if (!dev->core->video.vcn_num_instances) {
@@ -938,12 +989,27 @@ acd_cmd_cs(struct acd_device *dev, union drm_amdgpu_cs *cs)
             return -EOPNOTSUPP;
          }
          n_video++;
+      } else if (plan.ibs[i].ip_type == AMDGPU_HW_IP_DMA) {
+         if (!dev->core->has_async_sdma) {
+            acd_cs_plan_fini(&plan);
+            return -EOPNOTSUPP;
+         }
+         if (plan.ibs[i].ring >= dev->core->sdma_info.num_queues) {
+            acd_cs_plan_fini(&plan);
+            return -EINVAL;
+         }
+         n_sdma++;
       } else if (plan.ibs[i].ip_type == AMDGPU_HW_IP_COMPUTE) {
          n_comp++;
       } else if (plan.ibs[i].ip_type == AMDGPU_HW_IP_GFX) {
          n_gfx++;
       }
    }
+   if (n_sdma > 0 && n_sdma != plan.n_ibs) {
+      acd_cs_plan_fini(&plan);
+      return -EINVAL;
+   }
+   const bool is_sdma_submit = n_sdma > 0;
 
    struct rdna4n_timeline_dep kwaits[RDNA4N_TIMELINE_MAX_DEPS];
    struct rdna4n_timeline_dep ksignals[RDNA4N_TIMELINE_MAX_DEPS];
@@ -983,18 +1049,20 @@ acd_cmd_cs(struct acd_device *dev, union drm_amdgpu_cs *cs)
       }
    }
 
-   const bool use_tl_submit = (n_kwaits > 0 || n_ksignals > 0) && !kdep_overflow &&
+   const bool use_tl_submit = !is_sdma_submit && (n_kwaits > 0 || n_ksignals > 0) && !kdep_overflow &&
                               n_video == 0 && (n_gfx == plan.n_ibs || n_comp == plan.n_ibs);
 
    uint64_t user_fence_va = 0;
    const bool fence_va_ok = !plan.has_fence || bo_resolve_fence_va(dev, plan.fence_handle, plan.fence_offset, &user_fence_va);
-   const bool umq_candidate = !use_tl_submit && (n_video == 0) && dev->core->umq.enabled;
+   const bool umq_candidate = !is_sdma_submit && !use_tl_submit && (n_video == 0) && dev->core->umq.enabled;
    const bool use_umq_gfx = umq_candidate && n_gfx > 0 && fence_va_ok &&
                             acd_umq_ensure_queue(&dev->core->umq, RDNA4N_UMQ_TYPE_GFX) == 0;
    const bool use_umq_comp = umq_candidate && n_comp > 0 && (n_gfx > 0 || fence_va_ok) &&
                              acd_umq_ensure_queue(&dev->core->umq, RDNA4N_UMQ_TYPE_COMPUTE) == 0;
 
    uint32_t target_ring_mask = 0;
+   if (n_sdma > 0)
+      target_ring_mask |= 1u << ACD_RING_SDMA;
    if (n_video > 0)
       target_ring_mask |= 1u << ACD_RING_VCN;
    if (n_gfx > 0)
@@ -1002,19 +1070,40 @@ acd_cmd_cs(struct acd_device *dev, union drm_amdgpu_cs *cs)
    if (n_comp > 0)
       target_ring_mask |= 1u << (use_umq_comp ? ACD_RING_UMQ_COMPUTE : ACD_RING_COMPUTE);
 
+   uint64_t gpu_wait_seqs[RDNA4N_SDMA_MAX_WAIT_DEPS] = {0};
+   uint32_t n_gpu_wait_seqs = 0;
+
    /* SYNCOBJ_IN / TIMELINE_WAIT: same-ring dependencies are FIFO-ordered in hardware; cross-ring
     * (or gang) dependencies wait for the producer ring's seqno to retire before kicking the consumer.
-    * When routing through RDNA4N_SEL_SUBMIT_TIMELINE, kernel-backed timeline waits execute on GPU. */
-   for (uint32_t i = 0; i < plan.n_waits && !r; i++) {
-      if (use_tl_submit && plan.waits[i].point > 0 && acd_sync_get_khandle(dev->sync, plan.waits[i].handle))
-         continue;
-      r = acd_sync_cs_wait_ready(dev->sync, target_ring_mask, plan.waits[i].handle, plan.waits[i].point, ACD_CS_DEP_TIMEOUT_NS);
+    * When routing through RDNA4N_SEL_SUBMIT_TIMELINE, kernel-backed timeline waits execute on GPU.
+    * For async SDMA, extract submitted ring-tagged seqnos for GPU-side SDMA_OP_POLL_REGMEM waits. */
+   if (is_sdma_submit) {
+      for (uint32_t i = 0; i < plan.n_waits && !r; i++) {
+         bool needs_cpu = false;
+         r = acd_sync_cs_extract_wait_seqs(dev->sync, target_ring_mask,
+                                           plan.waits[i].handle, plan.waits[i].point,
+                                           gpu_wait_seqs, RDNA4N_SDMA_MAX_WAIT_DEPS,
+                                           &n_gpu_wait_seqs, &needs_cpu);
+         if (!r && needs_cpu)
+            r = acd_sync_cs_wait_ready(dev->sync, target_ring_mask, plan.waits[i].handle, plan.waits[i].point,
+                                       ACD_CS_DEP_TIMEOUT_NS);
+      }
+   } else {
+      for (uint32_t i = 0; i < plan.n_waits && !r; i++) {
+         if (use_tl_submit && plan.waits[i].point > 0 && acd_sync_get_khandle(dev->sync, plan.waits[i].handle))
+            continue;
+         r = acd_sync_cs_wait_ready(dev->sync, target_ring_mask, plan.waits[i].handle, plan.waits[i].point,
+                                    ACD_CS_DEP_TIMEOUT_NS);
+      }
    }
 
    uint64_t seq = 0, aux_seq = 0;
    bool tl_deferred = false;
    if (!r) {
-      if (use_tl_submit) {
+      if (is_sdma_submit) {
+         r = acd_kext_sdma_submit(dev->core->kext, &plan, gpu_wait_seqs, n_gpu_wait_seqs,
+                                  RDNA4N_SDMA_SLOT_ANY, &seq);
+      } else if (use_tl_submit) {
          bool any_accepted = false;
          struct rdna4n_cs_timeline_out tl_out = {0};
          for (uint32_t off = 0; off < plan.n_ibs && !r; off += RDNA4N_MAX_IBS) {
@@ -1124,6 +1213,13 @@ acd_cmd_cs(struct acd_device *dev, union drm_amdgpu_cs *cs)
                                                               __ATOMIC_RELEASE, __ATOMIC_RELAXED))
             ;
       }
+      if (seq != RDNA4N_SEQ_LAST && (seq & RDNA4N_SEQ_RING_SDMA)) {
+         uint64_t current = __atomic_load_n(&dev->core->last_sdma_seq, __ATOMIC_RELAXED);
+         while ((seq & ~RDNA4N_SEQ_RING_SDMA) > (current & ~RDNA4N_SEQ_RING_SDMA) &&
+                !__atomic_compare_exchange_n(&dev->core->last_sdma_seq, &current, seq, false,
+                                             __ATOMIC_RELEASE, __ATOMIC_RELAXED))
+            ;
+      }
    }
    /* If a fallback path (e.g. gang submit) signaled a kernel timeline syncobj, wait for retirement
     * and advance the kernel timeline so cross-process consumers observe the completion. */
@@ -1215,8 +1311,18 @@ acd_cmd_ctx(struct acd_device *dev, union drm_amdgpu_ctx *args)
 static int
 acd_cmd_wait_cs(struct acd_device *dev, union drm_amdgpu_wait_cs *args)
 {
-   /* in.handle: a seqno, 0 = nothing to wait for, ~0 = the newest; ip/ring/ctx are ignored. */
-   const uint64_t seq = args->in.handle, deadline = args->in.timeout;
+   /* in.handle: a seqno, 0 = nothing to wait for, ~0 = the newest; attach ring tag from ip_type if untagged. */
+   uint64_t seq = args->in.handle;
+   const uint64_t deadline = args->in.timeout;
+   if (seq != 0ull && seq != RDNA4N_SEQ_LAST &&
+       !(seq & (ACD_SEQ_RING_UMQ | RDNA4N_SEQ_RING_COMPUTE | RDNA4N_SEQ_RING_VCN | RDNA4N_SEQ_RING_SDMA))) {
+      if (args->in.ip_type == AMDGPU_HW_IP_COMPUTE)
+         seq |= RDNA4N_SEQ_RING_COMPUTE;
+      else if (args->in.ip_type == AMDGPU_HW_IP_DMA)
+         seq |= RDNA4N_SEQ_RING_SDMA;
+      else if (args->in.ip_type == AMDGPU_HW_IP_VCN_ENC || args->in.ip_type == AMDGPU_HW_IP_VCN_DEC)
+         seq |= RDNA4N_SEQ_RING_VCN;
+   }
    bool busy = false;
    int r;
    if (seq != RDNA4N_SEQ_LAST && (seq & ACD_SEQ_RING_UMQ)) {
@@ -1252,6 +1358,14 @@ acd_cmd_gem_wait_idle(struct acd_device *dev, union drm_amdgpu_gem_wait_idle *ar
          r = acd_kext_wait_deadline(dev->core->kext, cseq, deadline, &busy);
       if (r)
          return r;
+   }
+   if (!busy && dev->core->has_async_sdma) {
+      const uint64_t sseq = __atomic_load_n(&dev->core->last_sdma_seq, __ATOMIC_ACQUIRE);
+      if (sseq) {
+         r = acd_kext_wait_deadline(dev->core->kext, sseq, deadline, &busy);
+         if (r)
+            return r;
+      }
    }
    if (!busy) {
       const uint64_t video = __atomic_load_n(&dev->core->last_vcn_seq, __ATOMIC_ACQUIRE);

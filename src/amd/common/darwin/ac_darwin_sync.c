@@ -73,6 +73,8 @@ seq_ring(uint64_t seq)
       return ACD_RING_GFX;
    if (seq & ACD_SEQ_RING_UMQ)
       return (seq & RDNA4N_SEQ_RING_COMPUTE) ? ACD_RING_UMQ_COMPUTE : ACD_RING_UMQ_GFX;
+   if (seq & RDNA4N_SEQ_RING_SDMA)
+      return ACD_RING_SDMA;
    if (seq & RDNA4N_SEQ_RING_VCN)
       return ACD_RING_VCN;
    return (seq & RDNA4N_SEQ_RING_COMPUTE) ? ACD_RING_COMPUTE : ACD_RING_GFX;
@@ -81,7 +83,7 @@ seq_ring(uint64_t seq)
 static inline uint64_t
 seq_raw(uint64_t seq)
 {
-   return seq & ~(RDNA4N_SEQ_RING_COMPUTE | RDNA4N_SEQ_RING_VCN | ACD_SEQ_RING_UMQ);
+   return seq & ~(RDNA4N_SEQ_RING_COMPUTE | RDNA4N_SEQ_RING_VCN | RDNA4N_SEQ_RING_SDMA | ACD_SEQ_RING_UMQ);
 }
 
 static uint32_t
@@ -227,6 +229,10 @@ point_satisfied_on_same_ring(const struct acd_syncobj *o, uint64_t point, uint32
 {
    if (target_ring_mask == 0 || (target_ring_mask & (target_ring_mask - 1)))
       return false;
+   /* Multi-slot SDMA queues execute concurrently out of order across slots,
+    * so SDMA -> SDMA waits must not be elided as single-ring FIFO. */
+   if (target_ring_mask == (1u << ACD_RING_SDMA))
+      return false;
    if (point == 0)
       return pending_mask(o->bin_seq) == target_ring_mask;
    for (uint32_t i = 0; i < o->tl_n; i++) {
@@ -234,6 +240,35 @@ point_satisfied_on_same_ring(const struct acd_syncobj *o, uint64_t point, uint32
          return true;
    }
    return false;
+}
+
+/* Clears one individually completed out-of-order SDMA seqno across active syncobjs without
+ * advancing known_retired[ACD_RING_SDMA] past older in-flight SDMA submissions. Caller holds s->mtx. */
+static void
+mark_sdma_seq_done_locked(struct acd_sync *s, uint64_t done_seq)
+{
+   if (!done_seq)
+      return;
+   for (uint32_t idx = 0; idx < s->count; idx++) {
+      struct acd_syncobj *o = &s->objs[idx];
+      if (!o->in_use)
+         continue;
+      bool touched = false;
+      if (o->bin_seq[ACD_RING_SDMA] == done_seq) {
+         o->bin_seq[ACD_RING_SDMA] = 0;
+         if (!pending_mask(o->bin_seq))
+            o->bin_cpu = true;
+         touched = true;
+      }
+      for (uint32_t j = 0; j < o->tl_n; j++) {
+         if (o->tl[j].seq[ACD_RING_SDMA] == done_seq) {
+            o->tl[j].seq[ACD_RING_SDMA] = 0;
+            touched = true;
+         }
+      }
+      if (touched)
+         fold(s, o);
+   }
 }
 
 /* Single-entry lookup for sync_transfer: copies the exact ring pair of one satisfying entry. */
@@ -265,8 +300,10 @@ transfer_state(struct acd_sync *s, struct acd_syncobj *o, uint64_t point, uint64
 }
 
 static int
-backend_wait(struct acd_sync *s, uint64_t seq, uint64_t rel_ns)
+backend_wait(struct acd_sync *s, uint64_t seq, uint64_t rel_ns, uint64_t *ooo_sdma_done)
 {
+   if (ooo_sdma_done)
+      *ooo_sdma_done = 0;
    bool busy = false;
    uint64_t retired = 0;
    int r = s->be.wait_seq(s->be.ctx, seq, rel_ns, &busy, &retired);
@@ -275,8 +312,14 @@ backend_wait(struct acd_sync *s, uint64_t seq, uint64_t rel_ns)
    if (r)
       return r;
    note_retired(s, retired);
-   if (!busy)
-      note_retired(s, seq);
+   if (!busy) {
+      if (seq_ring(seq) == ACD_RING_SDMA) {
+         if (ooo_sdma_done)
+            *ooo_sdma_done = seq;
+      } else {
+         note_retired(s, seq);
+      }
+   }
    return 0;
 }
 
@@ -436,12 +479,21 @@ wait_generic(struct acd_sync *s, uint32_t *handles, const uint64_t *points, unsi
             }
             pthread_mutex_unlock(&s->mtx);
             if (can_poll_ring) {
+               uint64_t ooo_sdma = 0;
                for (uint32_t ring = 0; ring < ACD_NUM_RINGS; ring++) {
                   if (!pend_min[ring])
                      continue;
-                  int r = backend_wait(s, pend_min[ring], 0);
+                  uint64_t done_sdma = 0;
+                  int r = backend_wait(s, pend_min[ring], 0, &done_sdma);
                   if (r)
                      return SYNC_FAIL(-r);
+                  if (done_sdma)
+                     ooo_sdma = done_sdma;
+               }
+               if (ooo_sdma) {
+                  pthread_mutex_lock(&s->mtx);
+                  mark_sdma_seq_done_locked(s, ooo_sdma);
+                  pthread_mutex_unlock(&s->mtx);
                }
             }
             for (unsigned i = 0; i < poll_n; i++) {
@@ -494,9 +546,15 @@ wait_generic(struct acd_sync *s, uint32_t *handles, const uint64_t *points, unsi
           * When both rings are active, alternate short slices so WAIT_ANY wakes promptly on either ring. */
          const uint64_t wait_seq = next_pending_seq(pend_min, &rr, &slice);
          pthread_mutex_unlock(&s->mtx);
-         int r = backend_wait(s, wait_seq, slice);
+         uint64_t done_sdma = 0;
+         int r = backend_wait(s, wait_seq, slice, &done_sdma);
          if (r)
             return SYNC_FAIL(-r);
+         if (done_sdma) {
+            pthread_mutex_lock(&s->mtx);
+            mark_sdma_seq_done_locked(s, done_sdma);
+            pthread_mutex_unlock(&s->mtx);
+         }
       } else {
          /* Nothing pending: only a CPU signal or a submit's attach can change the state. */
          struct timespec dl;
@@ -670,15 +728,24 @@ sync_query(struct util_sync_provider *p, uint32_t *handles, uint64_t *points, ui
    pthread_mutex_unlock(&s->mtx);
 
    if (s->be.wait_seq) {
+      uint64_t ooo_sdma = 0;
       for (uint32_t ring = 0; ring < ACD_NUM_RINGS; ring++) {
          if (newest[ring]) {
-            int r = backend_wait(s, newest[ring], 0);
+            uint64_t done_sdma = 0;
+            int r = backend_wait(s, newest[ring], 0, &done_sdma);
             if (r) {
                if (khs && khs != kh_stack)
                   free(khs);
                return SYNC_FAIL(-r);
             }
+            if (done_sdma)
+               ooo_sdma = done_sdma;
          }
+      }
+      if (ooo_sdma) {
+         pthread_mutex_lock(&s->mtx);
+         mark_sdma_seq_done_locked(s, ooo_sdma);
+         pthread_mutex_unlock(&s->mtx);
       }
    }
 
@@ -897,7 +964,7 @@ acd_sync_cs_wait_ready(struct util_sync_provider *p, uint32_t target_ring_mask, 
          memcpy(wait_rings, seq, sizeof(wait_rings));
          if (pending_mask(seq) & ~target_ring_mask) {
             for (uint32_t ring = 0; ring < ACD_NUM_RINGS; ring++) {
-               if (target_ring_mask == (1u << ring))
+               if (ring != ACD_RING_SDMA && target_ring_mask == (1u << ring))
                   wait_rings[ring] = 0;
             }
          }
@@ -910,14 +977,20 @@ acd_sync_cs_wait_ready(struct util_sync_provider *p, uint32_t target_ring_mask, 
             }
             final_poll = true;
             pthread_mutex_unlock(&s->mtx);
+            uint64_t ooo_sdma = 0;
             for (uint32_t ring = 0; ring < ACD_NUM_RINGS; ring++) {
                if (!wait_rings[ring])
                   continue;
-               int r = backend_wait(s, wait_rings[ring], 0);
+               uint64_t done_sdma = 0;
+               int r = backend_wait(s, wait_rings[ring], 0, &done_sdma);
                if (r)
                   return r;
+               if (done_sdma)
+                  ooo_sdma = done_sdma;
             }
             pthread_mutex_lock(&s->mtx);
+            if (ooo_sdma)
+               mark_sdma_seq_done_locked(s, ooo_sdma);
             continue;
          }
          uint64_t slice = deadline - now;
@@ -925,10 +998,13 @@ acd_sync_cs_wait_ready(struct util_sync_provider *p, uint32_t target_ring_mask, 
             slice = ACD_SYNC_POLL_NS;
          const uint64_t wait_seq = next_pending_seq(wait_rings, &rr, &slice);
          pthread_mutex_unlock(&s->mtx);
-         int r = backend_wait(s, wait_seq, slice);
+         uint64_t done_sdma = 0;
+         int r = backend_wait(s, wait_seq, slice, &done_sdma);
          if (r)
             return r;
          pthread_mutex_lock(&s->mtx);
+         if (done_sdma)
+            mark_sdma_seq_done_locked(s, done_sdma);
          continue;
       }
       const uint64_t now = now_mono_ns();
@@ -946,6 +1022,107 @@ acd_sync_cs_wait_ready(struct util_sync_provider *p, uint32_t target_ring_mask, 
       dl.tv_nsec = ns % 1000000000ull;
       pthread_cond_timedwait(&s->cond, &s->mtx, &dl);
    }
+}
+
+static bool
+merge_wait_seq(uint64_t *out_seqs, uint32_t max_seqs, uint32_t *count, uint64_t seq)
+{
+   const uint64_t raw = seq_raw(seq);
+   if (raw == 0)
+      return true;
+   const uint32_t ring = seq_ring(seq);
+   for (uint32_t i = 0; i < *count; i++) {
+      if (ring == ACD_RING_SDMA) {
+         /* Multi-slot SDMA seqnos may complete out of order across slots; preserve distinct seqnos. */
+         if (out_seqs[i] == seq)
+            return true;
+      } else if (seq_ring(out_seqs[i]) == ring) {
+         if (raw > seq_raw(out_seqs[i]))
+            out_seqs[i] = seq;
+         return true;
+      }
+   }
+   if (*count >= max_seqs)
+      return false;
+   out_seqs[(*count)++] = seq;
+   return true;
+}
+
+static bool
+seq_fifo_ordered(uint32_t target_ring_mask, uint64_t seq)
+{
+   const uint32_t ring = seq_ring(seq);
+   if (ring == ACD_RING_SDMA)
+      return false;
+   return target_ring_mask == (1u << ring);
+}
+
+int
+acd_sync_cs_extract_wait_seqs(struct util_sync_provider *p, uint32_t target_ring_mask,
+                              uint32_t handle, uint64_t point,
+                              uint64_t *out_seqs, uint32_t max_seqs,
+                              uint32_t *in_out_count, bool *out_needs_cpu_wait)
+{
+   if (!p || !out_seqs || !in_out_count || !out_needs_cpu_wait)
+      return -EINVAL;
+   *out_needs_cpu_wait = false;
+
+   struct acd_sync *s = to_sync(p);
+   pthread_mutex_lock(&s->mtx);
+   struct acd_syncobj *o = lookup(s, handle);
+   if (!o) {
+      pthread_mutex_unlock(&s->mtx);
+      return -ENOENT;
+   }
+   fold(s, o);
+
+   if (o->khandle && point > 0) {
+      if (o->point < point)
+         *out_needs_cpu_wait = true;
+   } else if (point == 0) {
+      if (o->bin_cpu) {
+         /* Already satisfied. */
+      } else if (!pending_mask(o->bin_seq)) {
+         *out_needs_cpu_wait = true;
+      } else if (!point_satisfied_on_same_ring(o, 0, target_ring_mask)) {
+         for (uint32_t r = 0; r < ACD_NUM_RINGS; r++) {
+            const uint64_t sq = o->bin_seq[r];
+            if (!sq || seq_is_retired(s, sq) || seq_fifo_ordered(target_ring_mask, sq))
+               continue;
+            if ((sq & ACD_SEQ_RING_UMQ) || !merge_wait_seq(out_seqs, max_seqs, in_out_count, sq)) {
+               *out_needs_cpu_wait = true;
+               break;
+            }
+         }
+      }
+   } else {
+      if (o->point >= point) {
+         /* Already satisfied. */
+      } else if (!point_satisfied_on_same_ring(o, point, target_ring_mask)) {
+         bool found_candidate = false;
+         for (uint32_t i = 0; i < o->tl_n; i++) {
+            if (o->tl[i].point < point)
+               continue;
+            found_candidate = true;
+            for (uint32_t r = 0; r < ACD_NUM_RINGS; r++) {
+               const uint64_t sq = o->tl[i].seq[r];
+               if (!sq || seq_is_retired(s, sq) || seq_fifo_ordered(target_ring_mask, sq))
+                  continue;
+               if ((sq & ACD_SEQ_RING_UMQ) || !merge_wait_seq(out_seqs, max_seqs, in_out_count, sq)) {
+                  *out_needs_cpu_wait = true;
+                  break;
+               }
+            }
+            if (*out_needs_cpu_wait)
+               break;
+         }
+         if (!found_candidate)
+            *out_needs_cpu_wait = true;
+      }
+   }
+
+   pthread_mutex_unlock(&s->mtx);
+   return 0;
 }
 
 int

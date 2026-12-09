@@ -28,7 +28,8 @@
 #define ACD_RING_VCN         2u
 #define ACD_RING_UMQ_GFX     3u
 #define ACD_RING_UMQ_COMPUTE 4u
-#define ACD_NUM_RINGS        5u
+#define ACD_RING_SDMA        5u
+#define ACD_NUM_RINGS        6u
 
 #ifdef __cplusplus
 extern "C" {
@@ -107,6 +108,12 @@ uint32_t acd_sync_get_khandle(struct util_sync_provider *p, uint32_t handle);
  * is FIFO-ordered in hardware and needs no wait; a point pending on another ring (or before a gang
  * submission spanning both rings) waits for the producer ring's seqno to retire first. */
 int acd_sync_cs_wait_ready(struct util_sync_provider *p, uint32_t target_ring_mask, uint32_t handle, uint64_t point, uint64_t timeout_ns);
+/* CS path (async SDMA): extracts pending ring-tagged seqnos for GPU-side wait emission without CPU blocking.
+ * Sets *out_needs_cpu_wait when the syncobj is not yet submitted, kernel-timeline-backed, UMQ-backed, or exceeds max_seqs. */
+int acd_sync_cs_extract_wait_seqs(struct util_sync_provider *p, uint32_t target_ring_mask,
+                                  uint32_t handle, uint64_t point,
+                                  uint64_t *out_seqs, uint32_t max_seqs,
+                                  uint32_t *in_out_count, bool *out_needs_cpu_wait);
 /* CS path: attaches the returned seqno(s) to (handle, point); point 0 = binary payload.
  * Gang submissions pass both the GFX leader seqno and the compute follower seqno in seq0/seq1. */
 int acd_sync_cs_attach(struct util_sync_provider *p, uint32_t handle, uint64_t point, uint64_t seq);

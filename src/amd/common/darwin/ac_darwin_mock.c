@@ -58,6 +58,8 @@ struct mock {
    bool ctx[RDNA4N_MAX_CTX + 1];
    uint64_t vis_used, hi_used, gtt_used;
    uint64_t emitted, retired_at_submit, last_submit_ns;
+   uint64_t comp_seq, sdma_seq;
+   uint32_t sdma_slots_mask;
    uint64_t lag_ns;
    uint64_t submits;
    /* scanout model (ABI 1.1): a 60 Hz OTG frame counter from a timer, VUPDATE-latched flips */
@@ -424,11 +426,16 @@ do_submit(struct mock *m, const uint8_t *in, size_t insz, uint64_t *seq_out)
    if (h.ctx_id == 0 || h.ctx_id > RDNA4N_MAX_CTX || !m->ctx[h.ctx_id])
       REFUSE(ACD_KR_NOT_FOUND, "if (h.ctx_id == 0 || h.ctx_id > RDNA4N_MAX_CTX || !m->ctx[h.ctx_id])");
 
+   uint32_t first_ip = AMDGPU_HW_IP_GFX;
    for (uint32_t i = 0; i < h.num_ibs; i++) {
       struct rdna4n_cs_ib ib;
       memcpy(&ib, in + sizeof(h) + i * sizeof(ib), sizeof(ib));
-      if (ib._pad || ib.ip_type != AMDGPU_HW_IP_GFX || ib.ip_instance != 0 || ib.ring != 0)
-         REFUSE(ACD_KR_BAD_ARGUMENT, "if (ib._pad || ib.ip_type != AMDGPU_HW_IP_GFX || ib.ip_instance != 0 |");
+      if (i == 0)
+         first_ip = ib.ip_type;
+      if (ib._pad ||
+          (ib.ip_type != AMDGPU_HW_IP_GFX && ib.ip_type != AMDGPU_HW_IP_COMPUTE) ||
+          ib.ip_type != first_ip || ib.ip_instance != 0 || ib.ring != 0)
+         REFUSE(ACD_KR_BAD_ARGUMENT, "invalid ib ip_type/instance/ring");
       if (ib.ib_bytes == 0 || (ib.ib_bytes & 3) || ib.ib_bytes > 0xFFFFFu * 4)
          REFUSE(ACD_KR_BAD_ARGUMENT, "if (ib.ib_bytes == 0 || (ib.ib_bytes & 3) || ib.ib_bytes > 0xFFFFFu * ");
       if (!acd_canon_bits_ok(ib.va_start) || (ib.va_start & 3))
@@ -454,12 +461,17 @@ do_submit(struct mock *m, const uint8_t *in, size_t insz, uint64_t *seq_out)
       REFUSE(ACD_KR_BAD_ARGUMENT, "} else if (h.fence_handle || h.fence_offset) {");
    }
 
-   const uint64_t retired_before = retired_locked(m);
-   const uint64_t seq = ++m->emitted;
+   uint64_t seq;
+   if (first_ip == AMDGPU_HW_IP_COMPUTE) {
+      seq = (++m->comp_seq) | RDNA4N_SEQ_RING_COMPUTE;
+   } else {
+      const uint64_t retired_before = retired_locked(m);
+      seq = ++m->emitted;
+      m->retired_at_submit = retired_before;
+      m->last_submit_ns = mnow();
+   }
    if (fb)
       memcpy(fb->mem + h.fence_offset, &seq, sizeof(seq));
-   m->retired_at_submit = retired_before;
-   m->last_submit_ns = mnow();
    m->submits++;
    *seq_out = seq;
    return ACD_KR_SUCCESS;
@@ -469,6 +481,21 @@ static int
 do_wait_seq(struct mock *m, uint64_t target, uint64_t timeout_ns, uint64_t *sout)
 {
    pthread_mutex_lock(&m->lock);
+   if (target != RDNA4N_SEQ_LAST && (target & (RDNA4N_SEQ_RING_SDMA | RDNA4N_SEQ_RING_COMPUTE))) {
+      const bool is_sdma = (target & RDNA4N_SEQ_RING_SDMA) != 0;
+      const uint64_t tag = is_sdma ? RDNA4N_SEQ_RING_SDMA : RDNA4N_SEQ_RING_COMPUTE;
+      const uint64_t raw = target & ~tag;
+      const uint64_t cur = is_sdma ? m->sdma_seq : m->comp_seq;
+      if (raw > cur) {
+         pthread_mutex_unlock(&m->lock);
+         return ACD_KR_BAD_ARGUMENT;
+      }
+      sout[0] = 0ull;
+      sout[1] = cur ? (cur | tag) : 0ull;
+      sout[2] = cur ? (cur | tag) : 0ull;
+      pthread_mutex_unlock(&m->lock);
+      return ACD_KR_SUCCESS;
+   }
    const uint64_t emitted = m->emitted;
    if (target == RDNA4N_SEQ_LAST)
       target = emitted;
@@ -740,9 +767,15 @@ mock_call(void *ctx, uint32_t sel, const uint64_t *sin, uint32_t nsin, const voi
       const bool has_ts = !(no_ts && no_ts[0] == '1');
       const char *mock_umq = getenv("RADV_DARWIN_MOCK_UMQ");
       const bool has_umq = mock_umq && mock_umq[0] == '1';
+      const char *mock_sdma = getenv("RADV_DARWIN_MOCK_ASYNC_SDMA");
+      const bool has_sdma = mock_sdma && mock_sdma[0] == '1';
+      const char *mock_comp = getenv("RADV_DARWIN_MOCK_ASYNC_COMPUTE");
+      const bool has_comp = mock_comp && mock_comp[0] == '1';
       inf.flags = RDNA4N_INFO_S1B_POSITIVE | RDNA4N_INFO_NATIVE_BOOT | RDNA4N_CAP_VM_PRT |
                   (has_ts ? RDNA4N_CAP_TIMESTAMP : 0u) |
-                  (has_umq ? RDNA4N_CAP_MES_UMQ : 0u);
+                  (has_umq ? RDNA4N_CAP_MES_UMQ : 0u) |
+                  (has_sdma ? RDNA4N_CAP_ASYNC_SDMA : 0u) |
+                  (has_comp ? RDNA4N_CAP_ASYNC_COMPUTE : 0u);
       inf.vmid = 8;
       inf.gb_addr_config = ACD_GB_ADDR_CONFIG_GFX1201;
       const char *gc = getenv("RADV_DARWIN_MOCK_GC");
@@ -875,6 +908,144 @@ mock_call(void *ctx, uint32_t sel, const uint64_t *sin, uint32_t nsin, const voi
       if (!kr)
          *nsout = 2;
       break;
+   case ACD_SEL_SDMA_QUERY: {
+      const char *mock_sdma = getenv("RADV_DARWIN_MOCK_ASYNC_SDMA");
+      if (!(mock_sdma && mock_sdma[0] == '1')) {
+         kr = ACD_KR_UNSUPPORTED;
+         break;
+      }
+      NEED(shape(0, 0, 0, sizeof(struct rdna4n_sdma_query_out)));
+      const char *gc = getenv("RADV_DARWIN_MOCK_GC");
+      const bool is_navi44 = gc && !strcmp(gc, "gfx1200");
+      struct rdna4n_sdma_query_out q;
+      memset(&q, 0, sizeof(q));
+      q.abi_version = RDNA4N_ABI_VERSION;
+      q.flags = RDNA4N_SDMA_RING_F_DIRECT_USER | RDNA4N_SDMA_RING_F_KERNEL_ASYNC;
+      q.sdma_instances = is_navi44 ? 1u : 2u;
+      q.num_queues = is_navi44 ? 2u : 4u;
+      q.ring_min_bytes = 16384u;
+      q.ring_max_bytes = 262144u;
+      q.max_wait_deps = RDNA4N_SDMA_MAX_WAIT_DEPS;
+      q.sdma_ip_version = is_navi44 ? 0x070000u : 0x070001u;
+      memcpy(stout, &q, sizeof(q));
+      *stoutsz = sizeof(q);
+      break;
+   }
+   case ACD_SEL_SDMA_RING_ALLOC: {
+      const char *mock_sdma = getenv("RADV_DARWIN_MOCK_ASYNC_SDMA");
+      if (!(mock_sdma && mock_sdma[0] == '1')) {
+         kr = ACD_KR_UNSUPPORTED;
+         break;
+      }
+      NEED(shape(0, 0, sizeof(struct rdna4n_sdma_ring_alloc_in), sizeof(struct rdna4n_sdma_ring_alloc_out)));
+      const struct rdna4n_sdma_ring_alloc_in *in = (const struct rdna4n_sdma_ring_alloc_in *)stin;
+      const uint32_t mode = in->flags & (RDNA4N_SDMA_RING_F_DIRECT_USER | RDNA4N_SDMA_RING_F_KERNEL_ASYNC);
+      if (in->flags != mode || mode == 0u ||
+          mode == (RDNA4N_SDMA_RING_F_DIRECT_USER | RDNA4N_SDMA_RING_F_KERNEL_ASYNC)) {
+         kr = ACD_KR_BAD_ARGUMENT;
+         break;
+      }
+      if (mode == RDNA4N_SDMA_RING_F_DIRECT_USER &&
+          (in->ring_gpu_va == 0ull || (in->ring_gpu_va & 0xFFull) != 0ull ||
+           in->wb_gpu_va == 0ull || (in->wb_gpu_va & 0xFFFull) != 0ull)) {
+         kr = ACD_KR_BAD_ARGUMENT;
+         break;
+      }
+      if (mode == RDNA4N_SDMA_RING_F_KERNEL_ASYNC &&
+          (in->ring_gpu_va != 0ull || in->wb_gpu_va != 0ull)) {
+         kr = ACD_KR_BAD_ARGUMENT;
+         break;
+      }
+      const char *gc = getenv("RADV_DARWIN_MOCK_GC");
+      const uint32_t max_q = (gc && !strcmp(gc, "gfx1200")) ? 2u : 4u;
+      uint32_t slot = RDNA4N_SDMA_SLOT_ANY;
+      if (in->preferred_slot != RDNA4N_SDMA_SLOT_ANY) {
+         if (in->preferred_slot >= max_q) {
+            kr = ACD_KR_UNSUPPORTED;
+            break;
+         }
+         if (m->sdma_slots_mask & (1u << in->preferred_slot)) {
+            kr = ACD_KR_BUSY;
+            break;
+         }
+         slot = in->preferred_slot;
+      } else {
+         for (uint32_t i = 0; i < max_q; i++) {
+            if (!(m->sdma_slots_mask & (1u << i))) {
+               slot = i;
+               break;
+            }
+         }
+      }
+      if (slot == RDNA4N_SDMA_SLOT_ANY) {
+         kr = ACD_KR_NO_RESOURCES;
+         break;
+      }
+      m->sdma_slots_mask |= (1u << slot);
+      static const uint32_t db_dwords[4] = {0x202u, 0x204u, 0x216u, 0x218u};
+      struct rdna4n_sdma_ring_alloc_out out;
+      memset(&out, 0, sizeof(out));
+      out.slot_index = slot;
+      out.sdma_instance = slot / 2u;
+      out.sdma_queue = (slot % 2u) + 1u;
+      out.vmid = 8u;
+      out.ring_size_bytes = in->ring_size_bytes;
+      out.doorbell_dword_index = db_dwords[slot];
+      out.doorbell_bar2_page_offset = ((uint64_t)db_dwords[slot] * 4ull) & ~0xFFFull;
+      out.doorbell_page_in_offset = (uint32_t)(((uint64_t)db_dwords[slot] * 4ull) & 0xFFFull);
+      out.flags = in->flags;
+      out.ring_gpu_va = in->ring_gpu_va ? in->ring_gpu_va : (0x100000ull + (uint64_t)slot * 0x40000ull);
+      out.wb_rptr_offset = 0x000u;
+      out.wb_wptr_offset = 0x040u;
+      out.wb_fence_offset = 0x080u;
+      out.wb_timestamp_offset = 0x0C0u;
+      memcpy(stout, &out, sizeof(out));
+      *stoutsz = sizeof(out);
+      break;
+   }
+   case ACD_SEL_SDMA_RING_FREE: {
+      const char *mock_sdma = getenv("RADV_DARWIN_MOCK_ASYNC_SDMA");
+      if (!(mock_sdma && mock_sdma[0] == '1')) {
+         kr = ACD_KR_UNSUPPORTED;
+         break;
+      }
+      NEED(shape(1, 0, 0, 0));
+      const uint32_t slot = (uint32_t)sin[0];
+      if (slot >= 4u || !(m->sdma_slots_mask & (1u << slot))) {
+         kr = ACD_KR_NOT_FOUND;
+         break;
+      }
+      m->sdma_slots_mask &= ~(1u << slot);
+      break;
+   }
+   case ACD_SEL_SDMA_SUBMIT: {
+      const char *mock_sdma = getenv("RADV_DARWIN_MOCK_ASYNC_SDMA");
+      if (!(mock_sdma && mock_sdma[0] == '1')) {
+         kr = ACD_KR_UNSUPPORTED;
+         break;
+      }
+      if (!stin || stinsz < sizeof(struct rdna4n_sdma_submit_in) + sizeof(struct rdna4n_cs_ib) ||
+          !stout || !stoutsz || *stoutsz < sizeof(struct rdna4n_sdma_submit_out)) {
+         kr = ACD_KR_BAD_ARGUMENT;
+         break;
+      }
+      const struct rdna4n_sdma_submit_in *hdr = (const struct rdna4n_sdma_submit_in *)stin;
+      if (hdr->num_ibs == 0 || hdr->num_ibs > RDNA4N_MAX_IBS ||
+          hdr->num_waits > RDNA4N_SDMA_MAX_WAIT_DEPS ||
+          stinsz != sizeof(*hdr) + hdr->num_ibs * sizeof(struct rdna4n_cs_ib)) {
+         kr = ACD_KR_BAD_ARGUMENT;
+         break;
+      }
+      struct rdna4n_sdma_submit_out out;
+      memset(&out, 0, sizeof(out));
+      out.seqno = (++m->sdma_seq) | RDNA4N_SEQ_RING_SDMA;
+      out.wptr_bytes = m->sdma_seq * 64ull;
+      out.slot_index = (hdr->slot_index == RDNA4N_SDMA_SLOT_ANY) ? 0u : hdr->slot_index;
+      out.flags = (hdr->num_waits > 0) ? RDNA4N_SDMA_SUBMIT_OUT_GPU_WAIT : 0u;
+      memcpy(stout, &out, sizeof(out));
+      *stoutsz = sizeof(out);
+      break;
+   }
    case ACD_SEL_UMQ_CREATE: {
       NEED(shape(0, 0, sizeof(struct rdna4n_umq_create_in), sizeof(struct rdna4n_umq_create_out)));
       const char *fail_umq = getenv("RADV_DARWIN_MOCK_UMQ_FAIL");
