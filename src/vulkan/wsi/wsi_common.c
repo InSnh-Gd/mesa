@@ -115,6 +115,8 @@ wsi_device_init(struct wsi_device *wsi,
    };
    GetPhysicalDeviceProperties2(pdevice, &pdp2);
 
+   wsi->vendor_id = pdp2.properties.vendorID;
+   wsi->device_id = pdp2.properties.deviceID;
    wsi->maxImageDimension2D = pdp2.properties.limits.maxImageDimension2D;
    assert(pdp2.properties.limits.optimalBufferCopyRowPitchAlignment <= UINT32_MAX);
    wsi->optimalBufferCopyRowPitchAlignment =
@@ -2716,6 +2718,19 @@ wsi_common_queue_present(const struct wsi_device *wsi,
           present_fence_info->pFences[i] != VK_NULL_HANDLE) {
          wsi_image_signal_info_add_fence(&image_signal_infos[i],
                                          present_fence_info->pFences[i]);
+      }
+   }
+
+   /* Allow backends with per-present dynamic blit targets (e.g. Metal direct
+    * IOSurface WSI) to acquire a drawable and record the single DMA copy
+    * command buffer before submission. */
+   for (uint32_t i = 0; i < pPresentInfo->swapchainCount; i++) {
+      if (results[i] != VK_SUCCESS)
+         continue;
+      VK_FROM_HANDLE(wsi_swapchain, swapchain, pPresentInfo->pSwapchains[i]);
+      if (swapchain->prepare_present_blit) {
+         results[i] = swapchain->prepare_present_blit(
+            swapchain, queue->queue_family_index, pPresentInfo->pImageIndices[i]);
       }
    }
 

@@ -307,6 +307,9 @@ struct wsi_swapchain {
    VkResult (*acquire_next_image)(struct wsi_swapchain *swap_chain,
                                   const VkAcquireNextImageInfoKHR *info,
                                   uint32_t *image_index);
+   VkResult (*prepare_present_blit)(struct wsi_swapchain *swap_chain,
+                                    uint32_t queue_family_index,
+                                    uint32_t image_index);
    VkResult (*queue_present)(struct wsi_swapchain *swap_chain,
                              uint32_t image_index,
                              uint64_t present_id,

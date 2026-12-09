@@ -19,6 +19,18 @@
 #include "tools/radv_debug.h"
 #include "wsi_common.h"
 
+#ifdef HAVE_AMDGPU_DARWIN
+#include <stdlib.h>
+#include <string.h>
+
+static bool
+radv_darwin_wsi_use_sdma(void)
+{
+   const char *env = getenv("GARNET_WSI_USE_SDMA");
+   return env && strcmp(env, "1") == 0;
+}
+#endif
+
 static VKAPI_ATTR PFN_vkVoidFunction VKAPI_CALL
 radv_wsi_proc_addr(VkPhysicalDevice physicalDevice, const char *pName)
 {
@@ -49,6 +61,13 @@ radv_wsi_get_prime_blit_queue(VkDevice _device)
       simple_mtx_unlock(&device->blit_queue_mtx);
       return &device->private_sdma_queue->vk;
    }
+
+#ifdef HAVE_AMDGPU_DARWIN
+   if (!radv_darwin_wsi_use_sdma()) {
+      simple_mtx_unlock(&device->blit_queue_mtx);
+      return NULL;
+   }
+#endif
 
    if (pdev->info.gfx_level >= GFX9 && pdev->info.ip[AMD_IP_SDMA].num_queues > 0 &&
        !RADV_DEBUG(instance, NO_DMA_BLIT)) {
@@ -107,6 +126,10 @@ radv_init_wsi(struct radv_physical_device *pdev)
    pdev->wsi_device.supports_modifiers = true;
    pdev->wsi_device.set_memory_ownership = radv_wsi_set_memory_ownership;
    pdev->wsi_device.get_blit_queue = radv_wsi_get_prime_blit_queue;
+
+#ifdef HAVE_AMDGPU_DARWIN
+   pdev->wsi_device.metal.enable_iosurface_present = true;
+#endif
 
    for (uint32_t i = 0; i < ARRAY_SIZE(pdev->wsi_device.supports_protected); i++) {
       pdev->wsi_device.supports_protected[i] = radv_tmz_enabled(pdev);
