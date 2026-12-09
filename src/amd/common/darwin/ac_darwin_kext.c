@@ -89,6 +89,13 @@ _Static_assert(ACD_SEL_BO_CREATE_APP == RDNA4N_SEL_BOCREATE_APP &&
                "ABI 1.14 WebKit-silent APP alias selector numbers");
 _Static_assert(ACD_SEL_QUERY_TIMESTAMP == RDNA4N_SEL_QUERY_TIMESTAMP && RDNA4N_CAP_TIMESTAMP == (1u << 14),
                "ABI 1.16 timestamp selector and capability bit");
+_Static_assert(ACD_SEL_SDMA_RING_ALLOC == RDNA4N_SEL_SDMA_RING_ALLOC &&
+               ACD_SEL_SDMA_RING_FREE == RDNA4N_SEL_SDMA_RING_FREE &&
+               ACD_SEL_SDMA_SUBMIT == RDNA4N_SEL_SDMA_SUBMIT &&
+               ACD_SEL_SDMA_QUERY == RDNA4N_SEL_SDMA_QUERY &&
+               RDNA4N_CAP_ASYNC_SDMA == (1u << 15) &&
+               RDNA4N_SEQ_RING_SDMA == (1ull << 60),
+               "ABI 1.17 async SDMA selector and capability constants");
 _Static_assert(RDNA4N_INFO_READY == (1u << 8) && RDNA4N_INFO_DISPLAY_ACTIVE == (1u << 9) &&
                RDNA4N_INFO_KILL_SWITCH == (1u << 10), "ABI 1.14 info flags");
 _Static_assert(RDNA4N_HW_IP_COMPUTE == AMDGPU_HW_IP_COMPUTE, "compute ip_type");
@@ -105,6 +112,12 @@ _Static_assert(RDNA4N_GEM_DOMAIN_GTT == AMDGPU_GEM_DOMAIN_GTT && RDNA4N_GEM_DOMA
                RDNA4N_GEM_ENCRYPTED == AMDGPU_GEM_CREATE_ENCRYPTED &&
                RDNA4N_GEM_PREEMPTIBLE == AMDGPU_GEM_CREATE_PREEMPTIBLE, "gem values");
 
+#define ACD_KEXT_RING_GFX     0u
+#define ACD_KEXT_RING_COMPUTE 1u
+#define ACD_KEXT_RING_VCN     2u
+#define ACD_KEXT_RING_SDMA    3u
+#define ACD_KEXT_NUM_RINGS    4u
+
 struct acd_kext {
    struct acd_kext_ops ops;
    void *ctx;
@@ -116,7 +129,53 @@ struct acd_kext {
    atomic_int buffer_support;
    atomic_int vm_prt_support;
    atomic_int timestamp_support;
+   _Atomic uint64_t retired_seqno[ACD_KEXT_NUM_RINGS];
 };
+
+static inline uint32_t
+acd_kext_seq_to_ring(uint64_t seq)
+{
+   if (seq == RDNA4N_SEQ_LAST)
+      return ACD_KEXT_RING_GFX;
+   if (seq & RDNA4N_SEQ_RING_SDMA)
+      return ACD_KEXT_RING_SDMA;
+   if (seq & RDNA4N_SEQ_RING_VCN)
+      return ACD_KEXT_RING_VCN;
+   if (seq & RDNA4N_SEQ_RING_COMPUTE)
+      return ACD_KEXT_RING_COMPUTE;
+   return ACD_KEXT_RING_GFX;
+}
+
+static inline uint64_t
+acd_kext_ring_seq_tag(uint32_t ring)
+{
+   if (ring == ACD_KEXT_RING_SDMA)
+      return RDNA4N_SEQ_RING_SDMA;
+   if (ring == ACD_KEXT_RING_VCN)
+      return RDNA4N_SEQ_RING_VCN;
+   if (ring == ACD_KEXT_RING_COMPUTE)
+      return RDNA4N_SEQ_RING_COMPUTE;
+   return 0ull;
+}
+
+static inline uint64_t
+acd_kext_seq_raw(uint64_t seq)
+{
+   return seq & ~(RDNA4N_SEQ_RING_COMPUTE | RDNA4N_SEQ_RING_VCN | RDNA4N_SEQ_RING_SDMA);
+}
+
+static void
+acd_kext_observe_retired(struct acd_kext *k, uint32_t ring, uint64_t raw_val)
+{
+   if (!k || ring >= ACD_KEXT_NUM_RINGS || raw_val == 0)
+      return;
+   uint64_t cur = atomic_load_explicit(&k->retired_seqno[ring], memory_order_relaxed);
+   while (raw_val > cur) {
+      if (atomic_compare_exchange_weak_explicit(&k->retired_seqno[ring], &cur, raw_val,
+                                                memory_order_release, memory_order_relaxed))
+         break;
+   }
+}
 
 /* G6: the service class of the RDNA4N open. A pointer to one of the two string literals below (never to the caller's buffer). */
 static const char *volatile acd_service_class = ACD_SERVICE_BRINGUP;
@@ -160,6 +219,8 @@ acd_kext_create(const struct acd_kext_ops *ops, void *ctx)
    atomic_init(&k->buffer_support, 0);
    atomic_init(&k->vm_prt_support, 0);
    atomic_init(&k->timestamp_support, 0);
+   for (uint32_t i = 0; i < ACD_KEXT_NUM_RINGS; i++)
+      atomic_init(&k->retired_seqno[i], 0ull);
    return k;
 }
 
@@ -236,12 +297,14 @@ acd_kr_to_errno(uint32_t sel, int kr_signed)
    case ACD_KR_UNSUPPORTED:
       return sel == RDNA4N_SEL_BUFFER_COPY || sel == RDNA4N_SEL_BUFFER_COPY_APP || sel == RDNA4N_SEL_BUFFER_FILL ? -ENOSYS :
              sel == ACD_SEL_QUERY_TIMESTAMP || sel == ACD_SEL_UMQ_CREATE || sel == ACD_SEL_UMQ_DESTROY ||
+                (sel >= ACD_SEL_SDMA_RING_ALLOC && sel <= ACD_SEL_SDMA_QUERY) ||
                 (sel >= ACD_SEL_TIMELINE_CREATE && sel <= ACD_SEL_SUBMIT_TIMELINE) ||
                 sel == ACD_SEL_IOACCEL_RES_IMPORT || sel == ACD_SEL_IOACCEL_RES_SYNC_STATE ? -ENOTSUP :
              sel == ACD_SEL_HELLO ? -ENODEV : -EINVAL;
    case ACD_KR_NO_MEMORY:
-   case ACD_KR_NO_RESOURCES:
       return -ENOMEM;
+   case ACD_KR_NO_RESOURCES:
+      return sel == ACD_SEL_SDMA_RING_ALLOC ? -ENOSPC : -ENOMEM;
    case ACD_KR_NOT_READY:
       return -ENODEV;
    case ACD_KR_EXCLUSIVE_ACCESS:
@@ -1313,6 +1376,136 @@ submit_ib_slice(struct acd_kext *k, uint32_t ctx_id, const struct rdna4n_cs_ib *
 }
 
 int
+acd_kext_sdma_query(struct acd_kext *k, struct rdna4n_sdma_query_out *out)
+{
+   if (!k || !out)
+      return -EINVAL;
+   struct rdna4n_sdma_query_out tmp;
+   memset(&tmp, 0, sizeof(tmp));
+   size_t stoutsz = sizeof(tmp);
+   int r = kcall(k, ACD_SEL_SDMA_QUERY, NULL, 0, NULL, 0, NULL, NULL, &tmp, &stoutsz);
+   if (r)
+      return r;
+   if (stoutsz != sizeof(tmp))
+      return -EIO;
+   *out = tmp;
+   return 0;
+}
+
+int
+acd_kext_sdma_ring_alloc(struct acd_kext *k, const struct rdna4n_sdma_ring_alloc_in *in,
+                         struct rdna4n_sdma_ring_alloc_out *out)
+{
+   if (!k || !in || !out)
+      return -EINVAL;
+   struct rdna4n_sdma_ring_alloc_out tmp;
+   memset(&tmp, 0, sizeof(tmp));
+   size_t stoutsz = sizeof(tmp);
+   int r = kcall(k, ACD_SEL_SDMA_RING_ALLOC, NULL, 0, in, sizeof(*in), NULL, NULL, &tmp, &stoutsz);
+   if (r)
+      return r;
+   if (stoutsz != sizeof(tmp))
+      return -EIO;
+   *out = tmp;
+   return 0;
+}
+
+int
+acd_kext_sdma_ring_free(struct acd_kext *k, uint32_t slot_index)
+{
+   if (!k)
+      return -EINVAL;
+   const uint64_t sin[1] = {slot_index};
+   return kcall(k, ACD_SEL_SDMA_RING_FREE, sin, 1u, NULL, 0, NULL, NULL, NULL, NULL);
+}
+
+int
+acd_kext_sdma_submit(struct acd_kext *k, const struct acd_cs_plan *plan,
+                     const uint64_t *wait_seqnos, uint32_t num_waits,
+                     uint32_t slot_index, uint64_t *last_seqno)
+{
+   if (!k || !plan || !plan->ibs || plan->n_ibs == 0)
+      return -EINVAL;
+   if (num_waits > RDNA4N_SDMA_MAX_WAIT_DEPS || (num_waits > 0 && !wait_seqnos))
+      return -EINVAL;
+   if (atomic_load(&k->submit_lost))
+      return -ECANCELED;
+
+   for (uint32_t i = 0; i < plan->n_ibs; i++) {
+      if (plan->ibs[i].ib_bytes == 0 || (plan->ibs[i].ib_bytes & 3u) != 0)
+         return -EINVAL;
+   }
+
+   struct {
+      struct rdna4n_sdma_submit_in hdr;
+      struct rdna4n_cs_ib ibs[RDNA4N_MAX_IBS];
+   } pkt;
+
+   bool any_accepted = false;
+   uint64_t last_seq = 0;
+   uint32_t pos = 0;
+   while (pos < plan->n_ibs) {
+      const uint32_t chunk = (plan->n_ibs - pos > RDNA4N_MAX_IBS) ? RDNA4N_MAX_IBS : (plan->n_ibs - pos);
+      const bool is_first = (pos == 0);
+      const bool is_last = (pos + chunk == plan->n_ibs);
+
+      memset(&pkt.hdr, 0, sizeof(pkt.hdr));
+      pkt.hdr.abi = RDNA4N_ABI_VERSION;
+      pkt.hdr.ctx_id = plan->ctx_id;
+      pkt.hdr.slot_index = slot_index;
+      pkt.hdr.num_ibs = chunk;
+      pkt.hdr.flags = RDNA4N_SDMA_SUBMIT_F_GCR_SYNC;
+      if (is_first && num_waits > 0) {
+         pkt.hdr.num_waits = num_waits;
+         memcpy(pkt.hdr.wait_seqnos, wait_seqnos, num_waits * sizeof(uint64_t));
+      }
+      if (is_last && plan->has_fence) {
+         pkt.hdr.flags |= RDNA4N_SDMA_SUBMIT_F_HAS_FENCE;
+         pkt.hdr.fence_handle = plan->fence_handle;
+         pkt.hdr.fence_offset = plan->fence_offset;
+      }
+
+      for (uint32_t i = 0; i < chunk; i++) {
+         pkt.ibs[i] = plan->ibs[pos + i];
+         pkt.ibs[i].ip_type = RDNA4N_HW_IP_SDMA;
+      }
+
+      const size_t stinsz = sizeof(struct rdna4n_sdma_submit_in) + chunk * sizeof(struct rdna4n_cs_ib);
+      struct rdna4n_sdma_submit_out out;
+      memset(&out, 0, sizeof(out));
+      size_t stoutsz = sizeof(out);
+
+      acd_sfence();
+      int r = kcall(k, ACD_SEL_SDMA_SUBMIT, NULL, 0, &pkt, stinsz, NULL, NULL, &out, &stoutsz);
+      if (r) {
+         if (any_accepted) {
+            if (last_seqno)
+               *last_seqno = last_seq;
+            acd_kext_abort_submissions(k);
+            return -ECANCELED;
+         }
+         return r;
+      }
+      if (stoutsz != sizeof(out) || out.seqno == 0 || (out.seqno & RDNA4N_SEQ_RING_SDMA) == 0) {
+         any_accepted = true;
+         if (last_seqno)
+            *last_seqno = last_seq;
+         acd_kext_abort_submissions(k);
+         return -ECANCELED;
+      }
+
+      any_accepted = true;
+      last_seq = out.seqno;
+      slot_index = out.slot_index;
+      pos += chunk;
+   }
+
+   if (last_seqno)
+      *last_seqno = last_seq;
+   return 0;
+}
+
+int
 acd_kext_submit_ex(struct acd_kext *k, const struct acd_cs_plan *plan, uint64_t *last_seqno,
                    uint64_t *aux_seqno)
 {
@@ -1325,7 +1518,7 @@ acd_kext_submit_ex(struct acd_kext *k, const struct acd_cs_plan *plan, uint64_t 
    if (plan->n_ibs == 0)
       return -EINVAL;
 
-   uint32_t n_comp = 0, n_gfx = 0, n_video = 0;
+   uint32_t n_comp = 0, n_gfx = 0, n_video = 0, n_sdma = 0;
    for (uint32_t i = 0; i < plan->n_ibs; i++) {
       if (plan->ibs[i].ip_type == AMDGPU_HW_IP_COMPUTE)
          n_comp++;
@@ -1333,9 +1526,15 @@ acd_kext_submit_ex(struct acd_kext *k, const struct acd_cs_plan *plan, uint64_t 
          n_gfx++;
       else if (plan->ibs[i].ip_type == AMDGPU_HW_IP_VCN_ENC)
          n_video++;
+      else if (plan->ibs[i].ip_type == AMDGPU_HW_IP_DMA || plan->ibs[i].ip_type == RDNA4N_HW_IP_SDMA)
+         n_sdma++;
       else
          return -EOPNOTSUPP;
    }
+   if (n_sdma && n_sdma != plan->n_ibs)
+      return -EINVAL;
+   if (n_sdma)
+      return acd_kext_sdma_submit(k, plan, NULL, 0u, RDNA4N_SDMA_SLOT_ANY, last_seqno);
    if (n_video && (n_video != plan->n_ibs || plan->has_fence || !acd_kext_abi_at_least(k, 1u, 15u)))
       return -EOPNOTSUPP;
    bool any_accepted = false;
@@ -1451,6 +1650,20 @@ acd_kext_buffer_wait(struct acd_kext *k, uint64_t seq, uint64_t timeout_ns, bool
 int
 acd_kext_wait_seq(struct acd_kext *k, uint64_t seq, uint64_t rel_ns, bool *busy, struct acd_wait_status *st)
 {
+   const uint32_t ring = acd_kext_seq_to_ring(seq);
+   if (seq != RDNA4N_SEQ_LAST) {
+      const uint64_t raw = acd_kext_seq_raw(seq);
+      const uint64_t cached = atomic_load_explicit(&k->retired_seqno[ring], memory_order_acquire);
+      if (raw != 0 && raw <= cached) {
+         *busy = false;
+         if (st) {
+            const uint64_t tag = acd_kext_ring_seq_tag(ring);
+            st->retired = tag | cached;
+            st->emitted = tag | cached;
+         }
+         return 0;
+      }
+   }
    if (rel_ns > RDNA4N_WAIT_CAP_NS)
       rel_ns = RDNA4N_WAIT_CAP_NS;
    const uint64_t sin[3] = {seq, rel_ns, 0};
@@ -1461,6 +1674,7 @@ acd_kext_wait_seq(struct acd_kext *k, uint64_t seq, uint64_t rel_ns, bool *busy,
       return r;
    if (nout != 3)
       return -EIO;
+   acd_kext_observe_retired(k, ring, acd_kext_seq_raw(sout[1]));
    *busy = sout[0] != 0;
    if (st) {
       st->retired = sout[1];

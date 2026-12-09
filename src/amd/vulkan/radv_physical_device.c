@@ -146,7 +146,19 @@ radv_transfer_queue_enabled(const struct radv_physical_device *pdev)
 
    /* Check if the GPU has SDMA support and transfer queues are allowed. The queue
     * is exposed when the experimental flag is set or when a per-application drirc
-    * profile opts in (radv_enable_transfer_queue). */
+    * profile opts in (radv_enable_transfer_queue). On Darwin, expose the transfer
+    * queue automatically when the kernel advertises RDNA4N_CAP_ASYNC_SDMA rings,
+    * unless disabled via GARNET_NO_ASYNC_SDMA=1. */
+#ifdef HAVE_AMDGPU_DARWIN
+   if (pdev->drm_device_type == RADV_DRM_DEVICE_AMDGPU_DARWIN) {
+      if (pdev->info.sdma_ip_version == SDMA_UNKNOWN || !pdev->info.ip[AMD_IP_SDMA].num_queues)
+         return false;
+      const char *no_sdma = getenv("GARNET_NO_ASYNC_SDMA");
+      if (no_sdma && no_sdma[0] && strcmp(no_sdma, "0") != 0)
+         return false;
+      return !(instance->queue_disable_flags & RADV_QUEUE_DISABLE_TRANSFER);
+   }
+#endif
    if (pdev->info.sdma_ip_version == SDMA_UNKNOWN || !pdev->info.ip[AMD_IP_SDMA].num_queues ||
        (!(instance->experimental_flags & RADV_EXPERIMENTAL_TRANSFER_QUEUE) &&
         !pdev->drirc.performance.enable_transfer_queue))

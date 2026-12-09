@@ -55,13 +55,13 @@ enum acd_sel {
    /* ABI 1.16: 64-bit hardware GPU timestamp counter (100 MHz SMUIO Golden TSC) */
    ACD_SEL_QUERY_TIMESTAMP = 32,
    ACD_SEL_BUFFER_COPY_APP = 39,
-   /* ABI 1.17+: async SDMA transfer rings and IOSurface shadows */
+   /* ABI 1.17+: async SDMA transfer rings (selectors 40..43) and retired shadow slots (44..45) */
    ACD_SEL_SDMA_RING_ALLOC = 40,
    ACD_SEL_SDMA_RING_FREE = 41,
    ACD_SEL_SDMA_SUBMIT = 42,
    ACD_SEL_SDMA_QUERY = 43,
-   ACD_SEL_IOSURF_SHADOW_BIND = 44,
-   ACD_SEL_IOSURF_SHADOW_SEED = 45,
+   ACD_SEL_IOSURF_SHADOW_BIND = 44, /* Retired/reserved slot — returns kIOReturnUnsupported */
+   ACD_SEL_IOSURF_SHADOW_SEED = 45, /* Retired/reserved slot — returns kIOReturnUnsupported */
    /* ABI 2.0: 64-bit timeline syncobj and MES 12.1 user-mode queues */
    ACD_SEL_TIMELINE_CREATE = 46,
    ACD_SEL_TIMELINE_DESTROY = 47,
@@ -263,11 +263,21 @@ struct acd_cs_plan {
    bool has_fence;
    uint32_t fence_handle;
    uint32_t fence_offset; /* bytes */
+   uint32_t ring_mask;
    struct acd_cs_sync *waits;
    uint32_t n_waits;
    struct acd_cs_sync *signals;
    uint32_t n_signals;
 };
+
+/* ABI 1.17+: async SDMA transfer rings (selectors 40..43). */
+int acd_kext_sdma_query(struct acd_kext *k, struct rdna4n_sdma_query_out *out);
+int acd_kext_sdma_ring_alloc(struct acd_kext *k, const struct rdna4n_sdma_ring_alloc_in *in,
+                             struct rdna4n_sdma_ring_alloc_out *out);
+int acd_kext_sdma_ring_free(struct acd_kext *k, uint32_t slot_index);
+int acd_kext_sdma_submit(struct acd_kext *k, const struct acd_cs_plan *plan,
+                         const uint64_t *wait_seqnos, uint32_t num_waits,
+                         uint32_t slot_index, uint64_t *last_seqno);
 
 /* Classifies the chunks (contract 4.2). chunks is the array of pointers to
  * struct drm_amdgpu_cs_chunk (drm_amdgpu_cs_in.chunks). Returns 0 or -EINVAL /
