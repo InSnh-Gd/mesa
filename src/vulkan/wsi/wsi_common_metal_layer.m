@@ -16,6 +16,8 @@
 #import <QuartzCore/CABase.h>
 #import <QuartzCore/CAMetalLayer.h>
 #import <Metal/Metal.h>
+#include <math.h>
+#include <stdint.h>
 
 void
 wsi_metal_layer_size(const CAMetalLayer *metal_layer,
@@ -38,13 +40,24 @@ wsi_metal_layer_size(const CAMetalLayer *metal_layer,
        */
       CGSize size = metal_layer.bounds.size;
       CGFloat scaleFactor = metal_layer.contentsScale;
-      size.width *= scaleFactor;
-      size.height *= scaleFactor;
+      if (!isfinite(scaleFactor) || scaleFactor <= 0.0)
+         scaleFactor = 1.0;
+
+      uint32_t w = 0;
+      uint32_t h = 0;
+      if (isfinite(size.width) && size.width > 0.0) {
+         long rw = lround(size.width * scaleFactor);
+         w = (rw > 0) ? (uint32_t)rw : 1u;
+      }
+      if (isfinite(size.height) && size.height > 0.0) {
+         long rh = lround(size.height * scaleFactor);
+         h = (rh > 0) ? (uint32_t)rh : 1u;
+      }
 
       if (width)
-         *width = size.width;
+         *width = w;
       if (height)
-         *height = size.height;
+         *height = h;
    }
 }
 
