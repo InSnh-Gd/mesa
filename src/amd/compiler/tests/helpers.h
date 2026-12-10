@@ -175,6 +175,7 @@ public:
    void print_ir(VkShaderStageFlagBits stages, const char* name, bool remove_encoding = false);
    std::string get_ir(VkShaderStageFlagBits stages, const char* name);
    uint32_t get_subgroup_size(VkShaderStageFlagBits stages);
+   uint64_t get_stat_u64(VkShaderStageFlagBits stages, const char* name);
 
 private:
    void create_compute_pipeline();

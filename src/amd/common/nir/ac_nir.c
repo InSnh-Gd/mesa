@@ -345,8 +345,91 @@ struct ac_nir_lds_promoted_var {
    unsigned shared_offset;
    unsigned stride;
    unsigned var_size;
+   bool is_soa;
    nir_def *thread_base;
 };
+
+static bool
+ac_nir_type_is_dword_aligned(const struct glsl_type *type)
+{
+   if (!type)
+      return false;
+   if (glsl_type_is_array(type))
+      return ac_nir_type_is_dword_aligned(glsl_get_array_element(type));
+   if (glsl_type_is_struct_or_ifc(type)) {
+      const unsigned n = glsl_get_length(type);
+      if (n == 0)
+         return false;
+      for (unsigned i = 0; i < n; i++) {
+         if (!ac_nir_type_is_dword_aligned(glsl_get_struct_field(type, i)))
+            return false;
+      }
+      return true;
+   }
+   if (glsl_type_is_vector_or_scalar(type))
+      return glsl_get_bit_size(type) == 32u || glsl_type_is_boolean(type);
+   return false;
+}
+
+static bool
+ac_nir_deref_is_scalar_dword_soa_safe(nir_deref_instr *deref, bool allow_copy)
+{
+   if (deref->deref_type != nir_deref_type_var &&
+       deref->deref_type != nir_deref_type_array &&
+       deref->deref_type != nir_deref_type_struct)
+      return false;
+
+   nir_foreach_use(src, &deref->def) {
+      nir_instr *use = nir_src_use_instr(src);
+      if (!use)
+         return false;
+      if (use->type == nir_instr_type_deref) {
+         if (!ac_nir_deref_is_scalar_dword_soa_safe(nir_instr_as_deref(use), allow_copy))
+            return false;
+      } else if (use->type != nir_instr_type_intrinsic) {
+         return false;
+      } else {
+         nir_intrinsic_instr *intrin = nir_instr_as_intrinsic(use);
+         if (intrin->intrinsic == nir_intrinsic_load_deref ||
+             intrin->intrinsic == nir_intrinsic_store_deref) {
+            unsigned elem_size = 0, elem_align = 0;
+            glsl_get_natural_size_align_bytes(deref->type, &elem_size, &elem_align);
+            const unsigned bit_size = intrin->intrinsic == nir_intrinsic_load_deref
+                                         ? intrin->def.bit_size
+                                         : intrin->src[1].ssa->bit_size;
+            if (intrin->num_components != 1u || elem_size != 4u || elem_align < 4u ||
+                (bit_size != 32u && bit_size != 1u))
+               return false;
+         } else if (allow_copy && intrin->intrinsic == nir_intrinsic_copy_deref) {
+            /* Allowed during early subgroup-size prediction before nir_lower_var_copies. */
+         } else {
+            return false;
+         }
+      }
+   }
+   return true;
+}
+
+static bool
+ac_nir_var_can_use_soa_lds(nir_function_impl *impl, const nir_variable *var,
+                           unsigned var_size, bool allow_copy)
+{
+   if (var_size < 64u || var_size > 512u || (var_size & 3u) != 0u ||
+       !ac_nir_type_is_dword_aligned(var->type))
+      return false;
+
+   nir_foreach_block(block, impl) {
+      nir_foreach_instr(instr, block) {
+         if (instr->type != nir_instr_type_deref)
+            continue;
+         nir_deref_instr *deref = nir_instr_as_deref(instr);
+         if (deref->deref_type == nir_deref_type_var && deref->var == var &&
+             !ac_nir_deref_is_scalar_dword_soa_safe(deref, allow_copy))
+            return false;
+      }
+   }
+   return true;
+}
 
 /* Mirror ACO's WGP LDS occupancy model (aco_live_var_analysis.cpp:max_suitable_waves)
  * so LDS promotion knows the exact wave-per-SIMD impact on GFX12. */
@@ -541,18 +624,20 @@ ac_nir_estimate_shared_size(const nir_shader *shader)
 static bool
 ac_nir_cs_should_promote_var_to_lds(uint64_t wg_size, unsigned wave_size, uint64_t cur_lds_bytes,
                                     unsigned var_size, unsigned var_align, bool in_vmem_loop,
-                                    const struct ac_compiler_info *info,
+                                    bool can_use_soa, const struct ac_compiler_info *info,
                                     const ac_nir_cs_indirect_derefs_options *opts,
                                     unsigned *out_shared_offset, unsigned *out_stride,
-                                    uint64_t *out_new_lds)
+                                    uint64_t *out_new_lds, bool *out_use_soa)
 {
-   if (!opts->promote_to_lds || opts->max_lds_bytes == 0u || var_size < 64u || var_size > 512u)
+   if ((!opts->promote_to_lds && !opts->soa_lds_stack) || opts->max_lds_bytes == 0u ||
+       var_size < 64u || var_size > 512u)
       return false;
 
-   const unsigned elem_align = MAX2(var_align, 4u);
-   unsigned stride = ALIGN_POT(var_size, elem_align);
-   if ((stride & 127u) == 0u)
-      stride += elem_align; /* avoid 32-way LDS bank conflict on 128 B strides */
+   const bool use_soa = opts->soa_lds_stack && can_use_soa;
+   const unsigned elem_align = use_soa ? 4u : MAX2(var_align, 4u);
+   unsigned stride = use_soa ? var_size : ALIGN_POT(var_size, elem_align);
+   if (!use_soa && (stride & 127u) == 0u)
+      stride += elem_align; /* avoid 32-way LDS bank conflict on 128 B AoS strides */
 
    const uint64_t shared_offset = ALIGN_POT(cur_lds_bytes, elem_align);
    const uint64_t new_lds = shared_offset + wg_size * (uint64_t)stride;
@@ -570,7 +655,8 @@ ac_nir_cs_should_promote_var_to_lds(uint64_t wg_size, unsigned wave_size, uint64
    } else if (new_waves >= base_waves) {
       promote = (new_lds <= (uint64_t)MIN2(opts->max_lds_bytes, 16384u));
    } else {
-      promote = (!in_vmem_loop && new_waves >= 4u);
+      /* Transposed SoA LDS eliminates 128 B bank-conflict padding and lifts the VMEM-loop veto. */
+      promote = ((!in_vmem_loop || use_soa) && new_waves >= 4u);
    }
 
    if (!promote)
@@ -582,12 +668,15 @@ ac_nir_cs_should_promote_var_to_lds(uint64_t wg_size, unsigned wave_size, uint64
       *out_stride = stride;
    if (out_new_lds)
       *out_new_lds = new_lds;
+   if (out_use_soa)
+      *out_use_soa = use_soa;
    return true;
 }
 
 bool
 ac_nir_cs_should_use_divergent_wave32(const nir_shader *shader, const struct ac_compiler_info *info,
-                                      const ac_nir_cs_indirect_derefs_options *opts)
+                                      const ac_nir_cs_indirect_derefs_options *opts,
+                                      bool vmem_stack_scratch_wave32)
 {
    if (shader->info.stage != MESA_SHADER_COMPUTE || exec_list_length(&shader->functions) != 1)
       return false;
@@ -600,7 +689,7 @@ ac_nir_cs_should_use_divergent_wave32(const nir_shader *shader, const struct ac_
                             (uint64_t)shader->info.workgroup_size[1] *
                             (uint64_t)shader->info.workgroup_size[2];
    const bool can_lds_promote =
-      opts->promote_to_lds && !shader->info.workgroup_size_variable &&
+      (opts->promote_to_lds || opts->soa_lds_stack) && !shader->info.workgroup_size_variable &&
       opts->max_lds_bytes > 0u && wg_size > 0u && wg_size <= 1024u;
 
    struct util_dynarray candidates;
@@ -670,11 +759,16 @@ ac_nir_cs_should_use_divergent_wave32(const nir_shader *shader, const struct ac_
       bool in_vmem_loop = false;
       ac_nir_var_loop_usage(impl, var, &in_loop, &in_vmem_loop);
 
+      const bool can_use_soa =
+         can_lds_promote && only_ls && opts->soa_lds_stack &&
+         ac_nir_var_can_use_soa_lds(impl, var, var_size, true);
+
       bool promoted = false;
       uint64_t new_lds = cur_lds;
       if (can_lds_promote && only_ls) {
          promoted = ac_nir_cs_should_promote_var_to_lds(wg_size, 32u, cur_lds, var_size, var_align,
-                                                        in_vmem_loop, info, opts, NULL, NULL, &new_lds);
+                                                        in_vmem_loop, can_use_soa, info, opts, NULL,
+                                                        NULL, &new_lds, NULL);
          if (promoted)
             cur_lds = new_lds;
       }
@@ -682,11 +776,12 @@ ac_nir_cs_should_use_divergent_wave32(const nir_shader *shader, const struct ac_
       if (!in_loop)
          continue;
 
-      /* Select Wave32 only when the loop stack actually moves to LDS or spills to
-       * scratch (> scratch_threshold). When a <= scratch_threshold stack stays in
-       * VGPRs (LDS=0), Wave64 maintains higher thread occupancy (e.g. 640 vs 512
-       * threads/SIMD at 72 VGPRs) and avoids 2x scalar/branch issue overhead. */
-      if (promoted || var_size > opts->scratch_threshold) {
+      /* Select Wave32 only when the loop stack moves to LDS, spills to scratch
+       * (> scratch_threshold), or explicitly requests Wave32 scratch lowering.
+       * VGPR-resident and Wave64-scratch VMEM loops stay Wave64 for higher
+       * thread occupancy per SIMD (640..1024 vs 512). */
+      if (promoted || var_size > opts->scratch_threshold ||
+          (opts->vmem_stack_scratch && vmem_stack_scratch_wave32 && in_vmem_loop)) {
          use_wave32 = true;
          break;
       }
@@ -703,15 +798,16 @@ ac_nir_cs_should_use_divergent_wave32(const nir_shader *shader, const struct ac_
  *  2. Zero-occupancy-loss (var_size <= scratch_threshold, new_waves >= base_waves):
  *     promote if total LDS <= min(max_lds_bytes, 16 KiB).
  *  3. Occupancy-reducing (var_size <= scratch_threshold, new_waves < base_waves):
- *     promote only when the variable is NOT accessed in a VMEM-latency loop and
- *     keeps >= 4 waves/SIMD within max_lds_bytes.
+ *     promote when the variable is NOT accessed in a VMEM-latency loop (or when
+ *     transposed SoA LDS is enabled) and keeps >= 4 waves/SIMD within max_lds_bytes.
  */
 static bool
 ac_nir_promote_indirect_temp_to_lds(nir_shader *shader, const struct ac_compiler_info *info,
                                     const ac_nir_cs_indirect_derefs_options *opts)
 {
    if (shader->info.stage != MESA_SHADER_COMPUTE || shader->info.workgroup_size_variable ||
-       !opts->promote_to_lds || opts->max_lds_bytes == 0 || exec_list_length(&shader->functions) != 1)
+       (!opts->promote_to_lds && !opts->soa_lds_stack) || opts->max_lds_bytes == 0 ||
+       exec_list_length(&shader->functions) != 1)
       return false;
 
    const uint64_t wg_size = (uint64_t)shader->info.workgroup_size[0] *
@@ -778,11 +874,14 @@ ac_nir_promote_indirect_temp_to_lds(nir_shader *shader, const struct ac_compiler
       glsl_get_natural_size_align_bytes(var->type, &var_size, &var_align);
 
       const bool in_vmem_loop = ac_nir_var_used_in_vmem_loop(impl, var);
+      const bool can_use_soa =
+         opts->soa_lds_stack && ac_nir_var_can_use_soa_lds(impl, var, var_size, false);
       unsigned shared_offset = 0, stride = 0;
       uint64_t new_lds = 0;
+      bool use_soa = false;
       if (!ac_nir_cs_should_promote_var_to_lds(wg_size, wave_size, shader->info.shared_size, var_size,
-                                               var_align, in_vmem_loop, info, opts, &shared_offset,
-                                               &stride, &new_lds)) {
+                                               var_align, in_vmem_loop, can_use_soa, info, opts,
+                                               &shared_offset, &stride, &new_lds, &use_soa)) {
          var->data.pass_flags = 0;
          continue;
       }
@@ -793,6 +892,7 @@ ac_nir_promote_indirect_temp_to_lds(nir_shader *shader, const struct ac_compiler
          .shared_offset = shared_offset,
          .stride = stride,
          .var_size = var_size,
+         .is_soa = use_soa,
          .thread_base = NULL,
       };
       var->data.pass_flags = (unsigned)(util_dynarray_num_elements(&promoted, struct ac_nir_lds_promoted_var) + 1);
@@ -812,7 +912,8 @@ ac_nir_promote_indirect_temp_to_lds(nir_shader *shader, const struct ac_compiler
    nir_def *tid = nir_load_local_invocation_index(&b);
 
    util_dynarray_foreach(&promoted, struct ac_nir_lds_promoted_var, entry) {
-      entry->thread_base = nir_imul_imm(&b, tid, entry->stride);
+      entry->thread_base = entry->is_soa ? nir_ishl_imm(&b, tid, 2)
+                                         : nir_imul_imm(&b, tid, entry->stride);
    }
 
    nir_foreach_block(block, impl) {
@@ -844,12 +945,17 @@ ac_nir_promote_indirect_temp_to_lds(nir_shader *shader, const struct ac_compiler
                rel_offset = nir_umin(&b, rel_offset, nir_imm_int(&b, max_off));
          }
 
-         nir_def *addr = nir_iadd(&b, entry->thread_base, rel_offset);
+         /* Transposed SoA layout: word_idx * (wg_size * 4) + tid * 4 = rel_offset * wg_size + tid * 4,
+          * bijective over [0, wg_size * var_size) with 0 bank conflicts and no 128 B stride padding. */
+         nir_def *addr = entry->is_soa
+                            ? nir_iadd(&b, nir_imul_imm(&b, rel_offset, (uint32_t)wg_size), entry->thread_base)
+                            : nir_iadd(&b, entry->thread_base, rel_offset);
+         const unsigned align_mul = entry->is_soa ? 4u : MAX2(elem_align, 1u);
 
          if (intrin->intrinsic == nir_intrinsic_load_deref) {
             unsigned bit_size = intrin->def.bit_size;
             nir_def *val = nir_load_shared(&b, intrin->num_components, bit_size == 1 ? 32 : bit_size, addr,
-                                           .base = entry->shared_offset, .align_mul = MAX2(elem_align, 1u));
+                                           .base = entry->shared_offset, .align_mul = align_mul);
             if (bit_size == 1)
                val = nir_b2b1(&b, val);
             nir_def_rewrite_uses(&intrin->def, val);
@@ -857,7 +963,7 @@ ac_nir_promote_indirect_temp_to_lds(nir_shader *shader, const struct ac_compiler
             nir_def *val = intrin->src[1].ssa;
             if (val->bit_size == 1)
                val = nir_b2b32(&b, val);
-            nir_store_shared(&b, val, addr, .base = entry->shared_offset, .align_mul = MAX2(elem_align, 1u),
+            nir_store_shared(&b, val, addr, .base = entry->shared_offset, .align_mul = align_mul,
                              .write_mask = nir_intrinsic_write_mask(intrin));
          }
 
@@ -872,16 +978,53 @@ ac_nir_promote_indirect_temp_to_lds(nir_shader *shader, const struct ac_compiler
    return true;
 }
 
+struct ac_nir_cs_scratch_state {
+   const nir_function_impl *impl;
+   unsigned scratch_threshold;
+   bool vmem_stack_scratch;
+};
+
+static void
+ac_nir_cs_vars_to_scratch_cb(struct util_dynarray *vars, void *data)
+{
+   const struct ac_nir_cs_scratch_state *state = data;
+
+   util_dynarray_foreach(vars, nir_variable *, var_ptr) {
+      nir_variable *var = *var_ptr;
+      unsigned var_size = 0, var_align = 0;
+      glsl_get_natural_size_align_bytes(var->type, &var_size, &var_align);
+      if (var_size > state->scratch_threshold)
+         continue;
+      if (state->vmem_stack_scratch && state->impl && var_size >= 64u &&
+          ac_nir_var_used_in_vmem_loop(state->impl, var))
+         continue;
+      var->data.pass_flags = false;
+   }
+}
+
 bool
 ac_nir_lower_indirect_derefs_cs(nir_shader *shader, const struct ac_compiler_info *info,
                                 const ac_nir_cs_indirect_derefs_options *opts)
 {
    bool progress = false;
 
-   if (opts->promote_to_lds)
+   if (opts->promote_to_lds || opts->soa_lds_stack)
       NIR_PASS(progress, shader, ac_nir_promote_indirect_temp_to_lds, info, opts);
-   NIR_PASS(progress, shader, nir_lower_vars_to_scratch, opts->scratch_threshold,
-            glsl_get_natural_size_align_bytes, glsl_get_natural_size_align_bytes);
+
+   if (opts->vmem_stack_scratch && shader->info.stage == MESA_SHADER_COMPUTE &&
+       exec_list_length(&shader->functions) == 1) {
+      struct ac_nir_cs_scratch_state scratch_state = {
+         .impl = nir_shader_get_entrypoint(shader),
+         .scratch_threshold = opts->scratch_threshold,
+         .vmem_stack_scratch = true,
+      };
+      NIR_PASS(progress, shader, nir_lower_vars_to_scratch_global,
+               glsl_get_natural_size_align_bytes, ac_nir_cs_vars_to_scratch_cb, &scratch_state);
+   } else {
+      NIR_PASS(progress, shader, nir_lower_vars_to_scratch, opts->scratch_threshold,
+               glsl_get_natural_size_align_bytes, glsl_get_natural_size_align_bytes);
+   }
+
    NIR_PASS(progress, shader, nir_lower_indirect_derefs_to_if_else_trees,
             nir_var_function_temp, UINT32_MAX);
    return progress;

@@ -1303,6 +1303,8 @@ radv_device_init_compiler_info(struct radv_device *device)
             .use_elf = !!(instance->experimental_flags & RADV_EXPERIMENTAL_ELF) && AMD_LLVM_AVAILABLE,
             .gfx12_cs_private_stack_opt = pdev->gfx12_cs_private_stack_opt,
             .gfx12_cs_divergent_wave32 = pdev->gfx12_cs_divergent_wave32,
+            .gfx12_cs_vmem_stack_scratch = pdev->gfx12_cs_vmem_stack_scratch,
+            .gfx12_cs_soa_lds_stack = pdev->gfx12_cs_soa_lds_stack,
             .force_aniso = device->force_aniso,
             /* Use CHIP_UNKNOWN for increased compatiblity between caches. */
             .family = pdev->use_llvm ? pdev->info.family : CHIP_UNKNOWN,

@@ -192,11 +192,14 @@ typedef struct {
    unsigned scratch_threshold;
    unsigned max_lds_bytes;
    bool promote_to_lds;
+   bool vmem_stack_scratch;
+   bool soa_lds_stack;
 } ac_nir_cs_indirect_derefs_options;
 
 bool
 ac_nir_cs_should_use_divergent_wave32(const nir_shader *shader, const struct ac_compiler_info *info,
-                                      const ac_nir_cs_indirect_derefs_options *opts);
+                                      const ac_nir_cs_indirect_derefs_options *opts,
+                                      bool vmem_stack_scratch_wave32);
 
 bool
 ac_nir_lower_indirect_derefs_cs(nir_shader *shader, const struct ac_compiler_info *info,

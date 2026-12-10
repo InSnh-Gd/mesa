@@ -2995,6 +2995,21 @@ radv_physical_device_try_create(struct radv_instance *instance, drmDevicePtr drm
    pdev->gfx12_l2_barrier_opt = debug_get_bool_option("GARNET_GFX12_L2_BARRIER_OPT", true);
    pdev->gfx12_cs_private_stack_opt = debug_get_bool_option("GARNET_GFX12_CS_PRIVATE_STACK_OPT", true);
    pdev->gfx12_cs_divergent_wave32 = debug_get_bool_option("GARNET_GFX12_CS_DIVERGENT_WAVE32", true);
+   {
+      const char *vmem_scratch = os_get_option("GARNET_GFX12_CS_VMEM_STACK_SCRATCH");
+      if (!vmem_scratch || !vmem_scratch[0] || !strcmp(vmem_scratch, "0") || !strcasecmp(vmem_scratch, "false") ||
+          !strcasecmp(vmem_scratch, "no") || !strcasecmp(vmem_scratch, "off")) {
+         pdev->gfx12_cs_vmem_stack_scratch = 0;
+      } else if (!strcmp(vmem_scratch, "2") || !strcasecmp(vmem_scratch, "wave32")) {
+         pdev->gfx12_cs_vmem_stack_scratch = 2;
+      } else if (!strcmp(vmem_scratch, "1") || !strcasecmp(vmem_scratch, "true") || !strcasecmp(vmem_scratch, "yes") ||
+                 !strcasecmp(vmem_scratch, "on") || !strcasecmp(vmem_scratch, "wave64")) {
+         pdev->gfx12_cs_vmem_stack_scratch = 1;
+      } else {
+         pdev->gfx12_cs_vmem_stack_scratch = 0;
+      }
+   }
+   pdev->gfx12_cs_soa_lds_stack = debug_get_bool_option("GARNET_GFX12_CS_SOA_LDS_STACK", false);
 
    /* Determine the number of threads per wave for all stages. */
    pdev->cs_wave_size = 64;

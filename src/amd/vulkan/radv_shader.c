@@ -466,10 +466,14 @@ radv_shader_choose_subgroup_size(const struct radv_compiler_info *compiler_info,
             .scratch_threshold = 256,
             .max_lds_bytes = MIN2(compiler_info->ac->lds_size_per_workgroup, 32768u),
             .promote_to_lds = compiler_info->key.gfx12_cs_private_stack_opt,
+            .vmem_stack_scratch = compiler_info->key.gfx12_cs_vmem_stack_scratch != 0,
+            .soa_lds_stack = compiler_info->key.gfx12_cs_soa_lds_stack,
          };
-         default_wave_size = ac_nir_cs_should_use_divergent_wave32(nir, compiler_info->ac, &indirect_opts)
-                                ? 32
-                                : compiler_info->key.cs_wave_size;
+         default_wave_size =
+            ac_nir_cs_should_use_divergent_wave32(nir, compiler_info->ac, &indirect_opts,
+                                                  compiler_info->key.gfx12_cs_vmem_stack_scratch == 2)
+               ? 32
+               : compiler_info->key.cs_wave_size;
       } else
          default_wave_size = compiler_info->key.cs_wave_size;
 

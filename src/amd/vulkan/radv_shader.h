@@ -597,7 +597,9 @@ struct radv_compiler_info {
       uint32_t msrtss : 1;
       uint32_t gfx12_cs_private_stack_opt : 1;
       uint32_t gfx12_cs_divergent_wave32 : 1;
-      uint32_t padding : 22;
+      uint32_t gfx12_cs_vmem_stack_scratch : 2;
+      uint32_t gfx12_cs_soa_lds_stack : 1;
+      uint32_t padding : 19;
 
       int32_t force_aniso;
 

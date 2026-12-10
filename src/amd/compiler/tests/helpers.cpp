@@ -57,6 +57,7 @@ static std::mutex create_device_mutex;
    ITEM(CreateRenderPass)                                                                          \
    ITEM(DestroyRenderPass)                                                                         \
    ITEM(GetPipelineExecutablePropertiesKHR)                                                        \
+   ITEM(GetPipelineExecutableStatisticsKHR)                                                        \
    ITEM(GetPipelineExecutableInternalRepresentationsKHR)
 
 #define ITEM(n) PFN_vk##n n;
@@ -1377,5 +1378,53 @@ PipelineBuilder::get_subgroup_size(VkShaderStageFlagBits stage_flags)
          return executables[i].subgroupSize;
    }
    assert(false && "Could not find stage executable");
+   return 0;
+}
+
+uint64_t
+PipelineBuilder::get_stat_u64(VkShaderStageFlagBits stage_flags, const char* name)
+{
+   if (!pipeline)
+      create_pipeline();
+   uint32_t executable_count = 16;
+   VkPipelineExecutablePropertiesKHR executables[16];
+   VkPipelineInfoKHR pipeline_info = {};
+   pipeline_info.sType = VK_STRUCTURE_TYPE_PIPELINE_INFO_KHR;
+   pipeline_info.pipeline = pipeline;
+   ASSERTED VkResult result =
+      GetPipelineExecutablePropertiesKHR(device, &pipeline_info, &executable_count, executables);
+   assert(result == VK_SUCCESS);
+
+   uint32_t executable = 0;
+   for (; executable < executable_count; executable++) {
+      if (executables[executable].stages == stage_flags)
+         break;
+   }
+   assert(executable != executable_count);
+
+   VkPipelineExecutableInfoKHR exec_info = {};
+   exec_info.sType = VK_STRUCTURE_TYPE_PIPELINE_EXECUTABLE_INFO_KHR;
+   exec_info.pipeline = pipeline;
+   exec_info.executableIndex = executable;
+
+   uint32_t stat_count = 32;
+   VkPipelineExecutableStatisticKHR stats[32];
+   memset(stats, 0, sizeof(stats));
+   for (uint32_t i = 0; i < stat_count; i++)
+      stats[i].sType = VK_STRUCTURE_TYPE_PIPELINE_EXECUTABLE_STATISTIC_KHR;
+   result = GetPipelineExecutableStatisticsKHR(device, &exec_info, &stat_count, stats);
+   assert(result == VK_SUCCESS);
+
+   for (uint32_t i = 0; i < stat_count; i++) {
+      if (strcmp(stats[i].name, name) == 0) {
+         if (stats[i].format == VK_PIPELINE_EXECUTABLE_STATISTIC_FORMAT_INT64_KHR)
+            return (uint64_t)stats[i].value.i64;
+         if (stats[i].format == VK_PIPELINE_EXECUTABLE_STATISTIC_FORMAT_UINT64_KHR)
+            return stats[i].value.u64;
+         if (stats[i].format == VK_PIPELINE_EXECUTABLE_STATISTIC_FORMAT_BOOL32_KHR)
+            return stats[i].value.b32 ? 1u : 0u;
+      }
+   }
+   assert(false && "Could not find requested executable statistic");
    return 0;
 }

@@ -2041,6 +2041,216 @@ BEGIN_TEST(isel.gfx12.cs_private_stack_vmem_128b_stays_vgpr_wave64)
    print_cs_stack_metrics(pbld);
 END_TEST
 
+struct ScopedEnvVar {
+   std::string name;
+   bool had_prev;
+   std::string prev;
+   ScopedEnvVar(const char* k, const char* v) : name(k), had_prev(false)
+   {
+      const char* old = getenv(k);
+      if (old) {
+         had_prev = true;
+         prev = old;
+      }
+      if (v)
+         setenv(k, v, 1);
+      else
+         unsetenv(k);
+   }
+   ~ScopedEnvVar()
+   {
+      if (had_prev)
+         setenv(name.c_str(), prev.c_str(), 1);
+      else
+         unsetenv(name.c_str());
+   }
+};
+
+BEGIN_TEST(isel.gfx12.cs_vmem_stack_scratch_wave64)
+   /* With GARNET_GFX12_CS_VMEM_STACK_SCRATCH=1, a 128 B stack in a VMEM loop lowers
+    * to GL0/L1-cached scratch on Wave64 (LDS=0, eliminating the VGPR mux tree). */
+   if (!set_variant(GFX12))
+      return;
+
+   ScopedEnvVar e1("GARNET_GFX12_CS_VMEM_STACK_SCRATCH", "1");
+   ScopedEnvVar e2("GARNET_GFX12_CS_SOA_LDS_STACK", "0");
+
+   QoShaderModuleCreateInfo cs = qoShaderModuleCreateInfoGLSL(COMPUTE,
+      layout(local_size_x = 64) in;
+      layout(binding = 0) buffer Buf {
+         uint nodes[];
+      };
+      void main() {
+         uint gid = gl_GlobalInvocationID.x;
+         uint stack[32];
+         uint sp = 1u;
+         stack[0] = nodes[gid];
+         uint acc = 0u;
+         while (sp > 0u) {
+            sp--;
+            uint cur = stack[sp];
+            acc ^= cur;
+            uint child = nodes[cur & 1023u];
+            if (child != 0u && sp < 31u) {
+               stack[sp] = child;
+               sp++;
+            }
+         }
+         nodes[gid] = acc;
+      }
+   );
+
+   //>> subgroup_size: 64
+   //! has_ds: 0
+   //! has_scratch: 1
+   //! cndmask_small: 1
+   //! lds_size: 0
+   PipelineBuilder pbld(get_vk_device(GFX12));
+   pbld.add_cs(cs);
+   print_cs_stack_metrics(pbld);
+   fprintf(output, "lds_size: %llu\n",
+           (unsigned long long)pbld.get_stat_u64(VK_SHADER_STAGE_COMPUTE_BIT, "LDS size"));
+END_TEST
+
+BEGIN_TEST(isel.gfx12.cs_vmem_stack_scratch_wave32)
+   /* With GARNET_GFX12_CS_VMEM_STACK_SCRATCH=2, a 128 B stack in a VMEM loop lowers
+    * to GL0/L1-cached scratch and selects Wave32. */
+   if (!set_variant(GFX12))
+      return;
+
+   ScopedEnvVar e1("GARNET_GFX12_CS_VMEM_STACK_SCRATCH", "2");
+   ScopedEnvVar e2("GARNET_GFX12_CS_SOA_LDS_STACK", "0");
+
+   QoShaderModuleCreateInfo cs = qoShaderModuleCreateInfoGLSL(COMPUTE,
+      layout(local_size_x = 64) in;
+      layout(binding = 0) buffer Buf {
+         uint nodes[];
+      };
+      void main() {
+         uint gid = gl_GlobalInvocationID.x;
+         uint stack[32];
+         uint sp = 1u;
+         stack[0] = nodes[gid];
+         uint acc = 0u;
+         while (sp > 0u) {
+            sp--;
+            uint cur = stack[sp];
+            acc ^= cur;
+            uint child = nodes[cur & 1023u];
+            if (child != 0u && sp < 31u) {
+               stack[sp] = child;
+               sp++;
+            }
+         }
+         nodes[gid] = acc;
+      }
+   );
+
+   //>> subgroup_size: 32
+   //! has_ds: 0
+   //! has_scratch: 1
+   //! cndmask_small: 1
+   //! lds_size: 0
+   PipelineBuilder pbld(get_vk_device(GFX12));
+   pbld.add_cs(cs);
+   print_cs_stack_metrics(pbld);
+   fprintf(output, "lds_size: %llu\n",
+           (unsigned long long)pbld.get_stat_u64(VK_SHADER_STAGE_COMPUTE_BIT, "LDS size"));
+END_TEST
+
+BEGIN_TEST(isel.gfx12.cs_vmem_stack_soa_lds_wave32)
+   /* With GARNET_GFX12_CS_SOA_LDS_STACK=1, a nested uint[1][32] (128 B) VMEM-loop
+    * stack uses zero-padding transposed SoA LDS (exact 8192 B for wg=64) on Wave32. */
+   if (!set_variant(GFX12))
+      return;
+
+   ScopedEnvVar e1("GARNET_GFX12_CS_SOA_LDS_STACK", "1");
+   ScopedEnvVar e2("GARNET_GFX12_CS_VMEM_STACK_SCRATCH", "0");
+
+   QoShaderModuleCreateInfo cs = qoShaderModuleCreateInfoGLSL(COMPUTE,
+      layout(local_size_x = 64) in;
+      layout(binding = 0) buffer Buf {
+         uint nodes[];
+      };
+      void main() {
+         uint gid = gl_GlobalInvocationID.x;
+         uint stack[1][32];
+         uint sp = 1u;
+         stack[0][0] = nodes[gid];
+         uint acc = 0u;
+         while (sp > 0u) {
+            sp--;
+            uint cur = stack[0][sp];
+            acc ^= cur;
+            uint child = nodes[cur & 1023u];
+            if (child != 0u && sp < 31u) {
+               stack[0][sp] = child;
+               sp++;
+            }
+         }
+         nodes[gid] = acc;
+      }
+   );
+
+   //>> subgroup_size: 32
+   //! has_ds: 1
+   //! has_scratch: 0
+   //! cndmask_small: 1
+   //! lds_size: 8192
+   PipelineBuilder pbld(get_vk_device(GFX12));
+   pbld.add_cs(cs);
+   print_cs_stack_metrics(pbld);
+   fprintf(output, "lds_size: %llu\n",
+           (unsigned long long)pbld.get_stat_u64(VK_SHADER_STAGE_COMPUTE_BIT, "LDS size"));
+END_TEST
+
+BEGIN_TEST(isel.gfx12.cs_vmem_stack_soa_lds_wave64)
+   /* GARNET_GFX12_CS_SOA_LDS_STACK=1 with GARNET_GFX12_CS_DIVERGENT_WAVE32=0 keeps
+    * Wave64 while still promoting the 128 B VMEM-loop stack to exact 8192 B SoA LDS. */
+   if (!set_variant(GFX12))
+      return;
+
+   ScopedEnvVar e1("GARNET_GFX12_CS_SOA_LDS_STACK", "1");
+   ScopedEnvVar e2("GARNET_GFX12_CS_DIVERGENT_WAVE32", "0");
+   ScopedEnvVar e3("GARNET_GFX12_CS_VMEM_STACK_SCRATCH", "0");
+
+   QoShaderModuleCreateInfo cs = qoShaderModuleCreateInfoGLSL(COMPUTE,
+      layout(local_size_x = 64) in;
+      layout(binding = 0) buffer Buf {
+         uint nodes[];
+      };
+      void main() {
+         uint gid = gl_GlobalInvocationID.x;
+         uint stack[32];
+         uint sp = 1u;
+         stack[0] = nodes[gid];
+         uint acc = 0u;
+         while (sp > 0u) {
+            sp--;
+            uint cur = stack[sp];
+            acc ^= cur;
+            uint child = nodes[cur & 1023u];
+            if (child != 0u && sp < 31u) {
+               stack[sp] = child;
+               sp++;
+            }
+         }
+         nodes[gid] = acc;
+      }
+   );
+
+   //>> subgroup_size: 64
+   //! has_ds: 1
+   //! has_scratch: 0
+   //! cndmask_small: 1
+   //! lds_size: 8192
+   PipelineBuilder pbld(get_vk_device(GFX12));
+   pbld.add_cs(cs);
+   print_cs_stack_metrics(pbld);
+   fprintf(output, "lds_size: %llu\n",
+           (unsigned long long)pbld.get_stat_u64(VK_SHADER_STAGE_COMPUTE_BIT, "LDS size"));
+END_TEST
+
 BEGIN_TEST(isel.gfx12.cs_private_stack_large_scratch_avoidance_lds)
    /* Arrays > 256 B (288 B = uint[72]) would spill to slow VMEM scratch; promote to LDS
     * when within 32 KiB and >= 4 waves/SIMD (18432 B/WG -> 4 Wave32/SIMD at wg=64). */
