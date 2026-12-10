@@ -32,13 +32,17 @@
 struct acd_tl_entry {
    uint64_t point;
    uint64_t seq[ACD_NUM_RINGS]; /* per-ring pending seqnos (both nonzero for gang submits) */
+   uint32_t ring_mask;          /* original producer ring mask when attached */
 };
 
 struct acd_syncobj {
    bool in_use;
    bool bin_cpu;                       /* binary payload signalled (CPU, or retired seqno(s) folded in) */
    uint64_t bin_seq[ACD_NUM_RINGS];    /* binary payload pending per ring (0 = none) */
+   uint32_t bin_retired_mask;          /* rings already folded out of bin_seq */
+   uint32_t last_ring_mask;            /* producer ring mask for bin_cpu (0 = CPU / unknown) */
    uint64_t point;                     /* highest signalled timeline point (CPU, or retired seqno(s) folded in) */
+   uint32_t last_tl_ring_mask;         /* producer ring mask for highest folded timeline point (0 = CPU / kernel) */
    struct acd_tl_entry *tl;            /* timeline points pending on kernel seqnos */
    uint32_t tl_n, tl_cap;
    uint32_t khandle;                   /* non-zero: kernel ABI 2.0 timeline syncobj handle */
@@ -116,8 +120,22 @@ static inline bool
 seq_is_retired(struct acd_sync *s, uint64_t seq)
 {
    const uint32_t r = seq_ring(seq);
-   const uint64_t ret = __atomic_load_n(&s->known_retired[r], __ATOMIC_RELAXED);
-   return seq_raw(seq) <= ret;
+   const uint64_t raw = seq_raw(seq);
+   uint64_t ret = __atomic_load_n(&s->known_retired[r], __ATOMIC_RELAXED);
+   if (raw <= ret)
+      return true;
+   if (s->be.peek_retired) {
+      const uint64_t live = s->be.peek_retired(s->be.ctx, r);
+      if (live > ret) {
+         uint64_t cur = ret;
+         while (live > cur &&
+                !__atomic_compare_exchange_n(&s->known_retired[r], &cur, live, false,
+                                             __ATOMIC_RELAXED, __ATOMIC_RELAXED))
+            ;
+         return raw <= live;
+      }
+   }
+   return false;
 }
 
 static struct acd_sync *
@@ -172,19 +190,29 @@ static void
 fold(struct acd_sync *s, struct acd_syncobj *o)
 {
    if (pending_mask(o->bin_seq)) {
+      uint32_t retired_mask = 0u;
       for (uint32_t r = 0; r < ACD_NUM_RINGS; r++)
-         if (o->bin_seq[r] && seq_is_retired(s, o->bin_seq[r]))
+         if (o->bin_seq[r] && seq_is_retired(s, o->bin_seq[r])) {
+            retired_mask |= 1u << r;
             o->bin_seq[r] = 0;
-      if (!pending_mask(o->bin_seq))
+         }
+      if (retired_mask)
+         o->bin_retired_mask |= retired_mask;
+      if (!pending_mask(o->bin_seq)) {
          o->bin_cpu = true;
+         o->last_ring_mask = o->bin_retired_mask;
+         o->bin_retired_mask = 0u;
+      }
    }
    for (uint32_t i = 0; i < o->tl_n;) {
       for (uint32_t r = 0; r < ACD_NUM_RINGS; r++)
          if (o->tl[i].seq[r] && seq_is_retired(s, o->tl[i].seq[r]))
             o->tl[i].seq[r] = 0;
       if (!pending_mask(o->tl[i].seq)) {
-         if (o->tl[i].point > o->point)
+         if (o->tl[i].point >= o->point) {
             o->point = o->tl[i].point;
+            o->last_tl_ring_mask = o->tl[i].ring_mask;
+         }
          o->tl[i] = o->tl[--o->tl_n];
       } else {
          i++;
@@ -256,8 +284,12 @@ mark_sdma_seq_done_locked(struct acd_sync *s, uint64_t done_seq)
       bool touched = false;
       if (o->bin_seq[ACD_RING_SDMA] == done_seq) {
          o->bin_seq[ACD_RING_SDMA] = 0;
-         if (!pending_mask(o->bin_seq))
+         o->bin_retired_mask |= 1u << ACD_RING_SDMA;
+         if (!pending_mask(o->bin_seq)) {
             o->bin_cpu = true;
+            o->last_ring_mask = o->bin_retired_mask;
+            o->bin_retired_mask = 0u;
+         }
          touched = true;
       }
       for (uint32_t j = 0; j < o->tl_n; j++) {
@@ -505,10 +537,14 @@ wait_generic(struct acd_sync *s, uint32_t *handles, const uint64_t *points, unsi
                pthread_mutex_lock(&s->mtx);
                struct acd_syncobj *o = lookup(s, poll_h[i]);
                if (o && o->khandle == poll_kh[i]) {
-                  if (cur_val > o->point)
+                  if (cur_val > o->point) {
                      o->point = cur_val;
-                  if (sat && poll_pt[i] > o->point)
+                     o->last_tl_ring_mask = 0u;
+                  }
+                  if (sat && poll_pt[i] > o->point) {
                      o->point = poll_pt[i];
+                     o->last_tl_ring_mask = 0u;
+                  }
                }
                pthread_mutex_unlock(&s->mtx);
             }
@@ -517,9 +553,14 @@ wait_generic(struct acd_sync *s, uint32_t *handles, const uint64_t *points, unsi
          pthread_mutex_unlock(&s->mtx);
          return SYNC_FAIL(ETIME);
       }
-      uint64_t slice = infinite ? ACD_SYNC_POLL_NS : deadline - now;
-      if (slice > ACD_SYNC_POLL_NS)
-         slice = ACD_SYNC_POLL_NS;
+      /* A single kernel-backed timeline wakes immediately on both GPU completion and CPU
+       * tl_signal, so avoid redundant 20 ms round-trips on long compute frames. */
+      const bool single_ktl_only =
+         (n == 1 && k_pend_n == 1 && !pending_mask(pend_min) && done == 0 && s->be.tl_signal != NULL);
+      const uint64_t cap_ns = single_ktl_only ? RDNA4N_WAIT_CAP_NS : ACD_SYNC_POLL_NS;
+      uint64_t slice = infinite ? cap_ns : deadline - now;
+      if (slice > cap_ns)
+         slice = cap_ns;
       if ((k_pend_n > 1 || (k_pend_n > 0 && pending_mask(pend_min))) && slice > 1000000ull)
          slice = 1000000ull;
 
@@ -535,10 +576,14 @@ wait_generic(struct acd_sync *s, uint32_t *handles, const uint64_t *points, unsi
          pthread_mutex_lock(&s->mtx);
          struct acd_syncobj *o = lookup(s, k_wait_h);
          if (o && o->khandle == k_wait_kh) {
-            if (cur_val > o->point)
+            if (cur_val > o->point) {
                o->point = cur_val;
-            if (sat && k_wait_pt > o->point)
+               o->last_tl_ring_mask = 0u;
+            }
+            if (sat && k_wait_pt > o->point) {
                o->point = k_wait_pt;
+               o->last_tl_ring_mask = 0u;
+            }
          }
          pthread_mutex_unlock(&s->mtx);
       } else if (pending_mask(pend_min) && s->be.wait_seq) {
@@ -595,6 +640,8 @@ sync_reset(struct util_sync_provider *p, const uint32_t *handles, uint32_t handl
       }
       o->bin_cpu = false;
       memset(o->bin_seq, 0, sizeof(o->bin_seq));
+      o->bin_retired_mask = 0u;
+      o->last_ring_mask = 0u;
    }
    pthread_mutex_unlock(&s->mtx);
    return 0;
@@ -613,6 +660,8 @@ sync_signal(struct util_sync_provider *p, const uint32_t *handles, uint32_t hand
       }
       o->bin_cpu = true;
       memset(o->bin_seq, 0, sizeof(o->bin_seq));
+      o->bin_retired_mask = 0u;
+      o->last_ring_mask = 0u;
    }
    pthread_cond_broadcast(&s->cond);
    pthread_mutex_unlock(&s->mtx);
@@ -651,6 +700,7 @@ sync_timeline_signal(struct util_sync_provider *p, const uint32_t *handles, uint
          any_kh = true;
       } else if (points[i] > o->point) {
          o->point = points[i];
+         o->last_tl_ring_mask = 0u;
       }
    }
    if (!any_kh) {
@@ -676,8 +726,10 @@ sync_timeline_signal(struct util_sync_provider *p, const uint32_t *handles, uint
       if (!khs[i])
          continue;
       struct acd_syncobj *o = lookup(s, handles[i]);
-      if (o && o->khandle == khs[i] && points[i] > o->point)
+      if (o && o->khandle == khs[i] && points[i] > o->point) {
          o->point = points[i];
+         o->last_tl_ring_mask = 0u;
+      }
    }
    pthread_cond_broadcast(&s->cond);
    pthread_mutex_unlock(&s->mtx);
@@ -730,7 +782,7 @@ sync_query(struct util_sync_provider *p, uint32_t *handles, uint64_t *points, ui
    if (s->be.wait_seq) {
       uint64_t ooo_sdma = 0;
       for (uint32_t ring = 0; ring < ACD_NUM_RINGS; ring++) {
-         if (newest[ring]) {
+         if (newest[ring] && !seq_is_retired(s, newest[ring])) {
             uint64_t done_sdma = 0;
             int r = backend_wait(s, newest[ring], 0, &done_sdma);
             if (r) {
@@ -767,8 +819,10 @@ sync_query(struct util_sync_provider *p, uint32_t *handles, uint64_t *points, ui
          }
          pthread_mutex_lock(&s->mtx);
          struct acd_syncobj *o = lookup(s, handles[i]);
-         if (o && o->khandle == khs[i] && kval > o->point)
+         if (o && o->khandle == khs[i] && kval > o->point) {
             o->point = kval;
+            o->last_tl_ring_mask = 0u;
+         }
          pthread_mutex_unlock(&s->mtx);
       }
    }
@@ -809,10 +863,13 @@ sync_transfer(struct util_sync_provider *p, uint32_t dst_handle, uint64_t dst_po
       pthread_mutex_unlock(&s->mtx);
       return SYNC_FAIL(EINVAL);
    }
+   const uint32_t src_done_mask = src_point ? src->last_tl_ring_mask : src->last_ring_mask;
    if (dst_point) {
       if (st == P_DONE) {
-         if (dst_point > dst->point)
+         if (dst_point >= dst->point) {
             dst->point = dst_point;
+            dst->last_tl_ring_mask = src_done_mask;
+         }
       } else {
          if (dst->tl_n == dst->tl_cap) {
             uint32_t ncap = dst->tl_cap ? dst->tl_cap * 2 : 8;
@@ -827,13 +884,18 @@ sync_transfer(struct util_sync_provider *p, uint32_t dst_handle, uint64_t dst_po
          struct acd_tl_entry *entry = &dst->tl[dst->tl_n++];
          entry->point = dst_point;
          memcpy(entry->seq, seq, sizeof(entry->seq));
+         entry->ring_mask = pending_mask(seq);
       }
    } else if (st == P_DONE) {
       dst->bin_cpu = true;
       memset(dst->bin_seq, 0, sizeof(dst->bin_seq));
+      dst->bin_retired_mask = 0u;
+      dst->last_ring_mask = src_done_mask;
    } else {
       dst->bin_cpu = false;
       memcpy(dst->bin_seq, seq, sizeof(dst->bin_seq));
+      dst->bin_retired_mask = 0u;
+      dst->last_ring_mask = 0u;
    }
    pthread_cond_broadcast(&s->cond);
    pthread_mutex_unlock(&s->mtx);
@@ -875,13 +937,16 @@ sync_clone(struct util_sync_provider *p)
 /* ---- called by the CS path (ac_darwin_drm.c) ---- */
 
 int
-acd_sync_cs_wait_ready(struct util_sync_provider *p, uint32_t target_ring_mask, uint32_t handle, uint64_t point,
-                       uint64_t timeout_ns)
+acd_sync_cs_wait_ready_ex(struct util_sync_provider *p, uint32_t target_ring_mask, uint32_t handle, uint64_t point,
+                          uint64_t timeout_ns, bool *out_cross_ring)
 {
    struct acd_sync *s = to_sync(p);
    const uint64_t deadline = now_mono_ns() + timeout_ns;
    bool final_poll = false;
    uint32_t rr = 0;
+
+   if (out_cross_ring)
+      *out_cross_ring = false;
 
    pthread_mutex_lock(&s->mtx);
    for (;;) {
@@ -891,6 +956,8 @@ acd_sync_cs_wait_ready(struct util_sync_provider *p, uint32_t target_ring_mask, 
          return -EINVAL;
       }
       if (o->khandle && point > 0) {
+         if (out_cross_ring)
+            *out_cross_ring = true;
          fold(s, o);
          if (o->point >= point) {
             pthread_mutex_unlock(&s->mtx);
@@ -917,16 +984,21 @@ acd_sync_cs_wait_ready(struct util_sync_provider *p, uint32_t target_ring_mask, 
             pthread_mutex_lock(&s->mtx);
             struct acd_syncobj *o2 = lookup(s, handle);
             if (o2 && o2->khandle == kh) {
-               if (cur_val > o2->point)
+               if (cur_val > o2->point) {
                   o2->point = cur_val;
-               if (sat && point > o2->point)
+                  o2->last_tl_ring_mask = 0u;
+               }
+               if (sat && point > o2->point) {
                   o2->point = point;
+                  o2->last_tl_ring_mask = 0u;
+               }
             }
             continue;
          }
+         const uint64_t cap_ns = s->be.tl_signal ? RDNA4N_WAIT_CAP_NS : ACD_SYNC_POLL_NS;
          uint64_t slice = deadline - now;
-         if (slice > ACD_SYNC_POLL_NS)
-            slice = ACD_SYNC_POLL_NS;
+         if (slice > cap_ns)
+            slice = cap_ns;
          pthread_mutex_unlock(&s->mtx);
          bool sat = false;
          uint64_t cur_val = 0;
@@ -936,16 +1008,25 @@ acd_sync_cs_wait_ready(struct util_sync_provider *p, uint32_t target_ring_mask, 
          pthread_mutex_lock(&s->mtx);
          struct acd_syncobj *o2 = lookup(s, handle);
          if (o2 && o2->khandle == kh) {
-            if (cur_val > o2->point)
+            if (cur_val > o2->point) {
                o2->point = cur_val;
-            if (sat && point > o2->point)
+               o2->last_tl_ring_mask = 0u;
+            }
+            if (sat && point > o2->point) {
                o2->point = point;
+               o2->last_tl_ring_mask = 0u;
+            }
          }
          continue;
       }
       uint64_t seq[ACD_NUM_RINGS];
       enum pstate st = point_state(s, o, point, seq);
       if (st == P_DONE) {
+         if (out_cross_ring) {
+            const uint32_t prod_mask = (point == 0) ? o->last_ring_mask : o->last_tl_ring_mask;
+            if (prod_mask == 0u || prod_mask != target_ring_mask || (prod_mask & (prod_mask - 1u)) != 0u)
+               *out_cross_ring = true;
+         }
          pthread_mutex_unlock(&s->mtx);
          return 0;
       }
@@ -955,6 +1036,8 @@ acd_sync_cs_wait_ready(struct util_sync_provider *p, uint32_t target_ring_mask, 
             pthread_mutex_unlock(&s->mtx);
             return 0;
          }
+         if (out_cross_ring)
+            *out_cross_ring = true;
          /* Cross-ring (or gang) dependency: wait for producer ring(s) to retire before submit. */
          if (!s->be.wait_seq) {
             pthread_mutex_unlock(&s->mtx);
@@ -1022,6 +1105,13 @@ acd_sync_cs_wait_ready(struct util_sync_provider *p, uint32_t target_ring_mask, 
       dl.tv_nsec = ns % 1000000000ull;
       pthread_cond_timedwait(&s->cond, &s->mtx, &dl);
    }
+}
+
+int
+acd_sync_cs_wait_ready(struct util_sync_provider *p, uint32_t target_ring_mask, uint32_t handle, uint64_t point,
+                       uint64_t timeout_ns)
+{
+   return acd_sync_cs_wait_ready_ex(p, target_ring_mask, handle, point, timeout_ns, NULL);
 }
 
 static bool
@@ -1140,6 +1230,8 @@ acd_sync_cs_attach_pair(struct util_sync_provider *p, uint32_t handle, uint64_t 
    if (point == 0) {
       o->bin_cpu = false;
       memcpy(o->bin_seq, pair, sizeof(o->bin_seq));
+      o->bin_retired_mask = 0u;
+      o->last_ring_mask = 0u;
    } else {
       fold(s, o);
       if (o->tl_n == o->tl_cap) {
@@ -1155,6 +1247,7 @@ acd_sync_cs_attach_pair(struct util_sync_provider *p, uint32_t handle, uint64_t 
       struct acd_tl_entry *entry = &o->tl[o->tl_n++];
       entry->point = point;
       memcpy(entry->seq, pair, sizeof(entry->seq));
+      entry->ring_mask = pending_mask(pair);
    }
    pthread_cond_broadcast(&s->cond);
    pthread_mutex_unlock(&s->mtx);

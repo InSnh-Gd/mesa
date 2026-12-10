@@ -124,6 +124,12 @@ acd_abi_at_least(uint32_t major, uint32_t minor, uint32_t req_major, uint32_t re
 #define ACD_MIN_BOS                256u
 #define ACD_MAX_BOS_CAP            65536u
 
+#define ACD_KEXT_RING_GFX          0u
+#define ACD_KEXT_RING_COMPUTE      1u
+#define ACD_KEXT_RING_VCN          2u
+#define ACD_KEXT_RING_SDMA         3u
+#define ACD_KEXT_NUM_RINGS         4u
+
 struct acd_kext_ops {
    /* IOConnectCallMethod; returns the kern_return_t / IOReturn. */
    int (*call)(void *ctx, uint32_t sel, const uint64_t *scalar_in, uint32_t n_scalar_in,
@@ -307,6 +313,10 @@ int acd_kext_wait_seq(struct acd_kext *k, uint64_t seq, uint64_t rel_ns, bool *b
 /* Loops WaitSeq in <= 2 s slices to an absolute CLOCK_MONOTONIC deadline
  * (or ACD_TIMEOUT_INFINITE). *busy = 1 when the deadline passed first. */
 int acd_kext_wait_deadline(struct acd_kext *k, uint64_t seq, uint64_t abs_deadline_ns, bool *busy);
+/* True when the per-session read-only WB seqno page (0x80000001) is mapped and validated. */
+bool acd_kext_has_seqno_ro_page(const struct acd_kext *k);
+/* Zero-syscall live retired raw seqno peek for ring (0..ACD_KEXT_NUM_RINGS-1); returns 0 if unavailable or hung. */
+uint64_t acd_kext_peek_retired(struct acd_kext *k, uint32_t ring);
 
 /* ---- ABI 1.1 scanout (needs hello.minor >= 1) ---- */
 int acd_kext_scan_query(struct acd_kext *k, struct rdna4n_scan_query *q);

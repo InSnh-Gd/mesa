@@ -72,6 +72,25 @@ acd_umq_should_enable(uint32_t info_flags)
    return (info_flags & RDNA4N_CAP_MES_UMQ) != 0u && acd_umq_env_enabled();
 }
 
+bool
+acd_umq_l2_coherence_opt_enabled(void)
+{
+   const char *v = getenv("GARNET_UMQ_L2_COHERENCE_OPT");
+   if (v && v[0] == '0' && v[1] == '\0')
+      return false;
+   return true;
+}
+
+static void
+umq_note_retired(struct acd_umq_queue *q, uint64_t raw_val)
+{
+   uint64_t cur = __atomic_load_n(&q->last_retired, __ATOMIC_RELAXED);
+   while (raw_val > cur &&
+          !__atomic_compare_exchange_n(&q->last_retired, &cur, raw_val, false,
+                                       __ATOMIC_RELEASE, __ATOMIC_RELAXED))
+      ;
+}
+
 static uint32_t
 emit_release_mem64(uint32_t *out, uint64_t addr_va, uint64_t val)
 {
@@ -87,10 +106,10 @@ emit_release_mem64(uint32_t *out, uint64_t addr_va, uint64_t val)
 }
 
 uint32_t
-acd_umq_build_submit_dwords(uint32_t *out, uint32_t cap, uint32_t queue_type,
-                            const struct rdna4n_cs_ib *ibs, uint32_t n_ibs,
-                            bool has_user_fence, uint64_t user_fence_va, uint64_t user_fence_val,
-                            uint64_t seq_fence_va, uint64_t seq_fence_val)
+acd_umq_build_submit_dwords_ex(uint32_t *out, uint32_t cap, uint32_t queue_type,
+                               const struct rdna4n_cs_ib *ibs, uint32_t n_ibs,
+                               bool has_user_fence, uint64_t user_fence_va, uint64_t user_fence_val,
+                               uint64_t seq_fence_va, uint64_t seq_fence_val, uint32_t submit_flags)
 {
    if (!out || !ibs || n_ibs == 0u || n_ibs > RDNA4N_MAX_IBS)
       return 0u;
@@ -102,7 +121,12 @@ acd_umq_build_submit_dwords(uint32_t *out, uint32_t cap, uint32_t queue_type,
       return 0u;
 
    const bool is_compute = (queue_type == RDNA4N_UMQ_TYPE_COMPUTE);
-   const uint32_t preamble_dw = 2u /* HDP_FLUSH */ + (is_compute ? 8u : 10u) /* ACQUIRE_MEM [+ PFP_SYNC_ME] */;
+   const bool full_gl2 = !is_compute || (submit_flags & ACD_UMQ_SUBMIT_F_FULL_GL2_SYNC) != 0u;
+   /* Preamble:
+    * - GFX or full-GL2 compute: HDP_FLUSH (2) + ACQUIRE_MEM(GL2_WB|GL2_INV|L0) (8) [+ PFP_SYNC_ME (2)]
+    * - Consecutive compute (GL2-preserving): HDP_FLUSH (2) + EVENT_WRITE(CS_PARTIAL_FLUSH) (2)
+    *   + ACQUIRE_MEM(L0_ONLY) (8) = 12 dw. */
+   const uint32_t preamble_dw = is_compute ? (full_gl2 ? 10u : 12u) : 12u;
    const uint32_t raw_dw = preamble_dw + n_ibs * 4u + (has_user_fence ? 8u : 0u) + 8u;
    const uint32_t aligned_dw = (raw_dw + (ACD_UMQ_RPTR_BLOCK_DWORDS - 1u)) & ~(ACD_UMQ_RPTR_BLOCK_DWORDS - 1u);
    if (cap < aligned_dw)
@@ -114,9 +138,15 @@ acd_umq_build_submit_dwords(uint32_t *out, uint32_t cap, uint32_t queue_type,
                                         : ACD_PM4_IB_INHERIT_VMID_PFP;
    uint32_t k = 0u;
 
-   /* Flush BAR0 WC writes from NBIF HDP and invalidate GL2/GLV/GLK/GLI caches before IB fetch. */
+   /* Always flush BAR0 WC writes from NBIF HDP before IB fetch. */
    out[k++] = ACD_PM4_HDP_FLUSH;
    out[k++] = 0u;
+   if (is_compute && !full_gl2) {
+      /* Drain prior compute waves on MEC (UNORD_DISPATCH) and invalidate on-chip L0/I$
+       * caches while preserving clean lines in the 4 MiB GL2 cache. */
+      out[k++] = ACD_PM4_EVENT_WRITE;
+      out[k++] = ACD_PM4_EVENT_CS_PARTIAL_FLUSH;
+   }
    out[k++] = ACD_PM4_ACQUIRE_MEM;
    out[k++] = 0u;
    out[k++] = 0xFFFFFFFFu;
@@ -124,7 +154,7 @@ acd_umq_build_submit_dwords(uint32_t *out, uint32_t cap, uint32_t queue_type,
    out[k++] = 0u;
    out[k++] = 0u;
    out[k++] = 10u;
-   out[k++] = ACD_PM4_GFX12_GCR_CNTL;
+   out[k++] = full_gl2 ? ACD_PM4_GFX12_GCR_CNTL : ACD_PM4_GFX12_GCR_CNTL_L0_ONLY;
    if (!is_compute) {
       out[k++] = ACD_PM4_PFP_SYNC_ME;
       out[k++] = 0u;
@@ -150,6 +180,17 @@ acd_umq_build_submit_dwords(uint32_t *out, uint32_t cap, uint32_t queue_type,
       out[k++] = ACD_PM4_NOP1;
 
    return k;
+}
+
+uint32_t
+acd_umq_build_submit_dwords(uint32_t *out, uint32_t cap, uint32_t queue_type,
+                            const struct rdna4n_cs_ib *ibs, uint32_t n_ibs,
+                            bool has_user_fence, uint64_t user_fence_va, uint64_t user_fence_val,
+                            uint64_t seq_fence_va, uint64_t seq_fence_val)
+{
+   return acd_umq_build_submit_dwords_ex(out, cap, queue_type, ibs, n_ibs, has_user_fence, user_fence_va,
+                                         user_fence_val, seq_fence_va, seq_fence_val,
+                                         ACD_UMQ_SUBMIT_F_FULL_GL2_SYNC);
 }
 
 static void
@@ -249,10 +290,12 @@ acd_umq_mgr_init(struct acd_umq_mgr *m, struct acd_kext *kext, struct amdgpu_va_
    for (uint32_t i = 0; i < ACD_UMQ_NUM_QUEUES; i++) {
       pthread_mutex_init(&m->q[i].lock, NULL);
       m->q[i].queue_type = i;
+      m->q[i].needs_full_gl2_sync = true;
    }
    m->kext = kext;
    m->va_mgr = va_mgr;
    m->enabled = (kext != NULL && va_mgr != NULL) && acd_umq_should_enable(info_flags);
+   m->l2_coherence_opt = acd_umq_l2_coherence_opt_enabled();
 }
 
 static void
@@ -319,6 +362,7 @@ acd_umq_mgr_teardown(struct acd_umq_mgr *m)
       q->wptr_cpu = NULL;
       q->fence_cpu = NULL;
       q->wptr = 0;
+      __atomic_store_n(&q->needs_full_gl2_sync, true, __ATOMIC_RELEASE);
       /* Release UMQ BOs/VAs only AFTER UMQ_DESTROY unpins them in the kernel. */
       umq_bo_destroy(m, &q->eop_bo);
       umq_bo_destroy(m, &q->ctrl_bo);
@@ -438,6 +482,7 @@ acd_umq_ensure_queue(struct acd_umq_mgr *m, uint32_t queue_type)
    /* Preserve monotonic seqno across teardown/re-init so old syncobjs never collide. */
    __atomic_store_n(q->fence_cpu, q->emitted_seq, __ATOMIC_RELEASE);
    q->wptr = 0;
+   __atomic_store_n(&q->needs_full_gl2_sync, true, __ATOMIC_RELEASE);
    __atomic_store_n(&q->active, true, __ATOMIC_RELEASE);
 
    pthread_mutex_unlock(&q->lock);
@@ -460,6 +505,39 @@ acd_umq_last_seq(struct acd_umq_mgr *m, uint32_t queue_type)
       return 0ull;
    const uint64_t seq = __atomic_load_n(&m->q[queue_type].emitted_seq, __ATOMIC_ACQUIRE);
    return seq ? (umq_seq_tag(queue_type) | seq) : 0ull;
+}
+
+uint64_t
+acd_umq_peek_retired(struct acd_umq_mgr *m, uint32_t queue_type)
+{
+   if (!m || queue_type >= ACD_UMQ_NUM_QUEUES)
+      return 0ull;
+   struct acd_umq_queue *q = &m->q[queue_type];
+   if (__atomic_load_n(&q->hung, __ATOMIC_ACQUIRE))
+      return 0ull;
+   /* Non-blocking trylock synchronizes with teardown unmapping ctrl_bo without stalling. */
+   if (pthread_mutex_trylock(&q->lock) == 0) {
+      uint64_t cur = __atomic_load_n(&q->last_retired, __ATOMIC_ACQUIRE);
+      if (q->active && q->fence_cpu) {
+         const uint64_t live = __atomic_load_n(q->fence_cpu, __ATOMIC_ACQUIRE);
+         if (live > cur) {
+            umq_note_retired(q, live);
+            cur = live;
+         }
+      }
+      pthread_mutex_unlock(&q->lock);
+      return cur;
+   }
+   return __atomic_load_n(&q->last_retired, __ATOMIC_ACQUIRE);
+}
+
+void
+acd_umq_mark_gl2_dirty(struct acd_umq_mgr *m)
+{
+   if (!m)
+      return;
+   for (uint32_t i = 0; i < ACD_UMQ_NUM_QUEUES; i++)
+      __atomic_store_n(&m->q[i].needs_full_gl2_sync, true, __ATOMIC_RELEASE);
 }
 
 static int
@@ -485,8 +563,8 @@ umq_wait_ring_space(struct acd_umq_mgr *m, struct acd_umq_queue *q, uint32_t nee
 }
 
 int
-acd_umq_submit(struct acd_umq_mgr *m, uint32_t queue_type, const struct rdna4n_cs_ib *ibs, uint32_t n_ibs,
-               bool has_user_fence, uint64_t user_fence_va, uint64_t *out_seq)
+acd_umq_submit_ex(struct acd_umq_mgr *m, uint32_t queue_type, const struct rdna4n_cs_ib *ibs, uint32_t n_ibs,
+                  bool has_user_fence, uint64_t user_fence_va, uint32_t submit_flags, uint64_t *out_seq)
 {
    if (!m || !ibs || n_ibs == 0u || !out_seq || queue_type >= ACD_UMQ_NUM_QUEUES)
       return -EINVAL;
@@ -519,6 +597,11 @@ acd_umq_submit(struct acd_umq_mgr *m, uint32_t queue_type, const struct rdna4n_c
       return -ECANCELED;
    }
 
+   const bool dirty = __atomic_exchange_n(&q->needs_full_gl2_sync, false, __ATOMIC_ACQ_REL);
+   const bool first_chunk_full_gl2 =
+      !m->l2_coherence_opt || queue_type != RDNA4N_UMQ_TYPE_COMPUTE || q->emitted_seq == 0ull ||
+      (submit_flags & ACD_UMQ_SUBMIT_F_FULL_GL2_SYNC) != 0u || dirty;
+
    uint32_t pkt[RDNA4N_MAX_IBS * 4u + 40u];
    uint64_t last_tagged = 0;
 
@@ -529,17 +612,24 @@ acd_umq_submit(struct acd_umq_mgr *m, uint32_t queue_type, const struct rdna4n_c
       const bool last = (off + n == n_ibs);
       const uint64_t next_raw = q->emitted_seq + 1ull;
       const uint64_t next_tagged = tag | next_raw;
+      const bool chunk_full_gl2 = (off == 0u) ? first_chunk_full_gl2
+                                              : (!m->l2_coherence_opt || queue_type != RDNA4N_UMQ_TYPE_COMPUTE);
+      const uint32_t chunk_flags = chunk_full_gl2 ? ACD_UMQ_SUBMIT_F_FULL_GL2_SYNC : 0u;
 
-      const uint32_t ndw = acd_umq_build_submit_dwords(pkt, (uint32_t)(sizeof(pkt) / sizeof(pkt[0])), queue_type,
-                                                       ibs + off, n, last && has_user_fence, user_fence_va,
-                                                       next_tagged, fence_va, next_raw);
+      const uint32_t ndw = acd_umq_build_submit_dwords_ex(pkt, (uint32_t)(sizeof(pkt) / sizeof(pkt[0])), queue_type,
+                                                          ibs + off, n, last && has_user_fence, user_fence_va,
+                                                          next_tagged, fence_va, next_raw, chunk_flags);
       if (ndw == 0u) {
+         if (off == 0u && dirty)
+            __atomic_store_n(&q->needs_full_gl2_sync, true, __ATOMIC_RELEASE);
          pthread_mutex_unlock(&q->lock);
          return -EINVAL;
       }
 
       r = umq_wait_ring_space(m, q, ndw);
       if (r) {
+         if (off == 0u && dirty)
+            __atomic_store_n(&q->needs_full_gl2_sync, true, __ATOMIC_RELEASE);
          pthread_mutex_unlock(&q->lock);
          return r;
       }
@@ -562,6 +652,13 @@ acd_umq_submit(struct acd_umq_mgr *m, uint32_t queue_type, const struct rdna4n_c
    pthread_mutex_unlock(&q->lock);
    *out_seq = last_tagged;
    return 0;
+}
+
+int
+acd_umq_submit(struct acd_umq_mgr *m, uint32_t queue_type, const struct rdna4n_cs_ib *ibs, uint32_t n_ibs,
+               bool has_user_fence, uint64_t user_fence_va, uint64_t *out_seq)
+{
+   return acd_umq_submit_ex(m, queue_type, ibs, n_ibs, has_user_fence, user_fence_va, 0u, out_seq);
 }
 
 int
@@ -593,6 +690,8 @@ acd_umq_wait_seq(struct acd_umq_mgr *m, uint64_t seq, uint64_t rel_ns, bool *bus
       return -EINVAL;
 
    uint64_t cur = __atomic_load_n(q->fence_cpu, __ATOMIC_ACQUIRE);
+   if (cur)
+      umq_note_retired(q, cur);
    if (target == 0ull || cur >= target) {
       *busy = false;
       if (retired)
@@ -621,6 +720,7 @@ acd_umq_wait_seq(struct acd_umq_mgr *m, uint64_t seq, uint64_t rel_ns, bool *bus
       }
       cur = __atomic_load_n(q->fence_cpu, __ATOMIC_ACQUIRE);
       if (cur >= target) {
+         umq_note_retired(q, cur);
          *busy = false;
          if (retired)
             *retired = tag | cur;
@@ -628,6 +728,8 @@ acd_umq_wait_seq(struct acd_umq_mgr *m, uint64_t seq, uint64_t rel_ns, bool *bus
       }
       const uint64_t now = acd_kext_now_ns(m->kext);
       if (now - start >= rel_ns) {
+         if (cur)
+            umq_note_retired(q, cur);
          *busy = true;
          if (retired)
             *retired = tag | cur;
@@ -642,10 +744,14 @@ acd_umq_wait_seq(struct acd_umq_mgr *m, uint64_t seq, uint64_t rel_ns, bool *bus
             return -ETIME;
          }
       }
-      if (iter < 64u)
+      if (iter < 256u)
          umq_cpu_pause();
-      else if (iter < 256u)
+      else if (iter < 512u)
          sched_yield();
+      else if (iter < 560u)
+         usleep(20);
+      else if (iter < 640u)
+         usleep(50);
       else
          usleep(200);
    }

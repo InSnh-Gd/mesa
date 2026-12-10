@@ -201,6 +201,29 @@ acd_backend_wait_seq(void *ctx, uint64_t seq, uint64_t rel_ns, bool *busy, uint6
    return r;
 }
 
+static uint64_t
+acd_backend_peek_retired(void *ctx, uint32_t ring)
+{
+   struct acd_core *c = ctx;
+   switch (ring) {
+   case ACD_RING_GFX:
+      return acd_kext_peek_retired(c->kext, ACD_KEXT_RING_GFX);
+   case ACD_RING_COMPUTE:
+      return acd_kext_peek_retired(c->kext, ACD_KEXT_RING_COMPUTE);
+   case ACD_RING_VCN:
+      return acd_kext_peek_retired(c->kext, ACD_KEXT_RING_VCN);
+   case ACD_RING_UMQ_GFX:
+      return acd_umq_peek_retired(&c->umq, RDNA4N_UMQ_TYPE_GFX);
+   case ACD_RING_UMQ_COMPUTE:
+      return acd_umq_peek_retired(&c->umq, RDNA4N_UMQ_TYPE_COMPUTE);
+   case ACD_RING_SDMA:
+   default:
+      /* Multi-slot SDMA seqnos may complete out of order across slots; never advance a
+       * single monotonic watermark past older in-flight SDMA submissions. */
+      return 0ull;
+   }
+}
+
 static int
 acd_backend_tl_create(void *ctx, uint64_t initial_value, uint32_t flags, uint32_t *out_khandle)
 {
@@ -445,7 +468,11 @@ acd_core_create(bool host_bo, struct acd_core **out)
       return r;
    }
 
-   struct acd_sync_backend be = {.wait_seq = acd_backend_wait_seq, .ctx = c};
+   struct acd_sync_backend be = {
+      .wait_seq = acd_backend_wait_seq,
+      .peek_retired = acd_backend_peek_retired,
+      .ctx = c,
+   };
    if (c->kext && (c->info_flags & RDNA4N_CAP_TIMELINE_SYNCOBJ)) {
       be.tl_create = acd_backend_tl_create;
       be.tl_destroy = acd_backend_tl_destroy;
@@ -903,6 +930,7 @@ acd_cmd_gem_va(struct acd_device *dev, struct drm_amdgpu_gem_va *va)
    r = acd_kext_gem_va(dev->core->kext, va);
    if (r)
       return r;
+   acd_umq_mark_gl2_dirty(&dev->core->umq);
 
    /* Track simple offset-0 BO mappings so UMQ submits can resolve user-fence GPU VAs. */
    if (va->handle && !(va->flags & AMDGPU_VM_PAGE_PRT) && dev->core->bos && va->handle < dev->core->max_bos) {
@@ -1078,6 +1106,7 @@ acd_cmd_cs(struct acd_device *dev, union drm_amdgpu_cs *cs)
 
    uint64_t gpu_wait_seqs[RDNA4N_SDMA_MAX_WAIT_DEPS] = {0};
    uint32_t n_gpu_wait_seqs = 0;
+   bool comp_umq_full_gl2 = false;
 
    /* SYNCOBJ_IN / TIMELINE_WAIT: same-ring dependencies are FIFO-ordered in hardware; cross-ring
     * (or gang) dependencies wait for the producer ring's seqno to retire before kicking the consumer.
@@ -1098,13 +1127,17 @@ acd_cmd_cs(struct acd_device *dev, union drm_amdgpu_cs *cs)
       for (uint32_t i = 0; i < plan.n_waits && !r; i++) {
          if (use_tl_submit && plan.waits[i].point > 0 && acd_sync_get_khandle(dev->sync, plan.waits[i].handle))
             continue;
-         r = acd_sync_cs_wait_ready(dev->sync, target_ring_mask, plan.waits[i].handle, plan.waits[i].point,
-                                    ACD_CS_DEP_TIMEOUT_NS);
+         bool cross_ring = false;
+         r = acd_sync_cs_wait_ready_ex(dev->sync, target_ring_mask, plan.waits[i].handle, plan.waits[i].point,
+                                       ACD_CS_DEP_TIMEOUT_NS, &cross_ring);
+         if (cross_ring)
+            comp_umq_full_gl2 = true;
       }
    }
 
    uint64_t seq = 0, aux_seq = 0;
    bool tl_deferred = false;
+   bool pure_comp_umq = false;
    if (!r) {
       if (is_sdma_submit) {
          r = acd_kext_sdma_submit(dev->core->kext, &plan, gpu_wait_seqs, n_gpu_wait_seqs,
@@ -1155,8 +1188,10 @@ acd_cmd_cs(struct acd_device *dev, union drm_amdgpu_cs *cs)
          r = acd_umq_submit(&dev->core->umq, RDNA4N_UMQ_TYPE_GFX, plan.ibs, plan.n_ibs,
                             plan.has_fence, user_fence_va, &seq);
       } else if (n_video == 0 && n_gfx == 0 && n_comp == plan.n_ibs && use_umq_comp) {
-         r = acd_umq_submit(&dev->core->umq, RDNA4N_UMQ_TYPE_COMPUTE, plan.ibs, plan.n_ibs,
-                            plan.has_fence, user_fence_va, &seq);
+         pure_comp_umq = true;
+         r = acd_umq_submit_ex(&dev->core->umq, RDNA4N_UMQ_TYPE_COMPUTE, plan.ibs, plan.n_ibs,
+                               plan.has_fence, user_fence_va,
+                               comp_umq_full_gl2 ? ACD_UMQ_SUBMIT_F_FULL_GL2_SYNC : 0u, &seq);
       } else if (n_video == 0 && n_gfx > 0 && n_comp > 0 && (use_umq_gfx || use_umq_comp)) {
          struct rdna4n_cs_ib *comp_ibs = malloc((size_t)n_comp * sizeof(*comp_ibs));
          struct rdna4n_cs_ib *gfx_ibs = malloc((size_t)n_gfx * sizeof(*gfx_ibs));
@@ -1171,8 +1206,8 @@ acd_cmd_cs(struct acd_device *dev, union drm_amdgpu_cs *cs)
                   gfx_ibs[gi++] = plan.ibs[i];
             }
             if (use_umq_comp) {
-               r = acd_umq_submit(&dev->core->umq, RDNA4N_UMQ_TYPE_COMPUTE, comp_ibs, n_comp,
-                                  false, 0, &aux_seq);
+               r = acd_umq_submit_ex(&dev->core->umq, RDNA4N_UMQ_TYPE_COMPUTE, comp_ibs, n_comp,
+                                     false, 0, ACD_UMQ_SUBMIT_F_FULL_GL2_SYNC, &aux_seq);
             } else {
                struct acd_cs_plan cplan = {.ctx_id = plan.ctx_id, .ibs = comp_ibs, .n_ibs = n_comp};
                r = acd_kext_submit(dev->core->kext, &cplan, &aux_seq);
@@ -1200,6 +1235,8 @@ acd_cmd_cs(struct acd_device *dev, union drm_amdgpu_cs *cs)
          r = acd_kext_submit_ex(dev->core->kext, &plan, &seq, &aux_seq);
       }
    }
+   if (!r && !pure_comp_umq)
+      acd_umq_mark_gl2_dirty(&dev->core->umq);
    if (!r) {
       const uint64_t cseq =
          (aux_seq != 0ull && aux_seq != RDNA4N_SEQ_LAST && !(aux_seq & ACD_SEQ_RING_UMQ) &&
@@ -1650,6 +1687,7 @@ acd_bo_cpu_map(acd_device_handle dev, amdgpu_bo_handle bo, void **cpu)
    if (!r) {
       bo->cpu_refs++;
       *cpu = bo->cpu;
+      acd_umq_mark_gl2_dirty(&dev->core->umq);
    }
    pthread_mutex_unlock(&dev->core->bo_lock);
    return r;
@@ -1734,6 +1772,7 @@ acd_create_bo_from_user_mem(acd_device_handle dev, void *cpu, uint64_t size, amd
       free(b);
       return -EIO;
    }
+   acd_umq_mark_gl2_dirty(&dev->core->umq);
    *bo = b;
    return 0;
 }
@@ -1773,6 +1812,7 @@ acd_bo_import_handle(acd_device_handle dev, uint32_t bo_handle, uint64_t bo_size
       free(b);
       return -EEXIST;
    }
+   acd_umq_mark_gl2_dirty(&dev->core->umq);
    *bo = b;
    return 0;
 }
@@ -1818,6 +1858,7 @@ acd_submit_pm4_timeline(acd_device_handle dev, const struct acd_cs_plan *plan,
 
    /* Route eligible 0-wait / 0-signal PM4 submissions through Same-VMID UMQ. */
    if (num_waits == 0u && num_signals == 0u && !plan->has_fence && core->umq.enabled) {
+      bool had_kern_drain = false;
       if (core->last_pm4_kern_seq[qtype] != 0ull) {
          const uint64_t dl = acd_kext_now_ns(core->kext) + ACD_CS_DEP_TIMEOUT_NS;
          bool busy = false;
@@ -1827,11 +1868,15 @@ acd_submit_pm4_timeline(acd_device_handle dev, const struct acd_cs_plan *plan,
             return dr ? dr : -ETIME;
          }
          core->last_pm4_kern_seq[qtype] = 0ull;
+         had_kern_drain = true;
       }
       if (acd_umq_ensure_queue(&core->umq, qtype) == 0) {
          uint64_t umq_seq = 0ull;
-         int r = acd_umq_submit(&core->umq, qtype, plan->ibs, plan->n_ibs, false, 0ull, &umq_seq);
+         int r = acd_umq_submit_ex(&core->umq, qtype, plan->ibs, plan->n_ibs, false, 0ull,
+                                   had_kern_drain ? ACD_UMQ_SUBMIT_F_FULL_GL2_SYNC : 0u, &umq_seq);
          if (r == 0) {
+            if (qtype != RDNA4N_UMQ_TYPE_COMPUTE)
+               acd_umq_mark_gl2_dirty(&core->umq);
             out->seqno = umq_seq;
             out->flags = 0u;
             pthread_mutex_unlock(&core->pm4_lock);
@@ -1880,6 +1925,9 @@ acd_submit_pm4_timeline(acd_device_handle dev, const struct acd_cs_plan *plan,
             core->last_pm4_kern_seq[qtype] = seq;
       }
    }
+
+   if (r == 0)
+      acd_umq_mark_gl2_dirty(&core->umq);
 
    if (r == 0 && is_comp && out->seqno != 0ull && out->seqno != RDNA4N_SEQ_LAST &&
        (out->seqno & RDNA4N_SEQ_RING_COMPUTE) != 0ull) {

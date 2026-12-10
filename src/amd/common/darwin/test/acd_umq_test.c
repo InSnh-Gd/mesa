@@ -530,6 +530,219 @@ test_umq_syncobj_cross_ring(void)
    sync->finalize(sync);
 }
 
+/* ---- 7. GL2-preserving consecutive compute UMQ submits, kill-switch, & peek_retired ---- */
+static void
+test_umq_l2_coherence_opt(void)
+{
+   unsetenv("GARNET_NO_UMQ");
+   unsetenv("GARNET_UMQ");
+   unsetenv("GARNET_UMQ_L2_COHERENCE_OPT");
+   CHECK(acd_umq_l2_coherence_opt_enabled());
+   setenv("GARNET_UMQ_L2_COHERENCE_OPT", "0", 1);
+   CHECK(!acd_umq_l2_coherence_opt_enabled());
+   setenv("GARNET_UMQ_L2_COHERENCE_OPT", "1", 1);
+   CHECK(acd_umq_l2_coherence_opt_enabled());
+   unsetenv("GARNET_UMQ_L2_COHERENCE_OPT");
+
+   /* Pure packet builder: compute L0-only vs full GL2, GFX always full GL2. */
+   uint32_t pkt[64];
+   struct rdna4n_cs_ib ib = {
+      .va_start = 0x500000ull,
+      .ib_bytes = 64u,
+      .ip_type = AMDGPU_HW_IP_COMPUTE,
+   };
+   uint32_t n = acd_umq_build_submit_dwords_ex(pkt, 64, RDNA4N_UMQ_TYPE_COMPUTE, &ib, 1,
+                                               false, 0, 0, 0x200080ull, 2ull, 0u);
+   CHECK(n == 24u && (n % ACD_UMQ_RPTR_BLOCK_DWORDS) == 0u);
+   CHECK(pkt[0] == ACD_PM4_HDP_FLUSH && pkt[1] == 0u);
+   CHECK(pkt[2] == ACD_PM4_EVENT_WRITE && pkt[3] == ACD_PM4_EVENT_CS_PARTIAL_FLUSH);
+   CHECK(pkt[4] == ACD_PM4_ACQUIRE_MEM && pkt[7] == 0x000000FFu && pkt[11] == ACD_PM4_GFX12_GCR_CNTL_L0_ONLY);
+   CHECK(pkt[12] == ACD_PM4_INDIRECT_BUFFER);
+   CHECK(pkt[15] == (ACD_PM4_IB_VALID | ACD_PM4_IB_INHERIT_VMID_MEC | 16u));
+   CHECK(pkt[16] == ACD_PM4_RELEASE_MEM);
+
+   ib.ip_type = AMDGPU_HW_IP_GFX;
+   n = acd_umq_build_submit_dwords_ex(pkt, 64, RDNA4N_UMQ_TYPE_GFX, &ib, 1,
+                                      false, 0, 0, 0x200080ull, 3ull, 0u);
+   CHECK(n == 24u && pkt[2] == ACD_PM4_ACQUIRE_MEM && pkt[9] == ACD_PM4_GFX12_GCR_CNTL);
+
+   /* Live ring emission: submit 1 full GL2 -> submit 2 L0-only -> dirty -> submit 3 full GL2 -> explicit flag. */
+   struct umq_fake f;
+   memset(&f, 0, sizeof(f));
+   f.reply_page_idx = 2u;
+   f.reply_map_handle = RDNA4N_MEM_UMQ_DOORBELL_PAGE;
+   struct acd_kext_ops ops = {.call = uf_call, .map = uf_map, .unmap = uf_unmap, .now_ns = uf_now};
+   struct acd_kext *k = acd_kext_create(&ops, &f);
+   struct amdgpu_va_manager *va_mgr = amdgpu_va_manager_alloc();
+   amdgpu_va_manager_init2(va_mgr, 0x100000ull, 0x7ffffffff000ull, 0, 0, 4096u, 0);
+
+   struct acd_umq_mgr mgr;
+   acd_umq_mgr_init(&mgr, k, va_mgr, RDNA4N_CAP_MES_UMQ);
+   CHECK(mgr.l2_coherence_opt);
+
+   ib.ip_type = AMDGPU_HW_IP_COMPUTE;
+   uint64_t s1 = 0, s2 = 0, s3 = 0, s4 = 0;
+   CHECK(acd_umq_submit(&mgr, RDNA4N_UMQ_TYPE_COMPUTE, &ib, 1, false, 0, &s1) == 0);
+   CHECK(mgr.q[RDNA4N_UMQ_TYPE_COMPUTE].ring_cpu[2] == ACD_PM4_ACQUIRE_MEM);
+   CHECK(mgr.q[RDNA4N_UMQ_TYPE_COMPUTE].ring_cpu[9] == ACD_PM4_GFX12_GCR_CNTL);
+
+   CHECK(acd_umq_submit(&mgr, RDNA4N_UMQ_TYPE_COMPUTE, &ib, 1, false, 0, &s2) == 0);
+   CHECK(mgr.q[RDNA4N_UMQ_TYPE_COMPUTE].ring_cpu[24 + 2] == ACD_PM4_EVENT_WRITE);
+   CHECK(mgr.q[RDNA4N_UMQ_TYPE_COMPUTE].ring_cpu[24 + 3] == ACD_PM4_EVENT_CS_PARTIAL_FLUSH);
+   CHECK(mgr.q[RDNA4N_UMQ_TYPE_COMPUTE].ring_cpu[24 + 4] == ACD_PM4_ACQUIRE_MEM);
+   CHECK(mgr.q[RDNA4N_UMQ_TYPE_COMPUTE].ring_cpu[24 + 11] == ACD_PM4_GFX12_GCR_CNTL_L0_ONLY);
+
+   acd_umq_mark_gl2_dirty(&mgr);
+   CHECK(acd_umq_submit(&mgr, RDNA4N_UMQ_TYPE_COMPUTE, &ib, 1, false, 0, &s3) == 0);
+   CHECK(mgr.q[RDNA4N_UMQ_TYPE_COMPUTE].ring_cpu[48 + 2] == ACD_PM4_ACQUIRE_MEM);
+   CHECK(mgr.q[RDNA4N_UMQ_TYPE_COMPUTE].ring_cpu[48 + 9] == ACD_PM4_GFX12_GCR_CNTL);
+
+   CHECK(acd_umq_submit_ex(&mgr, RDNA4N_UMQ_TYPE_COMPUTE, &ib, 1, false, 0,
+                           ACD_UMQ_SUBMIT_F_FULL_GL2_SYNC, &s4) == 0);
+   CHECK(mgr.q[RDNA4N_UMQ_TYPE_COMPUTE].ring_cpu[72 + 2] == ACD_PM4_ACQUIRE_MEM);
+   CHECK(mgr.q[RDNA4N_UMQ_TYPE_COMPUTE].ring_cpu[72 + 9] == ACD_PM4_GFX12_GCR_CNTL);
+
+   /* Lock-free peek_retired observes fence_cpu directly and survives teardown via last_retired. */
+   CHECK(acd_umq_peek_retired(&mgr, RDNA4N_UMQ_TYPE_COMPUTE) == 0ull);
+   *mgr.q[RDNA4N_UMQ_TYPE_COMPUTE].fence_cpu = 4ull;
+   CHECK(acd_umq_peek_retired(&mgr, RDNA4N_UMQ_TYPE_COMPUTE) == 4ull);
+   acd_umq_mgr_teardown(&mgr);
+   CHECK(acd_umq_peek_retired(&mgr, RDNA4N_UMQ_TYPE_COMPUTE) == 4ull);
+   acd_umq_mgr_fini(&mgr);
+
+   /* Kill-switch GARNET_UMQ_L2_COHERENCE_OPT=0 keeps full GL2 sync on consecutive compute submits. */
+   setenv("GARNET_UMQ_L2_COHERENCE_OPT", "0", 1);
+   acd_umq_mgr_init(&mgr, k, va_mgr, RDNA4N_CAP_MES_UMQ);
+   CHECK(!mgr.l2_coherence_opt);
+   CHECK(acd_umq_submit(&mgr, RDNA4N_UMQ_TYPE_COMPUTE, &ib, 1, false, 0, &s1) == 0);
+   CHECK(acd_umq_submit(&mgr, RDNA4N_UMQ_TYPE_COMPUTE, &ib, 1, false, 0, &s2) == 0);
+   CHECK(mgr.q[RDNA4N_UMQ_TYPE_COMPUTE].ring_cpu[24 + 2] == ACD_PM4_ACQUIRE_MEM);
+   CHECK(mgr.q[RDNA4N_UMQ_TYPE_COMPUTE].ring_cpu[24 + 9] == ACD_PM4_GFX12_GCR_CNTL);
+   *mgr.q[RDNA4N_UMQ_TYPE_COMPUTE].fence_cpu = 2ull;
+   acd_umq_mgr_fini(&mgr);
+   unsetenv("GARNET_UMQ_L2_COHERENCE_OPT");
+
+   amdgpu_va_manager_deinit(va_mgr);
+   free(va_mgr);
+   acd_kext_destroy(k);
+}
+
+/* ---- 8. Lock-free peek_retired, cross-ring tracking, and single kernel-timeline wait slice ---- */
+struct sync_opt_prog {
+   uint64_t live[ACD_NUM_RINGS];
+   unsigned wait_calls;
+   unsigned tl_wait_calls;
+   uint64_t last_tl_wait_rel;
+   uint64_t tl_val;
+};
+
+static int
+sync_opt_wait(void *ctx, uint64_t seq, uint64_t rel_ns, bool *busy, uint64_t *retired)
+{
+   struct sync_opt_prog *p = ctx;
+   (void)rel_ns;
+   p->wait_calls++;
+   uint32_t ring = (seq & ACD_SEQ_RING_UMQ)
+                      ? ((seq & RDNA4N_SEQ_RING_COMPUTE) ? ACD_RING_UMQ_COMPUTE : ACD_RING_UMQ_GFX)
+                      : ((seq & RDNA4N_SEQ_RING_COMPUTE) ? ACD_RING_COMPUTE : ACD_RING_GFX);
+   uint64_t tags = seq & (ACD_SEQ_RING_UMQ | RDNA4N_SEQ_RING_COMPUTE | RDNA4N_SEQ_RING_VCN);
+   *busy = (seq & ~tags) > p->live[ring];
+   *retired = tags | p->live[ring];
+   return 0;
+}
+
+static uint64_t
+sync_opt_peek(void *ctx, uint32_t ring)
+{
+   struct sync_opt_prog *p = ctx;
+   return ring < ACD_NUM_RINGS ? p->live[ring] : 0ull;
+}
+
+static int
+sync_opt_tl_signal(void *ctx, uint32_t khandle, uint64_t value)
+{
+   struct sync_opt_prog *p = ctx;
+   (void)khandle;
+   if (value > p->tl_val)
+      p->tl_val = value;
+   return 0;
+}
+
+static int
+sync_opt_tl_wait(void *ctx, uint32_t khandle, uint64_t target_value, uint64_t rel_ns,
+                 bool *satisfied, uint64_t *current_value)
+{
+   struct sync_opt_prog *p = ctx;
+   (void)khandle;
+   p->tl_wait_calls++;
+   p->last_tl_wait_rel = rel_ns;
+   p->tl_val = target_value;
+   *satisfied = true;
+   if (current_value)
+      *current_value = target_value;
+   return 0;
+}
+
+static void
+test_sync_peek_retired_and_single_ktl_slice(void)
+{
+   struct sync_opt_prog prog = {0};
+   struct acd_sync_backend be = {
+      .wait_seq = sync_opt_wait,
+      .peek_retired = sync_opt_peek,
+      .tl_signal = sync_opt_tl_signal,
+      .tl_wait = sync_opt_tl_wait,
+      .ctx = &prog,
+   };
+   struct util_sync_provider *sync = acd_sync_provider_create(&be);
+   CHECK(sync != NULL);
+
+   /* Already-retired UMQ compute seqno folds via peek_retired with ZERO wait_seq calls & no CPU wait. */
+   uint32_t h = 0;
+   CHECK(sync->create(sync, 0, &h) == 0);
+   const uint64_t ucomp_seq = ACD_SEQ_RING_UMQ | RDNA4N_SEQ_RING_COMPUTE | 5ull;
+   CHECK(acd_sync_cs_attach(sync, h, 0, ucomp_seq) == 0);
+   prog.live[ACD_RING_UMQ_COMPUTE] = 5ull;
+
+   uint64_t out_seqs[4] = {0};
+   uint32_t count = 0;
+   bool needs_cpu = true;
+   CHECK(acd_sync_cs_extract_wait_seqs(sync, 1u << ACD_RING_SDMA, h, 0, out_seqs, 4, &count, &needs_cpu) == 0);
+   CHECK(!needs_cpu && count == 0u && prog.wait_calls == 0u);
+
+   /* Same-ring retired binary syncobj reports cross_ring == false; CPU-signaled reports cross_ring == true. */
+   bool cross_ring = true;
+   CHECK(acd_sync_cs_wait_ready_ex(sync, 1u << ACD_RING_UMQ_COMPUTE, h, 0, 0, &cross_ring) == 0);
+   CHECK(!cross_ring && prog.wait_calls == 0u);
+   CHECK(acd_sync_cs_wait_ready_ex(sync, 1u << ACD_RING_UMQ_GFX, h, 0, 0, &cross_ring) == 0);
+   CHECK(cross_ring);
+
+   uint32_t h_cpu = 0;
+   CHECK(sync->create(sync, DRM_SYNCOBJ_CREATE_SIGNALED, &h_cpu) == 0);
+   cross_ring = false;
+   CHECK(acd_sync_cs_wait_ready_ex(sync, 1u << ACD_RING_UMQ_COMPUTE, h_cpu, 0, 0, &cross_ring) == 0);
+   CHECK(cross_ring);
+
+   /* Single kernel-backed timeline wait uses full RDNA4N_WAIT_CAP_NS slice instead of 20 ms cap. */
+   uint32_t h_ktl = 0;
+   CHECK(acd_sync_register_khandle(sync, 99u, 0ull, &h_ktl) == 0);
+   uint64_t pt = 10ull;
+   CHECK(sync->timeline_wait(sync, &h_ktl, &pt, 1, INT64_MAX, DRM_SYNCOBJ_WAIT_FLAGS_WAIT_ALL, NULL) == 0);
+   CHECK(prog.tl_wait_calls == 1u && prog.last_tl_wait_rel == RDNA4N_WAIT_CAP_NS);
+
+   /* Multi-handle wait stays capped at 1 ms to wake promptly on either handle. */
+   prog.tl_wait_calls = 0;
+   prog.last_tl_wait_rel = 0;
+   uint32_t h_ktl2 = 0;
+   CHECK(acd_sync_register_khandle(sync, 100u, 0ull, &h_ktl2) == 0);
+   uint32_t hs[2] = {h_ktl, h_ktl2};
+   uint64_t pts[2] = {20ull, 20ull};
+   CHECK(sync->timeline_wait(sync, hs, pts, 2, INT64_MAX, 0, NULL) == 0);
+   CHECK(prog.tl_wait_calls == 1u && prog.last_tl_wait_rel == 1000000ull);
+
+   sync->finalize(sync);
+}
+
 int
 main(void)
 {
@@ -539,6 +752,8 @@ main(void)
    test_umq_lifecycle_ring_doorbell_and_exec_pte();
    test_drm_abi21_userptr_and_umq_fallback();
    test_umq_syncobj_cross_ring();
+   test_umq_l2_coherence_opt();
+   test_sync_peek_retired_and_single_ktl_slice();
    printf("acd_umq_test: %d checks, %d failures\n", checks, failures);
    return failures != 0;
 }

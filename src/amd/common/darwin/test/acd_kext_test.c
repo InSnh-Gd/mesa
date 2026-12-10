@@ -57,6 +57,12 @@ struct fake {
    bool last_map_wc;
    uint64_t ts_ticks;
    bool short_ts_out;
+   struct rdna4n_session_seqno_page *seqno_page;
+   size_t seqno_map_size;
+   unsigned unmap_calls;
+   uint32_t last_unmap_handle;
+   unsigned close_calls;
+   bool unmapped_before_close;
 };
 
 static int
@@ -214,16 +220,45 @@ fake_map(void *ctx, uint32_t handle, bool write_combine, void **addr, size_t *si
    struct fake *f = ctx;
    f->last_map_handle = handle;
    f->last_map_wc = write_combine;
+   if (handle == RDNA4N_MEM_SEQNO_RO_PAGE && f->seqno_page) {
+      *addr = f->seqno_page;
+      *size = f->seqno_map_size ? f->seqno_map_size : sizeof(*f->seqno_page);
+      return f->next_kr;
+   }
    *addr = (void *)(uintptr_t)0x10000;
    *size = 4096;
    return f->next_kr;
+}
+
+static int
+fake_unmap(void *ctx, uint32_t handle, void *addr)
+{
+   struct fake *f = ctx;
+   (void)addr;
+   f->unmap_calls++;
+   f->last_unmap_handle = handle;
+   return 0;
+}
+
+static void
+fake_close(void *ctx)
+{
+   struct fake *f = ctx;
+   f->unmapped_before_close = (f->unmap_calls > 0u);
+   f->close_calls++;
 }
 
 static struct acd_kext *
 mk(struct fake *f)
 {
    memset(f, 0, sizeof(*f));
-   struct acd_kext_ops ops = {.call = fake_call, .map = fake_map, .now_ns = fake_now};
+   struct acd_kext_ops ops = {
+      .call = fake_call,
+      .map = fake_map,
+      .unmap = fake_unmap,
+      .close = fake_close,
+      .now_ns = fake_now,
+   };
    return acd_kext_create(&ops, f);
 }
 
@@ -1173,6 +1208,84 @@ test_timeline_marshallers(void)
    acd_kext_destroy(k);
 }
 
+static void
+test_seqno_ro_page(void)
+{
+   struct fake f;
+   struct rdna4n_session_seqno_page page;
+   struct rdna4n_info info;
+
+   /* Invalid magic is rejected fail-closed and unmapped immediately. */
+   struct acd_kext *k = mk(&f);
+   memset(&page, 0, sizeof(page));
+   page.magic = 0xDEADBEEFu;
+   page.version = RDNA4N_SEQNO_PAGE_VERSION;
+   f.info_flags = RDNA4N_CAP_SEQNO_RO_PAGE;
+   f.seqno_page = &page;
+   CHECK(acd_kext_query_info(k, &info) == 0);
+   CHECK(!acd_kext_has_seqno_ro_page(k));
+   CHECK(f.unmap_calls == 1u && f.last_unmap_handle == RDNA4N_MEM_SEQNO_RO_PAGE);
+   acd_kext_destroy(k);
+
+   /* Wrong map size is rejected fail-closed and unmapped immediately. */
+   k = mk(&f);
+   memset(&page, 0, sizeof(page));
+   page.magic = RDNA4N_SEQNO_PAGE_MAGIC;
+   page.version = RDNA4N_SEQNO_PAGE_VERSION;
+   f.info_flags = RDNA4N_CAP_SEQNO_RO_PAGE;
+   f.seqno_page = &page;
+   f.seqno_map_size = 2048u;
+   CHECK(acd_kext_query_info(k, &info) == 0);
+   CHECK(!acd_kext_has_seqno_ro_page(k));
+   CHECK(f.unmap_calls == 1u && f.last_unmap_handle == RDNA4N_MEM_SEQNO_RO_PAGE);
+   acd_kext_destroy(k);
+
+   /* Valid GSEQ v1 4 KiB page enables zero-syscall wait_seq and peek_retired across rings. */
+   k = mk(&f);
+   memset(&page, 0, sizeof(page));
+   page.magic = RDNA4N_SEQNO_PAGE_MAGIC;
+   page.version = RDNA4N_SEQNO_PAGE_VERSION;
+   page.gfx_retired = 7ull;
+   page.compute_retired = 11ull;
+   f.info_flags = RDNA4N_CAP_SEQNO_RO_PAGE;
+   f.seqno_page = &page;
+   CHECK(acd_kext_query_info(k, &info) == 0);
+   CHECK(acd_kext_has_seqno_ro_page(k));
+   CHECK(f.last_map_handle == RDNA4N_MEM_SEQNO_RO_PAGE && !f.last_map_wc);
+   CHECK(acd_kext_peek_retired(k, ACD_KEXT_RING_GFX) == 7ull);
+   CHECK(acd_kext_peek_retired(k, ACD_KEXT_RING_COMPUTE) == 11ull);
+
+   bool busy = true;
+   struct acd_wait_status st = {0};
+   f.wait_calls = 0;
+   CHECK(acd_kext_wait_seq(k, RDNA4N_SEQ_RING_COMPUTE | 11ull, 1000000ull, &busy, &st) == 0);
+   CHECK(!busy && f.wait_calls == 0u && st.retired == (RDNA4N_SEQ_RING_COMPUTE | 11ull));
+
+   /* Unretired seqno falls back to ACD_SEL_WAIT_SEQ. */
+   f.busy_polls = 1;
+   CHECK(acd_kext_wait_seq(k, RDNA4N_SEQ_RING_COMPUTE | 12ull, 1000ull, &busy, &st) == 0);
+   CHECK(busy && f.wait_calls == 1u);
+
+   /* Once GPU updates seqno page, wait_seq retires with ZERO syscalls. */
+   page.compute_retired = 12ull;
+   CHECK(acd_kext_wait_seq(k, RDNA4N_SEQ_RING_COMPUTE | 12ull, 1000ull, &busy, &st) == 0);
+   CHECK(!busy && f.wait_calls == 1u && st.retired == (RDNA4N_SEQ_RING_COMPUTE | 12ull));
+
+   /* Hung / poisoned session flags fail closed with -ECANCELED and suppress peek_retired. */
+   page.flags = RDNA4N_SEQNO_PAGE_F_HUNG;
+   CHECK(acd_kext_peek_retired(k, ACD_KEXT_RING_COMPUTE) == 0ull);
+   CHECK(acd_kext_wait_seq(k, RDNA4N_SEQ_RING_COMPUTE | 12ull, 0ull, &busy, NULL) == -ECANCELED);
+   page.flags = RDNA4N_SEQNO_PAGE_F_POISONED;
+   CHECK(acd_kext_wait_seq(k, 7ull, 0ull, &busy, NULL) == -ECANCELED);
+
+   /* Destroy unmaps RDNA4N_MEM_SEQNO_RO_PAGE before ops.close. */
+   f.unmap_calls = 0;
+   f.close_calls = 0;
+   acd_kext_destroy(k);
+   CHECK(f.unmap_calls == 1u && f.last_unmap_handle == RDNA4N_MEM_SEQNO_RO_PAGE);
+   CHECK(f.close_calls == 1u && f.unmapped_before_close);
+}
+
 int
 main(void)
 {
@@ -1194,6 +1307,7 @@ main(void)
    test_dynamic_max_bos();
    test_query_timestamp();
    test_timeline_marshallers();
+   test_seqno_ro_page();
    printf("acd_kext_test: %d checks, %d failures\n", checks, failures);
    return failures != 0;
 }
