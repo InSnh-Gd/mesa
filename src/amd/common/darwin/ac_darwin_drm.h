@@ -97,6 +97,8 @@ struct acd_sync_backend {
    /* Waits for kernel seqno `seq` to retire, at most rel_ns; returns 0 with *busy 0/1 and the
     * retired seqno, or -errno (device lost: -ETIME / -ECANCELED). */
    int (*wait_seq)(void *ctx, uint64_t seq, uint64_t rel_ns, bool *busy, uint64_t *retired);
+   /* Optional lock-free live retired raw seqno peek for ring (0..ACD_NUM_RINGS-1); 0 if unavailable. */
+   uint64_t (*peek_retired)(void *ctx, uint32_t ring);
    /* Optional ABI 2.0 kernel timeline syncobj ops (NULL when unavailable / mock). */
    int (*tl_create)(void *ctx, uint64_t initial_value, uint32_t flags, uint32_t *out_khandle);
    int (*tl_destroy)(void *ctx, uint32_t khandle);
@@ -119,6 +121,8 @@ uint32_t acd_sync_get_khandle(struct util_sync_provider *p, uint32_t handle);
  * is FIFO-ordered in hardware and needs no wait; a point pending on another ring (or before a gang
  * submission spanning both rings) waits for the producer ring's seqno to retire first. */
 int acd_sync_cs_wait_ready(struct util_sync_provider *p, uint32_t target_ring_mask, uint32_t handle, uint64_t point, uint64_t timeout_ns);
+int acd_sync_cs_wait_ready_ex(struct util_sync_provider *p, uint32_t target_ring_mask, uint32_t handle,
+                              uint64_t point, uint64_t timeout_ns, bool *out_cross_ring);
 /* CS path (async SDMA): extracts pending ring-tagged seqnos for GPU-side wait emission without CPU blocking.
  * Sets *out_needs_cpu_wait when the syncobj is not yet submitted, kernel-timeline-backed, UMQ-backed, or exceeds max_seqs. */
 int acd_sync_cs_extract_wait_seqs(struct util_sync_provider *p, uint32_t target_ring_mask,

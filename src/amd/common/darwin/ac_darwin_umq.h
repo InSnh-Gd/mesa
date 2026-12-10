@@ -38,18 +38,24 @@ extern "C" {
 #define ACD_SEQ_RING_UMQ          (1ull << 59)
 
 /* GFX12 PM4 Type-3 packet encodings for unprivileged UMQ rings. */
-#define ACD_PM4_NOP1                  0xFFFF1000u
-#define ACD_PM4_HDP_FLUSH             0xC0009500u
-#define ACD_PM4_ACQUIRE_MEM           0xC0065800u
-#define ACD_PM4_GFX12_GCR_CNTL        0x0001C181u
-#define ACD_PM4_PFP_SYNC_ME           0xC0004200u
-#define ACD_PM4_INDIRECT_BUFFER       0xC0023F00u
-#define ACD_PM4_IB_INHERIT_VMID_PFP   (1u << 22)
-#define ACD_PM4_IB_VALID              (1u << 23)
-#define ACD_PM4_IB_INHERIT_VMID_MEC   (1u << 30)
-#define ACD_PM4_RELEASE_MEM           0xC0064900u
-#define ACD_PM4_RM_DW1                (0x14u | (5u << 8) | (1u << 21) | (1u << 22) | (3u << 25))
-#define ACD_PM4_RM_DW2_64             (2u << 29)
+#define ACD_PM4_NOP1                      0xFFFF1000u
+#define ACD_PM4_HDP_FLUSH                 0xC0009500u
+#define ACD_PM4_EVENT_WRITE               0xC0004600u
+#define ACD_PM4_EVENT_CS_PARTIAL_FLUSH    0x00000407u
+#define ACD_PM4_ACQUIRE_MEM               0xC0065800u
+#define ACD_PM4_GFX12_GCR_CNTL            0x0001C181u
+#define ACD_PM4_GFX12_GCR_CNTL_L0_ONLY    0x00010181u
+#define ACD_PM4_PFP_SYNC_ME               0xC0004200u
+#define ACD_PM4_INDIRECT_BUFFER           0xC0023F00u
+#define ACD_PM4_IB_INHERIT_VMID_PFP       (1u << 22)
+#define ACD_PM4_IB_VALID                  (1u << 23)
+#define ACD_PM4_IB_INHERIT_VMID_MEC       (1u << 30)
+#define ACD_PM4_RELEASE_MEM               0xC0064900u
+#define ACD_PM4_RM_DW1                    (0x14u | (5u << 8) | (1u << 21) | (1u << 22) | (3u << 25))
+#define ACD_PM4_RM_DW2_64                 (2u << 29)
+
+/* Submission flags for acd_umq_build_submit_dwords_ex / acd_umq_submit_ex. */
+#define ACD_UMQ_SUBMIT_F_FULL_GL2_SYNC    (1u << 0)
 
 struct acd_umq_bo {
    uint32_t handle;
@@ -80,6 +86,7 @@ struct acd_umq_queue {
    uint64_t wptr;
    uint64_t emitted_seq;
    uint64_t last_retired;
+   bool needs_full_gl2_sync;
 };
 
 struct acd_umq_mgr {
@@ -87,6 +94,7 @@ struct acd_umq_mgr {
    struct acd_kext *kext;
    struct amdgpu_va_manager *va_mgr;
    bool enabled;
+   bool l2_coherence_opt;
    void *doorbell_page;
    size_t doorbell_size;
    struct acd_umq_queue q[ACD_UMQ_NUM_QUEUES];
@@ -95,8 +103,14 @@ struct acd_umq_mgr {
 /* Env & capability policy: default-ON when RDNA4N_CAP_MES_UMQ is set unless GARNET_NO_UMQ=1 or GARNET_UMQ=0. */
 bool acd_umq_env_enabled(void);
 bool acd_umq_should_enable(uint32_t info_flags);
+/* Default-ON unless GARNET_UMQ_L2_COHERENCE_OPT=0: preserves GL2 on consecutive same-queue compute submits. */
+bool acd_umq_l2_coherence_opt_enabled(void);
 
-/* Pure GFX12 UMQ ring packet builder (8-dword RPTR_BLOCK aligned). Returns emitted dwords or 0 on error. */
+/* Pure GFX12 UMQ ring packet builders (8-dword RPTR_BLOCK aligned). Return emitted dwords or 0 on error. */
+uint32_t acd_umq_build_submit_dwords_ex(uint32_t *out, uint32_t cap, uint32_t queue_type,
+                                        const struct rdna4n_cs_ib *ibs, uint32_t n_ibs,
+                                        bool has_user_fence, uint64_t user_fence_va, uint64_t user_fence_val,
+                                        uint64_t seq_fence_va, uint64_t seq_fence_val, uint32_t submit_flags);
 uint32_t acd_umq_build_submit_dwords(uint32_t *out, uint32_t cap, uint32_t queue_type,
                                      const struct rdna4n_cs_ib *ibs, uint32_t n_ibs,
                                      bool has_user_fence, uint64_t user_fence_va, uint64_t user_fence_val,
@@ -111,7 +125,11 @@ void acd_umq_mgr_fini(struct acd_umq_mgr *m);
 int acd_umq_ensure_queue(struct acd_umq_mgr *m, uint32_t queue_type);
 bool acd_umq_is_active(struct acd_umq_mgr *m, uint32_t queue_type);
 uint64_t acd_umq_last_seq(struct acd_umq_mgr *m, uint32_t queue_type);
+uint64_t acd_umq_peek_retired(struct acd_umq_mgr *m, uint32_t queue_type);
+void acd_umq_mark_gl2_dirty(struct acd_umq_mgr *m);
 
+int acd_umq_submit_ex(struct acd_umq_mgr *m, uint32_t queue_type, const struct rdna4n_cs_ib *ibs, uint32_t n_ibs,
+                      bool has_user_fence, uint64_t user_fence_va, uint32_t submit_flags, uint64_t *out_seq);
 int acd_umq_submit(struct acd_umq_mgr *m, uint32_t queue_type, const struct rdna4n_cs_ib *ibs, uint32_t n_ibs,
                    bool has_user_fence, uint64_t user_fence_va, uint64_t *out_seq);
 int acd_umq_wait_seq(struct acd_umq_mgr *m, uint64_t seq, uint64_t rel_ns, bool *busy, uint64_t *retired);

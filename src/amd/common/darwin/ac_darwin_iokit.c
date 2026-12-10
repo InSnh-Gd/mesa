@@ -46,9 +46,11 @@ iokit_map(void *ctx, uint32_t handle, bool write_combine, void **addr, size_t *s
    mach_vm_address_t a = 0;
    mach_vm_size_t s = 0;
    /* XNU's IOUserClient::mapClientMemory64 overwrites kernel cache bits with caller mapFlags;
-    * pass kIOMapWriteCombineCache for BAR0 VRAM so PCIe mappings do not degrade to UC,
-    * kIOMapInhibitCache for exclusive BAR2 UMQ doorbell pages, and default WB cache for GTT. */
-   const IOOptionBits cache_opt = handle == RDNA4N_MEM_UMQ_DOORBELL_PAGE ? kIOMapInhibitCache
+    * pass kIOMapReadOnly for the per-session WB seqno page, kIOMapInhibitCache for exclusive
+    * BAR2 UMQ doorbell pages, kIOMapWriteCombineCache for BAR0 VRAM so PCIe mappings do not
+    * degrade to UC, and default WB cache for GTT. */
+   const IOOptionBits cache_opt = handle == RDNA4N_MEM_SEQNO_RO_PAGE ? kIOMapReadOnly
+                                : handle == RDNA4N_MEM_UMQ_DOORBELL_PAGE ? kIOMapInhibitCache
                                 : write_combine ? kIOMapWriteCombineCache
                                 : 0;
    const IOOptionBits opts = kIOMapAnywhere | cache_opt;

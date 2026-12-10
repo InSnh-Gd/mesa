@@ -112,12 +112,6 @@ _Static_assert(RDNA4N_GEM_DOMAIN_GTT == AMDGPU_GEM_DOMAIN_GTT && RDNA4N_GEM_DOMA
                RDNA4N_GEM_ENCRYPTED == AMDGPU_GEM_CREATE_ENCRYPTED &&
                RDNA4N_GEM_PREEMPTIBLE == AMDGPU_GEM_CREATE_PREEMPTIBLE, "gem values");
 
-#define ACD_KEXT_RING_GFX     0u
-#define ACD_KEXT_RING_COMPUTE 1u
-#define ACD_KEXT_RING_VCN     2u
-#define ACD_KEXT_RING_SDMA    3u
-#define ACD_KEXT_NUM_RINGS    4u
-
 struct acd_kext {
    struct acd_kext_ops ops;
    void *ctx;
@@ -130,6 +124,9 @@ struct acd_kext {
    atomic_int vm_prt_support;
    atomic_int timestamp_support;
    _Atomic uint64_t retired_seqno[ACD_KEXT_NUM_RINGS];
+   _Atomic(const struct rdna4n_session_seqno_page *) seqno_page;
+   size_t seqno_page_size;
+   atomic_bool seqno_page_tried;
 };
 
 static inline uint32_t
@@ -221,7 +218,97 @@ acd_kext_create(const struct acd_kext_ops *ops, void *ctx)
    atomic_init(&k->timestamp_support, 0);
    for (uint32_t i = 0; i < ACD_KEXT_NUM_RINGS; i++)
       atomic_init(&k->retired_seqno[i], 0ull);
+   atomic_init(&k->seqno_page, NULL);
+   k->seqno_page_size = 0;
+   atomic_init(&k->seqno_page_tried, false);
    return k;
+}
+
+static uint64_t
+seqno_page_read_ring(const struct rdna4n_session_seqno_page *page, uint32_t ring)
+{
+   if (!page)
+      return 0ull;
+   switch (ring) {
+   case ACD_KEXT_RING_GFX:
+      return __atomic_load_n(&page->gfx_retired, __ATOMIC_ACQUIRE);
+   case ACD_KEXT_RING_COMPUTE:
+      return __atomic_load_n(&page->compute_retired, __ATOMIC_ACQUIRE);
+   case ACD_KEXT_RING_VCN:
+      return __atomic_load_n(&page->vcn_retired, __ATOMIC_ACQUIRE);
+   case ACD_KEXT_RING_SDMA:
+      return __atomic_load_n(&page->sdma_retired, __ATOMIC_ACQUIRE);
+   default:
+      return 0ull;
+   }
+}
+
+static void
+seqno_page_try_attach(struct acd_kext *k)
+{
+   if (!k || !k->ops.map)
+      return;
+   if (atomic_exchange_explicit(&k->seqno_page_tried, true, memory_order_acq_rel))
+      return;
+   void *addr = NULL;
+   size_t sz = 0;
+   if (k->ops.map(k->ctx, RDNA4N_MEM_SEQNO_RO_PAGE, false, &addr, &sz) != (int)ACD_KR_SUCCESS ||
+       !addr || sz != RDNA4N_SEQNO_PAGE_BYTES) {
+      if (addr && k->ops.unmap)
+         (void)k->ops.unmap(k->ctx, RDNA4N_MEM_SEQNO_RO_PAGE, addr);
+      return;
+   }
+   const struct rdna4n_session_seqno_page *page = (const struct rdna4n_session_seqno_page *)addr;
+   if (__atomic_load_n(&page->magic, __ATOMIC_ACQUIRE) != RDNA4N_SEQNO_PAGE_MAGIC ||
+       __atomic_load_n(&page->version, __ATOMIC_ACQUIRE) != RDNA4N_SEQNO_PAGE_VERSION) {
+      if (k->ops.unmap)
+         (void)k->ops.unmap(k->ctx, RDNA4N_MEM_SEQNO_RO_PAGE, addr);
+      return;
+   }
+   k->seqno_page_size = sz;
+   atomic_store_explicit(&k->seqno_page, page, memory_order_release);
+}
+
+static void
+seqno_page_detach(struct acd_kext *k)
+{
+   if (!k)
+      return;
+   const struct rdna4n_session_seqno_page *page =
+      atomic_exchange_explicit(&k->seqno_page, NULL, memory_order_acq_rel);
+   if (!page)
+      return;
+   if (k->ops.unmap)
+      (void)k->ops.unmap(k->ctx, RDNA4N_MEM_SEQNO_RO_PAGE, (void *)page);
+   k->seqno_page_size = 0;
+}
+
+bool
+acd_kext_has_seqno_ro_page(const struct acd_kext *k)
+{
+   return k != NULL && atomic_load_explicit(&k->seqno_page, memory_order_acquire) != NULL;
+}
+
+uint64_t
+acd_kext_peek_retired(struct acd_kext *k, uint32_t ring)
+{
+   if (!k || ring >= ACD_KEXT_NUM_RINGS)
+      return 0ull;
+   const struct rdna4n_session_seqno_page *page = atomic_load_explicit(&k->seqno_page, memory_order_acquire);
+   if (page) {
+      const uint32_t pflags = __atomic_load_n(&page->flags, __ATOMIC_ACQUIRE);
+      if ((pflags & (RDNA4N_SEQNO_PAGE_F_HUNG | RDNA4N_SEQNO_PAGE_F_POISONED)) != 0u)
+         return 0ull;
+   }
+   uint64_t cached = atomic_load_explicit(&k->retired_seqno[ring], memory_order_acquire);
+   if (page) {
+      const uint64_t live = seqno_page_read_ring(page, ring);
+      if (live > cached) {
+         acd_kext_observe_retired(k, ring, live);
+         cached = live;
+      }
+   }
+   return cached;
 }
 
 void
@@ -258,6 +345,7 @@ acd_kext_destroy(struct acd_kext *k)
 {
    if (!k)
       return;
+   seqno_page_detach(k);
    if (k->ops.close)
       k->ops.close(k->ctx);
    free(k);
@@ -490,6 +578,8 @@ acd_kext_query_info(struct acd_kext *k, struct rdna4n_info *info)
       atomic_store(&k->abi_minor, info->reserved[2]);
    atomic_store(&k->vm_prt_support, (info->flags & RDNA4N_CAP_VM_PRT) ? 1 : -1);
    atomic_store(&k->timestamp_support, (info->flags & RDNA4N_CAP_TIMESTAMP) ? 1 : -1);
+   if ((info->flags & RDNA4N_CAP_SEQNO_RO_PAGE) != 0u)
+      seqno_page_try_attach(k);
    return 0;
 }
 
@@ -1679,9 +1769,22 @@ int
 acd_kext_wait_seq(struct acd_kext *k, uint64_t seq, uint64_t rel_ns, bool *busy, struct acd_wait_status *st)
 {
    const uint32_t ring = acd_kext_seq_to_ring(seq);
+   const struct rdna4n_session_seqno_page *page = atomic_load_explicit(&k->seqno_page, memory_order_acquire);
+   if (page) {
+      const uint32_t pflags = __atomic_load_n(&page->flags, __ATOMIC_ACQUIRE);
+      if ((pflags & (RDNA4N_SEQNO_PAGE_F_HUNG | RDNA4N_SEQNO_PAGE_F_POISONED)) != 0u)
+         return -ECANCELED;
+   }
    if (seq != RDNA4N_SEQ_LAST) {
       const uint64_t raw = acd_kext_seq_raw(seq);
-      const uint64_t cached = atomic_load_explicit(&k->retired_seqno[ring], memory_order_acquire);
+      uint64_t cached = atomic_load_explicit(&k->retired_seqno[ring], memory_order_acquire);
+      if (page) {
+         const uint64_t live = seqno_page_read_ring(page, ring);
+         if (live > cached) {
+            acd_kext_observe_retired(k, ring, live);
+            cached = live;
+         }
+      }
       if (raw != 0 && raw <= cached) {
          *busy = false;
          if (st) {
