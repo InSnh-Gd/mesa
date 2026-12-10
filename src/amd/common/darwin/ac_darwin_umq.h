@@ -56,6 +56,7 @@ extern "C" {
 
 /* Submission flags for acd_umq_build_submit_dwords_ex / acd_umq_submit_ex. */
 #define ACD_UMQ_SUBMIT_F_FULL_GL2_SYNC    (1u << 0)
+#define ACD_UMQ_SUBMIT_F_QUEUE_IDLE       (1u << 1)
 
 struct acd_umq_bo {
    uint32_t handle;
@@ -105,6 +106,9 @@ bool acd_umq_env_enabled(void);
 bool acd_umq_should_enable(uint32_t info_flags);
 /* Default-ON unless GARNET_UMQ_L2_COHERENCE_OPT=0: preserves GL2 on consecutive same-queue compute submits. */
 bool acd_umq_l2_coherence_opt_enabled(void);
+/* True when a GEM_VA update may leave stale or host-written GL2 lines for future compute UMQ submits. */
+bool acd_umq_gem_va_needs_gl2_dirty(uint32_t operation, uint64_t vm_flags,
+                                    bool bo_has_cpu_map, bool bo_is_userptr);
 
 /* Pure GFX12 UMQ ring packet builders (8-dword RPTR_BLOCK aligned). Return emitted dwords or 0 on error. */
 uint32_t acd_umq_build_submit_dwords_ex(uint32_t *out, uint32_t cap, uint32_t queue_type,

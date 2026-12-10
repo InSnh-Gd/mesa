@@ -930,13 +930,14 @@ acd_cmd_gem_va(struct acd_device *dev, struct drm_amdgpu_gem_va *va)
    r = acd_kext_gem_va(dev->core->kext, va);
    if (r)
       return r;
-   acd_umq_mark_gl2_dirty(&dev->core->umq);
 
+   bool need_gl2_dirty = true;
    /* Track simple offset-0 BO mappings so UMQ submits can resolve user-fence GPU VAs. */
    if (va->handle && !(va->flags & AMDGPU_VM_PAGE_PRT) && dev->core->bos && va->handle < dev->core->max_bos) {
       pthread_mutex_lock(&dev->core->bo_lock);
       struct amdgpu_bo *bo = dev->core->bos[va->handle];
       if (bo) {
+         need_gl2_dirty = acd_umq_gem_va_needs_gl2_dirty(va->operation, va->flags, bo->cpu != NULL, bo->userptr);
          if ((va->operation == AMDGPU_VA_OP_MAP || va->operation == AMDGPU_VA_OP_REPLACE) &&
              va->offset_in_bo == 0) {
             bo->mapped_va = va->va_address;
@@ -960,6 +961,8 @@ acd_cmd_gem_va(struct acd_device *dev, struct drm_amdgpu_gem_va *va)
       }
       pthread_mutex_unlock(&dev->core->bo_lock);
    }
+   if (need_gl2_dirty)
+      acd_umq_mark_gl2_dirty(&dev->core->umq);
 
    /* MAP/UNMAP/CLEAR/REPLACE are synchronous in the kernel: signal binary (point == 0) or timeline point. */
    if (out_handle) {
@@ -1655,10 +1658,14 @@ acd_bo_free(acd_device_handle dev, amdgpu_bo_handle bo)
       bo->cpu = NULL;
    }
    const uint32_t handle = bo->handle;
+   bool was_mapped = false;
    pthread_mutex_lock(&dev->core->bo_lock);
+   was_mapped = bo->mapped_va != 0ull;
    if (dev->core->bos && handle < dev->core->max_bos && dev->core->bos[handle] == bo)
       dev->core->bos[handle] = NULL;
    pthread_mutex_unlock(&dev->core->bo_lock);
+   if (was_mapped)
+      acd_umq_mark_gl2_dirty(&dev->core->umq);
    int r2 = acd_kext_bo_free(dev->core->kext, handle);
    free(bo);
    return r2 ? r2 : r;

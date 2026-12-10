@@ -8,6 +8,7 @@
 #include "ac_darwin_kext.h"
 
 #include <errno.h>
+#include <sched.h>
 #include <stdio.h>
 #include <stdatomic.h>
 #include <stdlib.h>
@@ -429,6 +430,21 @@ acd_sfence(void)
    __atomic_thread_fence(__ATOMIC_SEQ_CST);
 #endif
 }
+
+static inline void
+acd_cpu_pause(void)
+{
+#if defined(__x86_64__) || defined(__i386__)
+   __builtin_ia32_pause();
+#elif defined(__aarch64__)
+   __asm__ volatile("yield" ::: "memory");
+#else
+   sched_yield();
+#endif
+}
+
+#define ACD_KEXT_SEQNO_FAST_POLL_NS        50000ull
+#define ACD_KEXT_SEQNO_FAST_POLL_MAX_ITERS 2048u
 
 static bool
 trace_enabled(void)
@@ -1793,6 +1809,38 @@ acd_kext_wait_seq(struct acd_kext *k, uint64_t seq, uint64_t rel_ns, bool *busy,
             st->emitted = tag | cached;
          }
          return 0;
+      }
+      if (page && raw != 0 && rel_ns > 0ull) {
+         const uint64_t fast_cap = rel_ns < ACD_KEXT_SEQNO_FAST_POLL_NS ? rel_ns : ACD_KEXT_SEQNO_FAST_POLL_NS;
+         const uint64_t start = acd_kext_now_ns(k);
+         uint64_t elapsed = 0ull;
+         for (unsigned iter = 0; iter < ACD_KEXT_SEQNO_FAST_POLL_MAX_ITERS; iter++) {
+            const uint32_t pflags = __atomic_load_n(&page->flags, __ATOMIC_ACQUIRE);
+            if ((pflags & (RDNA4N_SEQNO_PAGE_F_HUNG | RDNA4N_SEQNO_PAGE_F_POISONED)) != 0u)
+               return -ECANCELED;
+            const uint64_t live = seqno_page_read_ring(page, ring);
+            if (live > cached) {
+               acd_kext_observe_retired(k, ring, live);
+               cached = live;
+            }
+            if (raw <= cached) {
+               *busy = false;
+               if (st) {
+                  const uint64_t tag = acd_kext_ring_seq_tag(ring);
+                  st->retired = tag | cached;
+                  st->emitted = tag | cached;
+               }
+               return 0;
+            }
+            if ((iter & 15u) == 15u) {
+               const uint64_t now = acd_kext_now_ns(k);
+               elapsed = now >= start ? (now - start) : 0ull;
+               if (elapsed >= fast_cap)
+                  break;
+            }
+            acd_cpu_pause();
+         }
+         rel_ns = elapsed < rel_ns ? (rel_ns - elapsed) : 0ull;
       }
    }
    if (rel_ns > RDNA4N_WAIT_CAP_NS)
