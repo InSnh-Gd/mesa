@@ -2993,6 +2993,7 @@ radv_physical_device_try_create(struct radv_instance *instance, drmDevicePtr drm
    pdev->load_grid_size_from_user_sgpr = pdev->info.gfx_level >= GFX10_3;
 
    pdev->gfx12_l2_barrier_opt = debug_get_bool_option("GARNET_GFX12_L2_BARRIER_OPT", true);
+   pdev->gfx12_l2_indirect_opt = debug_get_bool_option("GARNET_GFX12_L2_INDIRECT_OPT", true);
    pdev->gfx12_cs_private_stack_opt = debug_get_bool_option("GARNET_GFX12_CS_PRIVATE_STACK_OPT", true);
    pdev->gfx12_cs_divergent_wave32 = debug_get_bool_option("GARNET_GFX12_CS_DIVERGENT_WAVE32", true);
    {

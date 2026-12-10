@@ -16857,13 +16857,17 @@ radv_get_src_access_flush_for_barrier(struct radv_cmd_buffer *cmd_buffer, VkPipe
    enum ac_barrier_flags flush_bits =
       radv_src_access_flush(cmd_buffer, src_stage_mask, src_access_mask, src3_flags, image, range);
 
-   if ((flush_bits & AC_BARRIER_INV_L2) &&
-       radv_gfx12_barrier_can_skip_src_l2_flush(pdev->info.gfx_level >= GFX12 && can_skip_buffer_l2_flushes(device),
-                                                cmd_buffer->state.rb_noncoherent_dirty,
-                                                cmd_buffer->qf == RADV_QUEUE_TRANSFER, pdev->gfx12_l2_barrier_opt,
-                                                image != NULL, has_qf_transfer, src_stage_mask, src_access_mask,
-                                                src3_flags, dst_stage_mask, dst_access_mask, dst3_flags)) {
-      flush_bits &= ~AC_BARRIER_INV_L2;
+   if (flush_bits & AC_BARRIER_INV_L2) {
+      const enum radv_gfx12_src_l2_action l2_action = radv_gfx12_barrier_src_l2_action(
+         pdev->info.gfx_level >= GFX12 && can_skip_buffer_l2_flushes(device),
+         cmd_buffer->state.rb_noncoherent_dirty, cmd_buffer->qf == RADV_QUEUE_TRANSFER,
+         pdev->gfx12_l2_barrier_opt, pdev->gfx12_l2_indirect_opt, image != NULL, has_qf_transfer,
+         src_stage_mask, src_access_mask, src3_flags, dst_stage_mask, dst_access_mask, dst3_flags);
+      if (l2_action == RADV_GFX12_SRC_L2_SKIP) {
+         flush_bits &= ~AC_BARRIER_INV_L2;
+      } else if (l2_action == RADV_GFX12_SRC_L2_WB_ONLY) {
+         flush_bits = (flush_bits & ~AC_BARRIER_INV_L2) | AC_BARRIER_WB_L2;
+      }
    }
 
    return flush_bits;
