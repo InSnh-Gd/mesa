@@ -150,16 +150,18 @@ macos_sync_layer_geometry(struct dri2_egl_surface *dri2_surf, int *out_w, int *o
             scale = 1.0;
       }
 
-      int w = (int)lround(size.width * scale);
-      int h = (int)lround(size.height * scale);
-      if (w < 0)
-         w = 0;
-      if (h < 0)
-         h = 0;
-      if (size.width > 0.0 && w == 0)
-         w = 1;
-      if (size.height > 0.0 && h == 0)
-         h = 1;
+      int w = 0;
+      int h = 0;
+      if (!isfinite(scale) || scale <= 0.0)
+         scale = 1.0;
+      if (isfinite(size.width) && size.width > 0.0) {
+         long rw = lround(size.width * scale);
+         w = (rw > 0) ? (int)MIN2(rw, INT_MAX) : 1;
+      }
+      if (isfinite(size.height) && size.height > 0.0) {
+         long rh = lround(size.height * scale);
+         h = (rh > 0) ? (int)MIN2(rh, INT_MAX) : 1;
+      }
 
       if (out_w)
          *out_w = w;
@@ -344,9 +346,13 @@ macos_kopper_get_drawable_info(struct dri_drawable *draw, int *w, int *h,
       macos_sync_layer_geometry(dri2_surf, w, h);
       dri2_surf->base.Width = *w;
       dri2_surf->base.Height = *h;
+      if (*w <= 0)
+         *w = 1;
+      if (*h <= 0)
+         *h = 1;
    } else {
-      *w = dri2_surf->base.Width;
-      *h = dri2_surf->base.Height;
+      *w = dri2_surf->base.Width > 0 ? dri2_surf->base.Width : 1;
+      *h = dri2_surf->base.Height > 0 ? dri2_surf->base.Height : 1;
    }
 }
 
@@ -424,8 +430,8 @@ dri2_macos_create_surface(struct _egl_display *disp, EGLint type,
 
       int w = 0, h = 0;
       macos_sync_layer_geometry(dri2_surf, &w, &h);
-      dri2_surf->base.Width = w;
-      dri2_surf->base.Height = h;
+      dri2_surf->base.Width = w > 0 ? w : 1;
+      dri2_surf->base.Height = h > 0 ? h : 1;
    } else {
       dri2_surf->visual = dri2_image_format_for_pbuffer_config(dri2_dpy, config);
       if (dri2_surf->visual == PIPE_FORMAT_NONE) {

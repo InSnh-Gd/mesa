@@ -181,24 +181,28 @@ destroy_swapchain(struct zink_screen *screen, struct kopper_swapchain *cswap)
    if (!cswap)
       return;
    util_queue_fence_destroy(&cswap->present_fence);
-   for (unsigned i = 0; i < cswap->num_images; i++) {
-      /* Destroy the acquire semaphore directly, if any.  If acquire != NULL
-       * then we've called vkAcquireNextImage() with the given semaphore but
-       * not submitted anything which waits on it.  This means the semaphore
-       * has a pending signal operation and is not safe to recycle.
-       */
-      if (cswap->images[i].acquire != VK_NULL_HANDLE)
-         VKSCR(DestroySemaphore)(screen->dev, cswap->images[i].acquire, NULL);
+   if (cswap->images) {
+      for (unsigned i = 0; i < cswap->num_images; i++) {
+         /* Destroy the acquire semaphore directly, if any.  If acquire != NULL
+          * then we've called vkAcquireNextImage() with the given semaphore but
+          * not submitted anything which waits on it.  This means the semaphore
+          * has a pending signal operation and is not safe to recycle.
+          */
+         if (cswap->images[i].acquire != VK_NULL_HANDLE)
+            VKSCR(DestroySemaphore)(screen->dev, cswap->images[i].acquire, NULL);
 
-      pipe_resource_reference(&cswap->images[i].readback, NULL);
-      zink_destroy_resource_surface_cache(screen, &cswap->images[i].surface_cache, false);
+         pipe_resource_reference(&cswap->images[i].readback, NULL);
+         zink_destroy_resource_surface_cache(screen, &cswap->images[i].surface_cache, false);
+      }
    }
    simple_mtx_destroy(&cswap->lock);
    VKSCR(DestroySwapchainKHR)(screen->dev, cswap->swapchain, NULL);
    /* the images can't be acquired again, so their presents end with the swapchain */
-   for (unsigned i = 0; i < cswap->num_images; i++) {
-      if (cswap->images[i].present)
-         recycle_semaphore(screen, cswap->images[i].present);
+   if (cswap->images) {
+      for (unsigned i = 0; i < cswap->num_images; i++) {
+         if (cswap->images[i].present)
+            recycle_semaphore(screen, cswap->images[i].present);
+      }
    }
    free(cswap->images);
    free(cswap);
@@ -379,6 +383,16 @@ kopper_CreateSwapchain(struct zink_screen *screen, struct kopper_displaytarget *
       break;
    default:
       UNREACHABLE("unknown display platform");
+   }
+
+   if (cdt->caps.minImageExtent.width <= cdt->caps.maxImageExtent.width &&
+       cdt->caps.minImageExtent.height <= cdt->caps.maxImageExtent.height) {
+      cswap->scci.imageExtent.width = CLAMP(cswap->scci.imageExtent.width,
+                                            cdt->caps.minImageExtent.width,
+                                            cdt->caps.maxImageExtent.width);
+      cswap->scci.imageExtent.height = CLAMP(cswap->scci.imageExtent.height,
+                                             cdt->caps.minImageExtent.height,
+                                             cdt->caps.maxImageExtent.height);
    }
 
    error = VKSCR(CreateSwapchainKHR)(screen->dev, &cswap->scci, NULL,
@@ -587,6 +601,14 @@ zink_kopper_displaytarget_create(struct zink_screen *screen, unsigned tex_usage,
 
 //moar cleanup
 out:
+   if (cdt->swapchain) {
+      destroy_swapchain(screen, cdt->swapchain);
+      cdt->swapchain = NULL;
+   }
+   if (cdt->surface) {
+      VKSCR(DestroySurfaceKHR)(screen->instance, cdt->surface, NULL);
+      cdt->surface = VK_NULL_HANDLE;
+   }
    FREE(cdt);
    return NULL;
 }
@@ -1019,7 +1041,9 @@ zink_kopper_present_queue(struct zink_screen *screen, struct zink_resource *res,
    res->obj->dt_idx = UINT32_MAX;
    /* pick up pending present mode updates here */
    if (cdt->present_mode != cdt->swapchain->scci.presentMode) {
-      VkResult ret = update_swapchain(screen, cdt, cdt->caps.currentExtent.width, cdt->caps.currentExtent.height);
+      VkResult ret = update_swapchain(screen, cdt,
+                                      cdt->swapchain->scci.imageExtent.width,
+                                      cdt->swapchain->scci.imageExtent.height);
       if (ret != VK_SUCCESS)
          mesa_loge("zink: failed to set swap interval!");
    }
