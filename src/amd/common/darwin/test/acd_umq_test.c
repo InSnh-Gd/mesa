@@ -172,6 +172,11 @@ struct umq_fake {
    uint32_t last_create_type;
    struct rdna4n_umq_create_in last_create_in;
    uint64_t now;
+   uint64_t now_step_ns;
+   volatile uint64_t *retire_fence_ptr;
+   uint64_t retire_fence_val;
+   unsigned retire_after_now_calls;
+   unsigned now_calls;
 };
 
 static int
@@ -282,7 +287,12 @@ static uint64_t
 uf_now(void *ctx)
 {
    struct umq_fake *f = ctx;
-   f->now += 1000000ull;
+   f->now_calls++;
+   f->now += f->now_step_ns ? f->now_step_ns : 1000000ull;
+   if (f->retire_fence_ptr && f->retire_after_now_calls > 0u &&
+       f->now_calls >= f->retire_after_now_calls) {
+      __atomic_store_n(f->retire_fence_ptr, f->retire_fence_val, __ATOMIC_RELEASE);
+   }
    return f->now;
 }
 
@@ -615,12 +625,65 @@ test_umq_l2_coherence_opt(void)
    acd_umq_mgr_init(&mgr, k, va_mgr, RDNA4N_CAP_MES_UMQ);
    CHECK(!mgr.l2_coherence_opt);
    CHECK(acd_umq_submit(&mgr, RDNA4N_UMQ_TYPE_COMPUTE, &ib, 1, false, 0, &s1) == 0);
+   *mgr.q[RDNA4N_UMQ_TYPE_COMPUTE].fence_cpu = 1ull;
    CHECK(acd_umq_submit(&mgr, RDNA4N_UMQ_TYPE_COMPUTE, &ib, 1, false, 0, &s2) == 0);
    CHECK(mgr.q[RDNA4N_UMQ_TYPE_COMPUTE].ring_cpu[24 + 2] == ACD_PM4_ACQUIRE_MEM);
    CHECK(mgr.q[RDNA4N_UMQ_TYPE_COMPUTE].ring_cpu[24 + 9] == ACD_PM4_GFX12_GCR_CNTL);
    *mgr.q[RDNA4N_UMQ_TYPE_COMPUTE].fence_cpu = 2ull;
    acd_umq_mgr_fini(&mgr);
    unsetenv("GARNET_UMQ_L2_COHERENCE_OPT");
+
+   /* GEM_VA GL2 dirty filter: fresh non-PRT non-CPU MAP and UC MAP keep GL2 clean;
+    * UNMAP/REPLACE/CLEAR, PRT, and cached host-mapped/userptr BOs still dirty GL2. */
+   const uint64_t rw = AMDGPU_VM_PAGE_READABLE | AMDGPU_VM_PAGE_WRITEABLE;
+   CHECK(!acd_umq_gem_va_needs_gl2_dirty(AMDGPU_VA_OP_MAP, rw, false, false));
+   CHECK(!acd_umq_gem_va_needs_gl2_dirty(AMDGPU_VA_OP_MAP, rw | AMDGPU_VM_MTYPE_UC, true, false));
+   CHECK(!acd_umq_gem_va_needs_gl2_dirty(AMDGPU_VA_OP_MAP, rw | AMDGPU_VM_MTYPE_UC, false, true));
+   CHECK(acd_umq_gem_va_needs_gl2_dirty(AMDGPU_VA_OP_MAP, rw, true, false));
+   CHECK(acd_umq_gem_va_needs_gl2_dirty(AMDGPU_VA_OP_MAP, rw, false, true));
+   CHECK(acd_umq_gem_va_needs_gl2_dirty(AMDGPU_VA_OP_MAP, rw | AMDGPU_VM_PAGE_PRT, false, false));
+   CHECK(acd_umq_gem_va_needs_gl2_dirty(AMDGPU_VA_OP_UNMAP, 0ull, false, false));
+   CHECK(acd_umq_gem_va_needs_gl2_dirty(AMDGPU_VA_OP_REPLACE, rw, false, false));
+   CHECK(acd_umq_gem_va_needs_gl2_dirty(AMDGPU_VA_OP_CLEAR, rw, false, false));
+
+   /* Pure packet builder: idle consecutive compute omits CS_PARTIAL_FLUSH while keeping HDP_FLUSH + L0_ONLY. */
+   n = acd_umq_build_submit_dwords_ex(pkt, 64, RDNA4N_UMQ_TYPE_COMPUTE, &ib, 1,
+                                      false, 0, 0, 0x200080ull, 5ull, ACD_UMQ_SUBMIT_F_QUEUE_IDLE);
+   CHECK(n == 24u && pkt[0] == ACD_PM4_HDP_FLUSH && pkt[1] == 0u);
+   CHECK(pkt[2] == ACD_PM4_ACQUIRE_MEM && pkt[9] == ACD_PM4_GFX12_GCR_CNTL_L0_ONLY);
+   CHECK(pkt[10] == ACD_PM4_INDIRECT_BUFFER && pkt[14] == ACD_PM4_RELEASE_MEM);
+   CHECK(pkt[22] == ACD_PM4_NOP1 && pkt[23] == ACD_PM4_NOP1);
+
+   /* Live idle-queue CS_PARTIAL_FLUSH skip + in-flight CS_PARTIAL_FLUSH retention + <50us fast-poll. */
+   acd_umq_mgr_init(&mgr, k, va_mgr, RDNA4N_CAP_MES_UMQ);
+   CHECK(acd_umq_submit(&mgr, RDNA4N_UMQ_TYPE_COMPUTE, &ib, 1, false, 0, &s1) == 0);
+   /* Retire s1 so queue is idle before s2 -> s2 skips CS_PARTIAL_FLUSH (ACQUIRE_MEM L0_ONLY at dw 2). */
+   *mgr.q[RDNA4N_UMQ_TYPE_COMPUTE].fence_cpu = 1ull;
+   CHECK(acd_umq_submit(&mgr, RDNA4N_UMQ_TYPE_COMPUTE, &ib, 1, false, 0, &s2) == 0);
+   CHECK(mgr.q[RDNA4N_UMQ_TYPE_COMPUTE].ring_cpu[24 + 0] == ACD_PM4_HDP_FLUSH);
+   CHECK(mgr.q[RDNA4N_UMQ_TYPE_COMPUTE].ring_cpu[24 + 2] == ACD_PM4_ACQUIRE_MEM);
+   CHECK(mgr.q[RDNA4N_UMQ_TYPE_COMPUTE].ring_cpu[24 + 9] == ACD_PM4_GFX12_GCR_CNTL_L0_ONLY);
+   /* s2 is still in-flight (fence_cpu == 1 < 2) -> s3 MUST emit CS_PARTIAL_FLUSH + L0_ONLY. */
+   CHECK(acd_umq_submit(&mgr, RDNA4N_UMQ_TYPE_COMPUTE, &ib, 1, false, 0, &s3) == 0);
+   CHECK(mgr.q[RDNA4N_UMQ_TYPE_COMPUTE].ring_cpu[48 + 2] == ACD_PM4_EVENT_WRITE);
+   CHECK(mgr.q[RDNA4N_UMQ_TYPE_COMPUTE].ring_cpu[48 + 3] == ACD_PM4_EVENT_CS_PARTIAL_FLUSH);
+   CHECK(mgr.q[RDNA4N_UMQ_TYPE_COMPUTE].ring_cpu[48 + 4] == ACD_PM4_ACQUIRE_MEM);
+   CHECK(mgr.q[RDNA4N_UMQ_TYPE_COMPUTE].ring_cpu[48 + 11] == ACD_PM4_GFX12_GCR_CNTL_L0_ONLY);
+
+   /* Short-wait <50us fast-poll on fence_cpu retires cleanly without sleeping. */
+   f.now = 0ull;
+   f.now_step_ns = 10000ull;
+   f.now_calls = 0u;
+   f.retire_fence_ptr = mgr.q[RDNA4N_UMQ_TYPE_COMPUTE].fence_cpu;
+   f.retire_fence_val = 3ull;
+   f.retire_after_now_calls = 3u;
+   bool busy = true;
+   uint64_t ret_seq = 0ull;
+   CHECK(acd_umq_wait_seq(&mgr, s3, 1000000ull, &busy, &ret_seq) == 0);
+   CHECK(!busy && ret_seq == s3 && f.now < 50000ull);
+   f.retire_fence_ptr = NULL;
+   f.now_step_ns = 0ull;
+   acd_umq_mgr_fini(&mgr);
 
    amdgpu_va_manager_deinit(va_mgr);
    free(va_mgr);

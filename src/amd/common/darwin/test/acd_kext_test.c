@@ -63,6 +63,12 @@ struct fake {
    uint32_t last_unmap_handle;
    unsigned close_calls;
    bool unmapped_before_close;
+   uint64_t now_step_ns;
+   unsigned now_calls;
+   unsigned retire_after_now_calls;
+   uint64_t retire_compute_val;
+   uint32_t set_flags_after_now_calls;
+   uint32_t set_flags_val;
 };
 
 static int
@@ -211,7 +217,20 @@ fake_call(void *ctx, uint32_t sel, const uint64_t *sin, uint32_t nsin, const voi
 static uint64_t
 fake_now(void *ctx)
 {
-   return ((struct fake *)ctx)->now;
+   struct fake *f = ctx;
+   if (f->now_step_ns) {
+      f->now_calls++;
+      f->now += f->now_step_ns;
+      if (f->seqno_page && f->retire_after_now_calls > 0u &&
+          f->now_calls >= f->retire_after_now_calls) {
+         __atomic_store_n(&f->seqno_page->compute_retired, f->retire_compute_val, __ATOMIC_RELEASE);
+      }
+      if (f->seqno_page && f->set_flags_after_now_calls > 0u &&
+          f->now_calls >= f->set_flags_after_now_calls) {
+         __atomic_store_n(&f->seqno_page->flags, f->set_flags_val, __ATOMIC_RELEASE);
+      }
+   }
+   return f->now;
 }
 
 static int
@@ -1270,6 +1289,37 @@ test_seqno_ro_page(void)
    page.compute_retired = 12ull;
    CHECK(acd_kext_wait_seq(k, RDNA4N_SEQ_RING_COMPUTE | 12ull, 1000ull, &busy, &st) == 0);
    CHECK(!busy && f.wait_calls == 1u && st.retired == (RDNA4N_SEQ_RING_COMPUTE | 12ull));
+
+   /* Short-wait <50us fast-poll retires via seqno_page with ZERO IOKit syscalls. */
+   f.wait_calls = 0;
+   f.now = 0;
+   f.now_step_ns = 10000ull;
+   f.now_calls = 0;
+   f.retire_after_now_calls = 3u;
+   f.retire_compute_val = 13ull;
+   CHECK(acd_kext_wait_seq(k, RDNA4N_SEQ_RING_COMPUTE | 13ull, 1000000ull, &busy, &st) == 0);
+   CHECK(!busy && f.wait_calls == 0u && st.retired == (RDNA4N_SEQ_RING_COMPUTE | 13ull));
+
+   /* Exceeding the 50us fast-poll window falls back to ACD_SEL_WAIT_SEQ with reduced remaining timeout. */
+   f.wait_calls = 0;
+   f.now = 0;
+   f.now_calls = 0;
+   f.retire_after_now_calls = 0u;
+   f.busy_polls = 1;
+   CHECK(acd_kext_wait_seq(k, RDNA4N_SEQ_RING_COMPUTE | 14ull, 1000000ull, &busy, &st) == 0);
+   CHECK(busy && f.wait_calls == 1u && f.last_wait_rel == 950000ull);
+
+   /* Hung flag observed mid-fast-poll fails closed with -ECANCELED and zero IOKit syscalls. */
+   f.wait_calls = 0;
+   f.now = 0;
+   f.now_calls = 0;
+   f.set_flags_after_now_calls = 2u;
+   f.set_flags_val = RDNA4N_SEQNO_PAGE_F_HUNG;
+   CHECK(acd_kext_wait_seq(k, RDNA4N_SEQ_RING_COMPUTE | 14ull, 1000000ull, &busy, NULL) == -ECANCELED);
+   CHECK(f.wait_calls == 0u);
+   f.now_step_ns = 0ull;
+   f.set_flags_after_now_calls = 0u;
+   page.flags = 0u;
 
    /* Hung / poisoned session flags fail closed with -ECANCELED and suppress peek_retired. */
    page.flags = RDNA4N_SEQNO_PAGE_F_HUNG;

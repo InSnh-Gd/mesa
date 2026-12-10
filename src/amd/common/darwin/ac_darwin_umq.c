@@ -13,9 +13,11 @@
 #include <string.h>
 #include <unistd.h>
 
-#define ACD_UMQ_HANG_PROBE_NS  500000000ull
-#define ACD_UMQ_TEARDOWN_NS    500000000ull
-#define ACD_UMQ_RING_HEADROOM  16u
+#define ACD_UMQ_HANG_PROBE_NS       500000000ull
+#define ACD_UMQ_TEARDOWN_NS         500000000ull
+#define ACD_UMQ_FAST_POLL_NS        50000ull
+#define ACD_UMQ_FAST_POLL_MAX_ITERS 2048u
+#define ACD_UMQ_RING_HEADROOM       16u
 /* All UMQ BOs (ring, ctrl, EOP) require EXECUTABLE for GFX12 UTCL2 CP/MEC fetch. */
 #define ACD_UMQ_VM_FLAGS (AMDGPU_VM_PAGE_READABLE | AMDGPU_VM_PAGE_WRITEABLE | \
                           AMDGPU_VM_PAGE_EXECUTABLE | AMDGPU_VM_MTYPE_UC)
@@ -81,6 +83,19 @@ acd_umq_l2_coherence_opt_enabled(void)
    return true;
 }
 
+bool
+acd_umq_gem_va_needs_gl2_dirty(uint32_t operation, uint64_t vm_flags,
+                               bool bo_has_cpu_map, bool bo_is_userptr)
+{
+   if (operation != AMDGPU_VA_OP_MAP)
+      return true;
+   if ((vm_flags & AMDGPU_VM_PAGE_PRT) != 0ull)
+      return true;
+   if ((vm_flags & AMDGPU_VM_MTYPE_MASK) == AMDGPU_VM_MTYPE_UC)
+      return false;
+   return bo_has_cpu_map || bo_is_userptr;
+}
+
 static void
 umq_note_retired(struct acd_umq_queue *q, uint64_t raw_val)
 {
@@ -122,11 +137,14 @@ acd_umq_build_submit_dwords_ex(uint32_t *out, uint32_t cap, uint32_t queue_type,
 
    const bool is_compute = (queue_type == RDNA4N_UMQ_TYPE_COMPUTE);
    const bool full_gl2 = !is_compute || (submit_flags & ACD_UMQ_SUBMIT_F_FULL_GL2_SYNC) != 0u;
+   const bool need_cs_flush = is_compute && !full_gl2 && (submit_flags & ACD_UMQ_SUBMIT_F_QUEUE_IDLE) == 0u;
    /* Preamble:
-    * - GFX or full-GL2 compute: HDP_FLUSH (2) + ACQUIRE_MEM(GL2_WB|GL2_INV|L0) (8) [+ PFP_SYNC_ME (2)]
-    * - Consecutive compute (GL2-preserving): HDP_FLUSH (2) + EVENT_WRITE(CS_PARTIAL_FLUSH) (2)
-    *   + ACQUIRE_MEM(L0_ONLY) (8) = 12 dw. */
-   const uint32_t preamble_dw = is_compute ? (full_gl2 ? 10u : 12u) : 12u;
+    * - GFX: HDP_FLUSH (2) + ACQUIRE_MEM(GL2_WB|GL2_INV|L0) (8) + PFP_SYNC_ME (2) = 12 dw
+    * - Full-GL2 compute: HDP_FLUSH (2) + ACQUIRE_MEM(GL2_WB|GL2_INV|L0) (8) = 10 dw
+    * - Consecutive compute (in-flight prior waves): HDP_FLUSH (2) + EVENT_WRITE(CS_PARTIAL_FLUSH) (2)
+    *   + ACQUIRE_MEM(L0_ONLY) (8) = 12 dw
+    * - Consecutive compute (queue already idle): HDP_FLUSH (2) + ACQUIRE_MEM(L0_ONLY) (8) = 10 dw */
+   const uint32_t preamble_dw = is_compute ? (need_cs_flush ? 12u : 10u) : 12u;
    const uint32_t raw_dw = preamble_dw + n_ibs * 4u + (has_user_fence ? 8u : 0u) + 8u;
    const uint32_t aligned_dw = (raw_dw + (ACD_UMQ_RPTR_BLOCK_DWORDS - 1u)) & ~(ACD_UMQ_RPTR_BLOCK_DWORDS - 1u);
    if (cap < aligned_dw)
@@ -141,7 +159,7 @@ acd_umq_build_submit_dwords_ex(uint32_t *out, uint32_t cap, uint32_t queue_type,
    /* Always flush BAR0 WC writes from NBIF HDP before IB fetch. */
    out[k++] = ACD_PM4_HDP_FLUSH;
    out[k++] = 0u;
-   if (is_compute && !full_gl2) {
+   if (need_cs_flush) {
       /* Drain prior compute waves on MEC (UNORD_DISPATCH) and invalidate on-chip L0/I$
        * caches while preserving clean lines in the 4 MiB GL2 cache. */
       out[k++] = ACD_PM4_EVENT_WRITE;
@@ -598,6 +616,10 @@ acd_umq_submit_ex(struct acd_umq_mgr *m, uint32_t queue_type, const struct rdna4
    }
 
    const bool dirty = __atomic_exchange_n(&q->needs_full_gl2_sync, false, __ATOMIC_ACQ_REL);
+   const uint64_t live_retired = q->fence_cpu ? __atomic_load_n(q->fence_cpu, __ATOMIC_ACQUIRE) : 0ull;
+   if (live_retired > 0ull)
+      umq_note_retired(q, live_retired);
+   const bool queue_idle = (q->emitted_seq > 0ull && live_retired >= q->emitted_seq);
    const bool first_chunk_full_gl2 =
       !m->l2_coherence_opt || queue_type != RDNA4N_UMQ_TYPE_COMPUTE || q->emitted_seq == 0ull ||
       (submit_flags & ACD_UMQ_SUBMIT_F_FULL_GL2_SYNC) != 0u || dirty;
@@ -614,7 +636,9 @@ acd_umq_submit_ex(struct acd_umq_mgr *m, uint32_t queue_type, const struct rdna4
       const uint64_t next_tagged = tag | next_raw;
       const bool chunk_full_gl2 = (off == 0u) ? first_chunk_full_gl2
                                               : (!m->l2_coherence_opt || queue_type != RDNA4N_UMQ_TYPE_COMPUTE);
-      const uint32_t chunk_flags = chunk_full_gl2 ? ACD_UMQ_SUBMIT_F_FULL_GL2_SYNC : 0u;
+      const uint32_t chunk_flags =
+         chunk_full_gl2 ? ACD_UMQ_SUBMIT_F_FULL_GL2_SYNC
+                        : ((off == 0u && queue_idle) ? ACD_UMQ_SUBMIT_F_QUEUE_IDLE : 0u);
 
       const uint32_t ndw = acd_umq_build_submit_dwords_ex(pkt, (uint32_t)(sizeof(pkt) / sizeof(pkt[0])), queue_type,
                                                           ibs + off, n, last && has_user_fence, user_fence_va,
@@ -709,7 +733,10 @@ acd_umq_wait_seq(struct acd_umq_mgr *m, uint64_t seq, uint64_t rel_ns, bool *bus
       rel_ns = RDNA4N_WAIT_CAP_NS;
 
    const uint64_t start = acd_kext_now_ns(m->kext);
+   const uint64_t fast_poll_ns = rel_ns < ACD_UMQ_FAST_POLL_NS ? rel_ns : ACD_UMQ_FAST_POLL_NS;
    uint64_t next_hang_probe = start + ACD_UMQ_HANG_PROBE_NS;
+   bool in_fast_poll = true;
+   unsigned yield_iters = 0;
    for (unsigned iter = 0;; iter++) {
       if (!__atomic_load_n(&q->active, __ATOMIC_ACQUIRE)) {
          const uint64_t lr = __atomic_load_n(&q->last_retired, __ATOMIC_ACQUIRE);
@@ -726,14 +753,26 @@ acd_umq_wait_seq(struct acd_umq_mgr *m, uint64_t seq, uint64_t rel_ns, bool *bus
             *retired = tag | cur;
          return 0;
       }
+      if (in_fast_poll && iter < ACD_UMQ_FAST_POLL_MAX_ITERS && (iter & 15u) != 15u) {
+         umq_cpu_pause();
+         continue;
+      }
       const uint64_t now = acd_kext_now_ns(m->kext);
-      if (now - start >= rel_ns) {
+      const uint64_t elapsed = now >= start ? (now - start) : 0ull;
+      if (elapsed >= rel_ns) {
          if (cur)
             umq_note_retired(q, cur);
          *busy = true;
          if (retired)
             *retired = tag | cur;
          return 0;
+      }
+      if (in_fast_poll) {
+         if (elapsed < fast_poll_ns && iter < ACD_UMQ_FAST_POLL_MAX_ITERS) {
+            umq_cpu_pause();
+            continue;
+         }
+         in_fast_poll = false;
       }
       if (now >= next_hang_probe) {
          next_hang_probe = now + ACD_UMQ_HANG_PROBE_NS;
@@ -744,16 +783,16 @@ acd_umq_wait_seq(struct acd_umq_mgr *m, uint64_t seq, uint64_t rel_ns, bool *bus
             return -ETIME;
          }
       }
-      if (iter < 256u)
-         umq_cpu_pause();
-      else if (iter < 512u)
+      if (elapsed < 150000ull && yield_iters < 64u) {
+         yield_iters++;
          sched_yield();
-      else if (iter < 560u)
+      } else if (elapsed < 1000000ull) {
          usleep(20);
-      else if (iter < 640u)
+      } else if (elapsed < 5000000ull) {
          usleep(50);
-      else
+      } else {
          usleep(200);
+      }
    }
 }
 
