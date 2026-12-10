@@ -137,6 +137,12 @@ struct radv_physical_device {
    /* Whether GFX12 subgroup-invariant compute shaders with indirect private stack loops use Wave32. */
    bool gfx12_cs_divergent_wave32;
 
+   /* GFX12 VMEM-loop private-stack scratch lowering mode: 0=off, 1=Wave64 scratch, 2=Wave32 scratch. */
+   uint8_t gfx12_cs_vmem_stack_scratch;
+
+   /* Whether GFX12 compute private stacks use transposed SoA LDS layout (lifts VMEM-loop veto). */
+   bool gfx12_cs_soa_lds_stack;
+
    /* Number of threads per wave. */
    uint8_t ps_wave_size;
    uint8_t cs_wave_size;
