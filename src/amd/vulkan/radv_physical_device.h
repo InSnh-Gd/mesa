@@ -131,6 +131,9 @@ struct radv_physical_device {
    /* Whether GFX12 intra-CB GPU->GPU shader barriers may skip whole-L2 flushes. */
    bool gfx12_l2_barrier_opt;
 
+   /* Whether GFX12 indirect/index barriers downgrade GL2_WB|GL2_INV to GL2_WB only. */
+   bool gfx12_l2_indirect_opt;
+
    /* Whether GFX12 compute shaders promote indirect private stacks to LDS/scratch. */
    bool gfx12_cs_private_stack_opt;
 
