@@ -421,70 +421,6 @@ radv_cs_is_subgroup_invariant(const nir_shader *nir)
    return true;
 }
 
-static bool
-radv_cf_list_has_indirect_private_stack_loop(const struct exec_list *cf_list, bool in_loop)
-{
-   foreach_list_typed (nir_cf_node, node, node, cf_list) {
-      switch (node->type) {
-      case nir_cf_node_block: {
-         if (!in_loop)
-            break;
-         nir_block *block = nir_cf_node_as_block(node);
-         nir_foreach_instr (instr, block) {
-            if (instr->type != nir_instr_type_intrinsic)
-               continue;
-            const nir_intrinsic_instr *intrin = nir_instr_as_intrinsic(instr);
-            if (intrin->intrinsic == nir_intrinsic_load_scratch ||
-                intrin->intrinsic == nir_intrinsic_store_scratch)
-               return true;
-            if (intrin->intrinsic != nir_intrinsic_load_deref &&
-                intrin->intrinsic != nir_intrinsic_store_deref)
-               continue;
-            nir_deref_instr *deref = nir_src_as_deref(intrin->src[0]);
-            if (!nir_deref_mode_is_one_of(deref, nir_var_shader_temp | nir_var_function_temp) ||
-                !nir_deref_instr_has_indirect(deref))
-               continue;
-            nir_variable *var = nir_deref_instr_get_variable(deref);
-            if (!var)
-               continue;
-            unsigned var_size = 0, var_align = 0;
-            glsl_get_natural_size_align_bytes(var->type, &var_size, &var_align);
-            if (var_size >= 64)
-               return true;
-         }
-         break;
-      }
-      case nir_cf_node_if: {
-         nir_if *nif = nir_cf_node_as_if(node);
-         if (radv_cf_list_has_indirect_private_stack_loop(&nif->then_list, in_loop) ||
-             radv_cf_list_has_indirect_private_stack_loop(&nif->else_list, in_loop))
-            return true;
-         break;
-      }
-      case nir_cf_node_loop: {
-         nir_loop *loop = nir_cf_node_as_loop(node);
-         if (radv_cf_list_has_indirect_private_stack_loop(&loop->body, true) ||
-             radv_cf_list_has_indirect_private_stack_loop(&loop->continue_list, true))
-            return true;
-         break;
-      }
-      default:
-         break;
-      }
-   }
-   return false;
-}
-
-static bool
-radv_cs_has_indirect_private_stack_loop(const nir_shader *nir)
-{
-   nir_foreach_function_impl (impl, nir) {
-      if (radv_cf_list_has_indirect_private_stack_loop(&impl->body, false))
-         return true;
-   }
-   return false;
-}
-
 static void
 radv_shader_choose_subgroup_size(const struct radv_compiler_info *compiler_info, nir_shader *nir,
                                  const struct radv_shader_stage_key *stage_key, unsigned spirv_version)
@@ -525,10 +461,16 @@ radv_shader_choose_subgroup_size(const struct radv_compiler_info *compiler_info,
       else if (nir->info.stage == MESA_SHADER_MESH)
          default_wave_size = compiler_info->key.ge_wave_size;
       else if (compiler_info->ac->gfx_level >= GFX12 && nir->info.stage == MESA_SHADER_COMPUTE &&
-               compiler_info->key.gfx12_cs_divergent_wave32 && radv_cs_is_subgroup_invariant(nir) &&
-               radv_cs_has_indirect_private_stack_loop(nir))
-         default_wave_size = 32;
-      else
+               compiler_info->key.gfx12_cs_divergent_wave32 && radv_cs_is_subgroup_invariant(nir)) {
+         const ac_nir_cs_indirect_derefs_options indirect_opts = {
+            .scratch_threshold = 256,
+            .max_lds_bytes = MIN2(compiler_info->ac->lds_size_per_workgroup, 32768u),
+            .promote_to_lds = compiler_info->key.gfx12_cs_private_stack_opt,
+         };
+         default_wave_size = ac_nir_cs_should_use_divergent_wave32(nir, compiler_info->ac, &indirect_opts)
+                                ? 32
+                                : compiler_info->key.cs_wave_size;
+      } else
          default_wave_size = compiler_info->key.cs_wave_size;
 
       /* Games don't always request full subgroups when they should, which can cause bugs if cswave32

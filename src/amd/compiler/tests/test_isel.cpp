@@ -2001,9 +2001,10 @@ BEGIN_TEST(isel.gfx12.cs_private_stack_vmem_64b_lds_wave32)
    print_cs_stack_metrics(pbld);
 END_TEST
 
-BEGIN_TEST(isel.gfx12.cs_private_stack_vmem_128b_stays_vgpr_wave32)
-   /* A 128 B stack in a VMEM-latency loop at wg=64 would cut GFX12 LDS occupancy from
-    * 16 to 7 Wave32/SIMD; decline LDS and keep it in VGPRs with Wave32 and zero scratch. */
+BEGIN_TEST(isel.gfx12.cs_private_stack_vmem_128b_stays_vgpr_wave64)
+   /* A 128 B stack in a VMEM-latency loop at wg=64 declines LDS promotion (LDS=0)
+    * and stays in VGPRs; keep Wave64 so thread occupancy stays 640/SIMD instead of
+    * dropping to 512/SIMD with Wave32. */
    if (!set_variant(GFX12))
       return;
 
@@ -2032,7 +2033,7 @@ BEGIN_TEST(isel.gfx12.cs_private_stack_vmem_128b_stays_vgpr_wave32)
       }
    );
 
-   //>> subgroup_size: 32
+   //>> subgroup_size: 64
    //! has_ds: 0
    //! has_scratch: 0
    PipelineBuilder pbld(get_vk_device(GFX12));
@@ -2161,7 +2162,7 @@ BEGIN_TEST(isel.gfx12.cs_private_stack_128b_lds_pressure_stays_vgpr)
       }
    );
 
-   //>> subgroup_size: 32
+   //>> subgroup_size: 64
    //! has_ds: 1
    //! has_scratch: 0
    PipelineBuilder pbld(get_vk_device(GFX12));

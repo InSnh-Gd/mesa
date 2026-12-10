@@ -188,9 +188,19 @@ ac_nir_lower_indirect_derefs_early(nir_shader *shader);
 bool
 ac_nir_lower_indirect_derefs(nir_shader *shader);
 
+typedef struct {
+   unsigned scratch_threshold;
+   unsigned max_lds_bytes;
+   bool promote_to_lds;
+} ac_nir_cs_indirect_derefs_options;
+
+bool
+ac_nir_cs_should_use_divergent_wave32(const nir_shader *shader, const struct ac_compiler_info *info,
+                                      const ac_nir_cs_indirect_derefs_options *opts);
+
 bool
 ac_nir_lower_indirect_derefs_cs(nir_shader *shader, const struct ac_compiler_info *info,
-                                unsigned scratch_threshold, unsigned max_lds_bytes);
+                                const ac_nir_cs_indirect_derefs_options *opts);
 
 typedef struct {
    const struct ac_compiler_info *compiler_info;
