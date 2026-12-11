@@ -14,6 +14,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <time.h>
 
 #include "common/amd_family.h"
 #include "common/amdgpu_devices.h"
@@ -1652,21 +1653,37 @@ acd_bo_free(acd_device_handle dev, amdgpu_bo_handle bo)
       return 0;
    }
    int r = 0;
-   /* the CPU mapping goes first (contract 3.4); the kext then frees the BO.  A userptr BO's cpu is the caller's own pointer: nothing to unmap. */
-   if (bo->cpu && !bo->userptr) {
-      r = acd_kext_bo_unmap(dev->core->kext, bo->handle, bo->cpu);
-      bo->cpu = NULL;
-   }
+   void *unmap_cpu = NULL;
    const uint32_t handle = bo->handle;
    bool was_mapped = false;
    pthread_mutex_lock(&dev->core->bo_lock);
    was_mapped = bo->mapped_va != 0ull;
+   /* Detach any active CPU mapping under bo_lock so unmap always precedes BoFree (contract 3.4).
+    * A userptr BO's cpu is the caller's own pointer: nothing to unmap. */
+   if (bo->cpu && !bo->userptr) {
+      unmap_cpu = bo->cpu;
+      bo->cpu = NULL;
+      bo->cpu_size = 0;
+      bo->cpu_refs = 0;
+   }
    if (dev->core->bos && handle < dev->core->max_bos && dev->core->bos[handle] == bo)
       dev->core->bos[handle] = NULL;
    pthread_mutex_unlock(&dev->core->bo_lock);
+   if (unmap_cpu)
+      r = acd_kext_bo_unmap(dev->core->kext, handle, unmap_cpu);
    if (was_mapped)
       acd_umq_mark_gl2_dirty(&dev->core->umq);
    int r2 = acd_kext_bo_free(dev->core->kext, handle);
+   /* Bounded retry on -EBUSY (transient vmd unmap / UMQ teardown race) to avoid silently orphaning VRAM BOs. */
+   for (int attempt = 0; r2 == -EBUSY && attempt < 5; attempt++) {
+      struct timespec ts = { 0, 1000000L << attempt }; /* 1, 2, 4, 8, 16 ms = 31 ms max */
+      nanosleep(&ts, NULL);
+      r2 = acd_kext_bo_free(dev->core->kext, handle);
+   }
+   if (r2 == -EBUSY) {
+      fprintf(stderr, "radv-darwin: acd_bo_free: handle %u remained EBUSY after 5 retries (unmap=%d); BO orphaned in session\n",
+              handle, r);
+   }
    free(bo);
    return r2 ? r2 : r;
 }
@@ -1705,12 +1722,23 @@ acd_bo_cpu_unmap(acd_device_handle dev, amdgpu_bo_handle bo)
 {
    if (dev->host_bo)
       return 0;
-   /* The mapping stays cached until BoFree (acd_bo_free unmaps it first). */
+   /* Drop kernel BAR0/GTT CPU mapping when cpu_refs reaches 0 so vmd retain counts
+    * do not stay elevated until process teardown (and trigger EBUSY on BoFree).
+    * Hold bo_lock across acd_kext_bo_unmap (symmetric with acd_bo_cpu_map) so
+    * concurrent map/unmap on the same BO handle cannot race in the kernel. */
+   int r = 0;
    pthread_mutex_lock(&dev->core->bo_lock);
-   if (bo->cpu_refs)
+   if (bo->cpu_refs > 0)
       bo->cpu_refs--;
+   if (bo->cpu_refs == 0 && bo->cpu && !bo->userptr) {
+      void *unmap_cpu = bo->cpu;
+      uint32_t handle = bo->handle;
+      bo->cpu = NULL;
+      bo->cpu_size = 0;
+      r = acd_kext_bo_unmap(dev->core->kext, handle, unmap_cpu);
+   }
    pthread_mutex_unlock(&dev->core->bo_lock);
-   return 0;
+   return r;
 }
 
 /* has_userptr (VK_EXT_external_memory_host) exactly when the kernel reported ABI >= 1.9 through the version query (Hello with the minor flag). */

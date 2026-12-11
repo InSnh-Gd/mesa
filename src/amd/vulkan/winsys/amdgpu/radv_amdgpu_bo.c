@@ -407,8 +407,14 @@ radv_amdgpu_winsys_bo_destroy(struct radeon_winsys *_ws, struct radeon_winsys_bo
       return;
    }
 
-   if (bo->cpu_map)
+   if (bo->cpu_map) {
+#ifdef HAVE_AMDGPU_DARWIN
+      ac_drm_bo_cpu_unmap(ws->dev, bo->bo);
+#else
       munmap(bo->cpu_map, bo->base.size);
+#endif
+      bo->cpu_map = NULL;
+   }
 
    if (ws->debug_all_bos)
       radv_amdgpu_global_bo_list_del(ws, bo);
@@ -1043,6 +1049,7 @@ radv_amdgpu_winsys_bo_map(struct radeon_winsys *_ws, struct radeon_winsys_bo *_b
 
       if (ac_drm_bo_cpu_map(ws->dev, bo->bo, &data))
          return NULL;
+      bo->cpu_map = data;
       return data;
    }
 #endif
@@ -1078,6 +1085,9 @@ radv_amdgpu_winsys_bo_unmap(struct radeon_winsys *_ws, struct radeon_winsys_bo *
 
    assert(bo->cpu_map);
    if (replace) {
+#ifdef HAVE_AMDGPU_DARWIN
+      ac_drm_bo_cpu_unmap(radv_amdgpu_winsys(_ws)->dev, bo->bo);
+#endif
       (void)mmap(bo->cpu_map, bo->base.size, PROT_NONE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED, -1, 0);
    } else {
 #ifdef HAVE_AMDGPU_DARWIN

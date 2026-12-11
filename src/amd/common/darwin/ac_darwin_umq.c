@@ -87,13 +87,17 @@ bool
 acd_umq_gem_va_needs_gl2_dirty(uint32_t operation, uint64_t vm_flags,
                                bool bo_has_cpu_map, bool bo_is_userptr)
 {
+   (void)bo_has_cpu_map;
+   (void)bo_is_userptr;
    if (operation != AMDGPU_VA_OP_MAP)
       return true;
    if ((vm_flags & AMDGPU_VM_PAGE_PRT) != 0ull)
       return true;
    if ((vm_flags & AMDGPU_VM_MTYPE_MASK) == AMDGPU_VM_MTYPE_UC)
       return false;
-   return bo_has_cpu_map || bo_is_userptr;
+   /* SDMA pageon/clear writes VRAM bypassing GFX12 GL2 before the first GPU
+    * use; mark GL2 dirty on every non-UC VA map so stale lines are invalidated. */
+   return true;
 }
 
 static void
