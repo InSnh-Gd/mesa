@@ -678,6 +678,15 @@ radv_shader_spirv_to_nir(const struct radv_compiler_info *compiler_info, struct 
        */
       NIR_PASS(_, nir, nir_lower_variable_initializers, ~0);
 
+      /* Split typed Private/Function structs before subgroup-size selection on
+       * compute shaders so ac_nir_cs_should_use_divergent_wave32() inspects only
+       * genuinely indirect post-split member arrays instead of whole structs.
+       */
+      if (nir->info.stage == MESA_SHADER_COMPUTE) {
+         NIR_PASS(_, nir, nir_split_var_copies);
+         NIR_PASS(_, nir, nir_split_struct_vars, nir_var_function_temp | nir_var_shader_temp);
+      }
+
       radv_shader_choose_subgroup_size(compiler_info, nir, &stage->key, vk_spirv_version(spirv, stage->spirv.size));
 
       progress = false;
@@ -731,6 +740,7 @@ radv_shader_spirv_to_nir(const struct radv_compiler_info *compiler_info, struct 
        * than it needs to be.
        */
       NIR_PASS(_, nir, nir_lower_global_vars_to_local);
+      NIR_PASS(_, nir, nir_split_struct_vars, nir_var_function_temp);
 
       NIR_PASS(_, nir, nir_lower_vars_to_ssa);
 

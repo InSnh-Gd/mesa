@@ -167,6 +167,7 @@ if with_gfx_compute
   amd_common_files += files(
     'nir/ac_nir.c',
     'nir/ac_nir.h',
+    'nir/ac_nir_cs_wave_policy.h',
     'nir/ac_nir_assign_io_locations.c',
     'nir/ac_nir_helpers.h',
     'nir/ac_nir_opt_outputs.c',
