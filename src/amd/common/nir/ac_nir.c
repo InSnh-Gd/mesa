@@ -6,6 +6,7 @@
 
 #include "ac_gpu_info.h"
 #include "ac_nir.h"
+#include "ac_nir_cs_wave_policy.h"
 #include "ac_nir_helpers.h"
 #include "nir_builder.h"
 #include "nir_deref.h"
@@ -683,7 +684,7 @@ ac_nir_cs_should_use_divergent_wave32(const nir_shader *shader, const struct ac_
 
    nir_function_impl *impl = nir_shader_get_entrypoint(shader);
    if (ac_nir_cf_list_has_scratch_in_loop(&impl->body, false))
-      return true;
+      return shader->scratch_size <= AC_NIR_CS_DIVERGENT_WAVE32_MAX_SCRATCH_BYTES;
 
    const uint64_t wg_size = (uint64_t)shader->info.workgroup_size[0] *
                             (uint64_t)shader->info.workgroup_size[1] *
@@ -728,7 +729,7 @@ ac_nir_cs_should_use_divergent_wave32(const nir_shader *shader, const struct ac_
    }
 
    uint64_t cur_lds = ac_nir_estimate_shared_size(shader);
-   bool use_wave32 = false;
+   struct ac_nir_cs_wave32_state wave32_st = {0};
 
    util_dynarray_foreach(&candidates, nir_variable *, var_ptr) {
       nir_variable *var = *var_ptr;
@@ -776,19 +777,17 @@ ac_nir_cs_should_use_divergent_wave32(const nir_shader *shader, const struct ac_
       if (!in_loop)
          continue;
 
-      /* Select Wave32 only when the loop stack moves to LDS, spills to scratch
-       * (> scratch_threshold), or explicitly requests Wave32 scratch lowering.
-       * VGPR-resident and Wave64-scratch VMEM loops stay Wave64 for higher
-       * thread occupancy per SIMD (640..1024 vs 512). */
-      if (promoted || var_size > opts->scratch_threshold ||
-          (opts->vmem_stack_scratch && vmem_stack_scratch_wave32 && in_vmem_loop)) {
-         use_wave32 = true;
-         break;
-      }
+      /* Select Wave32 only when the loop stack moves to LDS, spills to a small
+       * divergent scratch stack (scratch_threshold < var_size <= 1024 B), or
+       * explicitly requests Wave32 scratch lowering. Large >1 KiB non-LDS
+       * private arenas and VGPR-resident VMEM loops stay Wave64 on GFX12. */
+      ac_nir_cs_wave32_observe_loop_var(&wave32_st, var_size, opts->scratch_threshold, promoted,
+                                        opts->vmem_stack_scratch && vmem_stack_scratch_wave32,
+                                        in_vmem_loop);
    }
 
    util_dynarray_fini(&candidates);
-   return use_wave32;
+   return ac_nir_cs_wave32_finalize(&wave32_st);
 }
 
 /* Promote dynamically-indexed compute function-temp arrays (64..512 B) to
