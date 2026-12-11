@@ -186,6 +186,13 @@ main(void)
                                           cs, sw, 1, cs | ind, sr | ind_r, 0) == RADV_GFX12_SRC_L2_KEEP_INV);
    CHECK(radv_gfx12_barrier_src_l2_action(true, false, false, true, true, false, false,
                                           cs, sw, 0, cs | ind, sr | ind_r, 1) == RADV_GFX12_SRC_L2_KEEP_INV);
+   /* Host writes / HOST src stage must never skip GL2 invalidation. */
+   CHECK(radv_gfx12_barrier_src_l2_action(true, false, false, true, true, false, false,
+                                          VK_PIPELINE_STAGE_2_HOST_BIT, VK_ACCESS_2_HOST_WRITE_BIT, 0,
+                                          cs, sr, 0) == RADV_GFX12_SRC_L2_KEEP_INV);
+   CHECK(radv_gfx12_barrier_src_l2_action(true, false, false, true, false, false, false,
+                                          VK_PIPELINE_STAGE_2_HOST_BIT, VK_ACCESS_2_HOST_WRITE_BIT, 0,
+                                          cs, sr, 0) == RADV_GFX12_SRC_L2_KEEP_INV);
 
    printf("radv_gfx12_barrier_opt_test: %d checks, %d failures\n", g_checks, g_failures);
    return g_failures ? 1 : 0;

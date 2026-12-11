@@ -54,9 +54,18 @@ struct fake_k {
    uint64_t seq;
    uint64_t now;
    uint32_t conn;
+   uint32_t map_calls;
+   uint32_t unmap_calls;
+   uint32_t last_unmap_handle;
+   void *last_unmap_addr;
+   uint32_t bo_free_calls;
+   uint32_t bo_free_busy_left;
+   bool bo_free_saw_unmapped;
+   bool mapped_active;
 };
 
 static struct fake_k g_fk;
+static uint8_t g_fk_map_backing[4096];
 
 static uint32_t
 fk_get_conn(void *ctx)
@@ -70,6 +79,30 @@ fk_now(void *ctx)
 {
    struct fake_k *f = ctx;
    return f->now;
+}
+
+static int
+fk_map(void *ctx, uint32_t handle, bool write_combine, void **addr, size_t *size)
+{
+   struct fake_k *f = ctx;
+   (void)handle;
+   (void)write_combine;
+   f->map_calls++;
+   f->mapped_active = true;
+   *addr = g_fk_map_backing;
+   *size = sizeof(g_fk_map_backing);
+   return 0;
+}
+
+static int
+fk_unmap(void *ctx, uint32_t handle, void *addr)
+{
+   struct fake_k *f = ctx;
+   f->unmap_calls++;
+   f->last_unmap_handle = handle;
+   f->last_unmap_addr = addr;
+   f->mapped_active = false;
+   return 0;
 }
 
 static int
@@ -118,6 +151,12 @@ fk_call(void *ctx, uint32_t sel, const uint64_t *sin, uint32_t nsin, const void 
       return 0;
    }
    case ACD_SEL_BO_FREE:
+      f->bo_free_calls++;
+      f->bo_free_saw_unmapped = !f->mapped_active;
+      if (f->bo_free_busy_left > 0u) {
+         f->bo_free_busy_left--;
+         return (int)ACD_KR_BUSY;
+      }
       if (f->n_bo_freed < 16)
          f->bo_freed[f->n_bo_freed++] = (uint32_t)sin[0];
       return 0;
@@ -253,7 +292,13 @@ fk_call(void *ctx, uint32_t sel, const uint64_t *sin, uint32_t nsin, const void 
 int
 acd_kext_open_iokit(struct acd_kext **out)
 {
-   static const struct acd_kext_ops ops = {.call = fk_call, .now_ns = fk_now, .get_conn = fk_get_conn};
+   static const struct acd_kext_ops ops = {
+      .call = fk_call,
+      .map = fk_map,
+      .unmap = fk_unmap,
+      .now_ns = fk_now,
+      .get_conn = fk_get_conn,
+   };
    *out = acd_kext_create(&ops, &g_fk);
    return *out ? 0 : -ENOMEM;
 }
@@ -411,6 +456,45 @@ test_timeline_syncobj_bridge(acd_device_handle dev)
    CHECK(acd_kext_call(k, ACD_SEL_SUBMIT_TIMELINE, NULL, 0, NULL, 0, NULL, NULL, NULL, NULL) == -EPERM);
 }
 
+static void
+test_bo_cpu_unmap_and_busy_retry(acd_device_handle dev)
+{
+   struct amdgpu_bo_alloc_request req = {
+      .alloc_size = 4096u,
+      .phys_alignment = 4096u,
+      .preferred_heap = AMDGPU_GEM_DOMAIN_VRAM,
+   };
+   amdgpu_bo_handle bo = NULL;
+   CHECK(acd_bo_alloc(dev, &req, &bo) == 0 && bo != NULL);
+
+   /* 1. Refcounted map/unmap unmaps BAR0 mapping as soon as cpu_refs reaches 0. */
+   void *p1 = NULL, *p2 = NULL;
+   CHECK(acd_bo_cpu_map(dev, bo, &p1) == 0 && p1 == g_fk_map_backing);
+   CHECK(acd_bo_cpu_map(dev, bo, &p2) == 0 && p2 == p1);
+   CHECK(g_fk.map_calls == 1u && g_fk.unmap_calls == 0u && g_fk.mapped_active);
+   CHECK(acd_bo_cpu_unmap(dev, bo) == 0 && g_fk.unmap_calls == 0u && g_fk.mapped_active);
+   CHECK(acd_bo_cpu_unmap(dev, bo) == 0 && g_fk.unmap_calls == 1u && !g_fk.mapped_active);
+   CHECK(g_fk.last_unmap_handle == 10u && g_fk.last_unmap_addr == g_fk_map_backing);
+
+   /* 2. acd_bo_free unmaps any active CPU mapping BEFORE RDNA4N_SEL_BOFREE and retries transient -EBUSY. */
+   void *p3 = NULL;
+   CHECK(acd_bo_cpu_map(dev, bo, &p3) == 0 && p3 == g_fk_map_backing && g_fk.mapped_active);
+   const uint32_t free_calls_before = g_fk.bo_free_calls;
+   g_fk.bo_free_busy_left = 2u;
+   CHECK(acd_bo_free(dev, bo) == 0);
+   CHECK(g_fk.unmap_calls == 2u && !g_fk.mapped_active && g_fk.bo_free_saw_unmapped);
+   CHECK(g_fk.bo_free_calls == free_calls_before + 3u);
+
+   /* 3. Persistent -EBUSY stops after bounded retries (initial + 5 retries = 6 calls) and returns -EBUSY. */
+   amdgpu_bo_handle bo2 = NULL;
+   CHECK(acd_bo_alloc(dev, &req, &bo2) == 0 && bo2 != NULL);
+   const uint32_t free_calls_before2 = g_fk.bo_free_calls;
+   g_fk.bo_free_busy_left = 100u;
+   CHECK(acd_bo_free(dev, bo2) == -EBUSY);
+   CHECK(g_fk.bo_free_calls == free_calls_before2 + 6u);
+   g_fk.bo_free_busy_left = 0u;
+}
+
 int
 main(void)
 {
@@ -425,6 +509,7 @@ main(void)
    if (dev) {
       test_bo_import_handle_lifecycle(dev);
       test_timeline_syncobj_bridge(dev);
+      test_bo_cpu_unmap_and_busy_retry(dev);
       struct util_sync_provider *sync = acd_device_get_sync_provider(dev);
       sync->finalize(sync);
       acd_device_deinitialize(dev);

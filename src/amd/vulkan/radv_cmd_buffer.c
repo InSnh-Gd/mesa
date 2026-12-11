@@ -8175,6 +8175,9 @@ radv_src_access_flush(struct radv_cmd_buffer *cmd_buffer, VkPipelineStageFlags2 
          has_DB_meta = false;
    }
 
+   if (src_flags & VK_ACCESS_2_HOST_WRITE_BIT)
+      flush_bits |= AC_BARRIER_INV_L2;
+
    if (src_flags & VK_ACCESS_2_COMMAND_PREPROCESS_WRITE_BIT_EXT)
       flush_bits |= AC_BARRIER_INV_L2;
 
@@ -17145,6 +17148,11 @@ radv_get_barrier_info(struct radv_cmd_buffer *cmd_buffer, uint32_t dep_count, co
          info.dst_stage_mask |= barrier->dstStageMask;
          info.dst_flush_bits |= radv_get_dst_access_flush(cmd_buffer, barrier->dstStageMask, barrier->dstAccessMask,
                                                           image, &barrier->subresourceRange, barrier->pNext);
+
+         if (barrier->oldLayout == VK_IMAGE_LAYOUT_PREINITIALIZED ||
+             barrier->srcQueueFamilyIndex == VK_QUEUE_FAMILY_EXTERNAL ||
+             barrier->srcQueueFamilyIndex == VK_QUEUE_FAMILY_FOREIGN_EXT)
+            info.src_flush_bits |= AC_BARRIER_INV_L2;
       }
 
       info.has_image_transitions |= dep_info->imageMemoryBarrierCount > 0;

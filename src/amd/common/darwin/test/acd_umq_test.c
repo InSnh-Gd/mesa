@@ -633,10 +633,11 @@ test_umq_l2_coherence_opt(void)
    acd_umq_mgr_fini(&mgr);
    unsetenv("GARNET_UMQ_L2_COHERENCE_OPT");
 
-   /* GEM_VA GL2 dirty filter: fresh non-PRT non-CPU MAP and UC MAP keep GL2 clean;
-    * UNMAP/REPLACE/CLEAR, PRT, and cached host-mapped/userptr BOs still dirty GL2. */
+   /* GEM_VA GL2 dirty filter: UC MAP keeps GL2 clean; non-UC MAP (including fresh
+    * VRAM BOs zeroed/paged-on by SDMA), UNMAP/REPLACE/CLEAR, and PRT dirty GL2. */
    const uint64_t rw = AMDGPU_VM_PAGE_READABLE | AMDGPU_VM_PAGE_WRITEABLE;
-   CHECK(!acd_umq_gem_va_needs_gl2_dirty(AMDGPU_VA_OP_MAP, rw, false, false));
+   CHECK(acd_umq_gem_va_needs_gl2_dirty(AMDGPU_VA_OP_MAP, rw, false, false));
+   CHECK(!acd_umq_gem_va_needs_gl2_dirty(AMDGPU_VA_OP_MAP, rw | AMDGPU_VM_MTYPE_UC, false, false));
    CHECK(!acd_umq_gem_va_needs_gl2_dirty(AMDGPU_VA_OP_MAP, rw | AMDGPU_VM_MTYPE_UC, true, false));
    CHECK(!acd_umq_gem_va_needs_gl2_dirty(AMDGPU_VA_OP_MAP, rw | AMDGPU_VM_MTYPE_UC, false, true));
    CHECK(acd_umq_gem_va_needs_gl2_dirty(AMDGPU_VA_OP_MAP, rw, true, false));
