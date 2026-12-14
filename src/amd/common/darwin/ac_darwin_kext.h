@@ -33,21 +33,10 @@ enum acd_sel {
    ACD_SEL_CTX = 6,
    ACD_SEL_SUBMIT = 7,
    ACD_SEL_WAIT_SEQ = 8,
-   /* ABI 1.1 (kext 0.0.603) */
-   ACD_SEL_SCAN_QUERY = 9,
-   ACD_SEL_SCAN_ACQUIRE = 10,
-   ACD_SEL_SCAN_REGISTER = 11,
-   ACD_SEL_SCAN_PRESENT = 12,
-   ACD_SEL_SCAN_STATUS = 13,
-   ACD_SEL_SCAN_RELEASE = 14,
+   /* Reserved retired scanout selector slots (9..14) */
    /* ABI 1.9 (kext 0.0.612) */
    ACD_SEL_BO_IMPORT_HOST = 21,
-   /* ABI 1.11 (kext 0.0.661, RDNA4 M6 Stage 1b): instance 2's scanout */
-   ACD_SEL_SCANX_ACQUIRE = 22,
-   ACD_SEL_SCANX_REGISTER = 23,
-   ACD_SEL_SCANX_PRESENT = 24,
-   ACD_SEL_SCANX_STATUS = 25,
-   ACD_SEL_SCANX_RELEASE = 26,
+   /* Reserved retired secondary scanout selector slots (22..26) */
    ACD_SEL_QUERY_VIDEO = 29,
    /* ABI 1.14: WebKit-silent APP selector aliases */
    ACD_SEL_BO_CREATE_APP = 30,
@@ -96,9 +85,6 @@ acd_abi_at_least(uint32_t major, uint32_t minor, uint32_t req_major, uint32_t re
 
 /* The first ABI minor with GFX12 sparse/PRT VM support (RDNA4N_CAP_VM_PRT, CLEAR/REPLACE/PRT). */
 #define ACD_ABI_MINOR_VM_PRT 13
-
-/* The first ABI minor with selectors 22..26 (the monitor B's scanout, M6 Stage 1b). */
-#define ACD_ABI_MINOR_SCANX 11
 
 /* The first ABI minor with BoImportHost (selector 21): RADV's VK_EXT_external_memory_host needs it. */
 #define ACD_ABI_MINOR_IMPORT_HOST 9
@@ -318,18 +304,8 @@ bool acd_kext_has_seqno_ro_page(const struct acd_kext *k);
 /* Zero-syscall live retired raw seqno peek for ring (0..ACD_KEXT_NUM_RINGS-1); returns 0 if unavailable or hung. */
 uint64_t acd_kext_peek_retired(struct acd_kext *k, uint32_t ring);
 
-/* ---- ABI 1.1 scanout (needs hello.minor >= 1) ---- */
-int acd_kext_scan_query(struct acd_kext *k, struct rdna4n_scan_query *q);
-int acd_kext_scan_acquire(struct acd_kext *k, uint64_t *console_mc, uint64_t *frame_count);
-int acd_kext_scan_register(struct acd_kext *k, const struct rdna4n_scan_reg *reg, uint32_t *slot, uint64_t *mc);
-/* out[0] present id, [1] target frame, [2] VUPDATE count at program */
-int acd_kext_scan_present(struct acd_kext *k, uint32_t slot, uint64_t out[3]);
-int acd_kext_scan_status(struct acd_kext *k, struct rdna4n_scan_status *st);
-/* out[0] console restore verified, [1] plane MC after */
-int acd_kext_scan_release(struct acd_kext *k, uint64_t out[2]);
-
-/* ABI 1.11: a thin wrapper over kcall for the instance-2 scanout selectors 22..26 ONLY (any other selector is refused with -EPERM before the kernel is asked). The kernel judges everything else
- * (the instance, the latches, the session). Same argument conventions as kcall. */
+/* Allowlisted kcall passthrough for session probe, timeline syncobj, MES UMQ, and
+ * IOAccelResource2 interop selectors (any non-allowlisted selector returns -EPERM). */
 int acd_kext_call(struct acd_kext *k, uint32_t sel, const uint64_t *sin, uint32_t nsin, const void *stin, size_t stinsz,
                   uint64_t *sout, uint32_t *nsout, void *stout, size_t *stoutsz);
 

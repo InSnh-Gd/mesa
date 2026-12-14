@@ -1,11 +1,11 @@
 /*
  * SPDX-License-Identifier: MIT
  *
- * Darwin-only C API exported by libvulkan_radeon.dylib for native scanout (kext ABI 1.1, selectors 9..14).
- * Present goes through the SAME per-process RDNA4N connection the Darwin winsys owns (decision D-S2-1).
- * Look the functions up with dlsym on the ICD library.  All return 0 or -errno
- * (-ENOSYS: not a native kext / ABI minor < 1; -EINVAL: VkDeviceMemory has no BO handle).
- * The structs are those of rdna4_native_abi.h.
+ * Darwin-only C interop API exported by libvulkan_radeon.dylib for the per-process
+ * 'GRNT' IOKit connection (selector passthrough, borrowed connection handle,
+ * service-class selection, bounded buffer ops, shared VRAM BO import, and timeline syncobj).
+ * Look the functions up with dlsym on the ICD library. All return 0 or -errno
+ * (or VkResult for radv_darwin_import_vram_bo).
  */
 #ifndef RADV_DARWIN_SCANOUT_H
 #define RADV_DARWIN_SCANOUT_H
@@ -19,26 +19,10 @@
 extern "C" {
 #endif
 
-/* Live plane geometry (valid before acquire). */
-int radv_darwin_scanout_query(VkDevice dev, struct rdna4n_scan_query *q);
-/* Takes the plane. *console_mc and *frame_count may be NULL. Second call: -EBUSY. */
-int radv_darwin_scanout_acquire(VkDevice dev, uint64_t *console_mc, uint64_t *frame_count);
-/* Registers `mem` (must be visible-pool VRAM: a HOST_VISIBLE|DEVICE_LOCAL allocation) at byte `offset` as a scanout buffer.
- * width/height/pitch_bytes must equal the live plane (query: plane_w, plane_h, pitch_px*4); format is ARGB8888/B8G8R8A8. */
-int radv_darwin_scanout_register(VkDevice dev, VkDeviceMemory mem, uint64_t offset, uint32_t pitch_bytes,
-                                 uint32_t width, uint32_t height, uint32_t *slot, uint64_t *slot_mc);
-/* out[0] present id, [1] target frame, [2] VUPDATE count at program (out may be NULL). */
-int radv_darwin_scanout_present(VkDevice dev, uint32_t slot, uint64_t out[3]);
-int radv_darwin_scanout_status(VkDevice dev, struct rdna4n_scan_status *st);
-/* Restores the console; out[0] = restore verified, [1] plane MC after (out may be NULL). Idempotent. */
-int radv_darwin_scanout_release(VkDevice dev, uint64_t out[2]);
-
-/* ABI 1.11 (RDNA4 M6 Stage 1b): the instance-2 (the monitor B's) scanout selectors 22..26 through the SAME connection. radv_darwin_rdna4n_call passes selectors 22..26 ONLY (anything else: -EPERM; a
- * kernel with ABI minor < 11: -ENOSYS, and the caller must keep instance 2 OFF). The argument conventions are kcall's: scalar in / out words, one optional struct in and out. radv_darwin_rdna4n_bo_handle returns
- * the kernel BO handle of a VkDeviceMemory (for rdna4n_scan_reg). The six exports above are unchanged. */
+/* Allowlisted kcall passthrough on the device's 'GRNT' connection (probe, timeline syncobj,
+ * MES UMQ, and IOAccelResource2 selectors; any other selector returns -EPERM). */
 int radv_darwin_rdna4n_call(VkDevice dev, uint32_t sel, const uint64_t *sin, uint32_t nsin, const void *stin, size_t stinsz,
                           uint64_t *sout, uint32_t *nsout, void *stout, size_t *stoutsz);
-int radv_darwin_rdna4n_bo_handle(VkDevice dev, VkDeviceMemory mem, uint32_t *handle);
 /* Borrowed 'GRNT' IOKit io_connect_t behind VkDevice (never closed by caller; 0 on success, -errno on error). */
 int radv_darwin_rdna4n_get_conn(VkDevice dev, uint32_t *out_conn);
 

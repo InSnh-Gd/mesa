@@ -535,59 +535,27 @@ test_misc(void)
    CHECK(f.calls[0].sel == ACD_SEL_READ_REGS && f.calls[0].nsin == 3 && f.calls[0].sin[0] == 0x263e &&
          f.calls[0].sin[1] == 1 && f.calls[0].sin[2] == 0xFFFFFFFFull);
    CHECK(acd_kext_read_regs(k, 0, 0, v) == -EINVAL && acd_kext_read_regs(k, 0, 17, v) == -EINVAL);
-   /* ABI 1.1 scanout marshalling: counts, sizes, flags */
-   struct rdna4n_scan_query q;
-   f.ncalls = 0;
-   CHECK(acd_kext_scan_query(k, &q) == 0 && f.calls[0].sel == 9 && f.calls[0].nsin == 0 && f.calls[0].stinsz == 0);
-   uint64_t con, fc;
-   CHECK(acd_kext_scan_acquire(k, &con, &fc) == 0 && f.calls[1].sel == 10 && f.calls[1].nsin == 1 && f.calls[1].sin[0] == 0);
-   struct rdna4n_scan_reg reg = {.handle = 4, .offset = 0, .pitch_bytes = 10240, .height = 1440, .width = 2560,
-                               .format = RDNA4N_SCAN_FMT_ARGB8888};
-   uint32_t slot; uint64_t mc;
-   CHECK(acd_kext_scan_register(k, &reg, &slot, &mc) == 0 && f.calls[2].sel == 11 && f.calls[2].stinsz == 32);
-   uint64_t po[3];
-   CHECK(acd_kext_scan_present(k, 2, po) == 0 && f.calls[3].sel == 12 && f.calls[3].nsin == 2 && f.calls[3].sin[0] == 2 &&
-         f.calls[3].sin[1] == 0);
-   struct rdna4n_scan_status st;
-   CHECK(acd_kext_scan_status(k, &st) == 0 && f.calls[4].sel == 13);
-   uint64_t ro[2];
-   CHECK(acd_kext_scan_release(k, ro) == 0 && f.calls[5].sel == 14 && f.calls[5].nsin == 0);
-   f.next_kr = (int)ACD_KR_BUSY;
-   CHECK(acd_kext_scan_acquire(k, &con, &fc) == -EBUSY);
    acd_kext_destroy(k);
 }
 
-/* ABI 1.11 (RDNA4 M6 Stage 1b): acd_kext_call passes selectors 22..26 ONLY, unchanged (scalars, one struct in, one out), and refuses every other selector with -EPERM before the kernel is asked. */
+/* Allowlisted kcall passthrough: probe, timeline syncobj, UMQ, and IOAccelResource2 selectors pass through;
+ * retired scanout slots (9..14, 22..26) and all other selectors are refused with -EPERM before the kernel is asked. */
 static void
-test_scanx_call(void)
+test_passthrough_call(void)
 {
    struct fake f;
    struct acd_kext *k = mk(&f);
-   uint64_t sin[3] = {2, 0x21, 0}, sout[4] = {0};
-   uint32_t nout = 4;
-   CHECK(ACD_SEL_SCANX_ACQUIRE == 22 && ACD_SEL_SCANX_REGISTER == 23 && ACD_SEL_SCANX_PRESENT == 24 && ACD_SEL_SCANX_STATUS == 25 && ACD_SEL_SCANX_RELEASE == 26);
-   CHECK(RDNA4N_SEL_SCANX_ACQUIRE == 22 && RDNA4N_SEL_SCANX_RELEASE == 26 &&
-         acd_abi_at_least(RDNA4N_ABI_VERSION, RDNA4N_ABI_MINOR, 1u, ACD_ABI_MINOR_SCANX));
-   CHECK(acd_kext_call(k, ACD_SEL_SCANX_PRESENT, sin, 3, NULL, 0, sout, &nout, NULL, NULL) == 0);
-   CHECK(f.ncalls == 1 && f.calls[0].sel == 24 && f.calls[0].nsin == 3 && f.calls[0].sin[0] == 2 && f.calls[0].sin[1] == 0x21 && f.calls[0].stinsz == 0);
-   struct rdna4n_scan_reg reg = {.handle = 9, .pitch_bytes = 10240, .height = 1440, .width = 2560, .format = RDNA4N_SCAN_FMT_ARGB8888};
+   uint64_t sout[4] = {0};
    uint64_t one[1] = {2};
-   nout = 2;
-   CHECK(acd_kext_call(k, ACD_SEL_SCANX_REGISTER, one, 1, &reg, sizeof(reg), sout, &nout, NULL, NULL) == 0);
-   CHECK(f.ncalls == 2 && f.calls[1].sel == 23 && f.calls[1].nsin == 1 && f.calls[1].stinsz == 32);
-   /* primary scanout registration with explicit format (e.g. ARGB2101010 HDR10) */
-   struct rdna4n_scan_reg reg10 = {.handle = 9, .pitch_bytes = 10240, .height = 1440, .width = 2560, .format = RDNA4N_SCAN_FMT_ARGB2101010};
-   nout = 2;
-   CHECK(acd_kext_call(k, ACD_SEL_SCAN_REGISTER, NULL, 0, &reg10, sizeof(reg10), sout, &nout, NULL, NULL) == 0);
-   CHECK(f.ncalls == 3 && f.calls[2].sel == 11 && f.calls[2].nsin == 0 && f.calls[2].stinsz == 32);
+   uint32_t nout = 4;
    /* ABI 2.2 IOAccelResource2 import (59) and sync state (60) pass through on RADV's GRNT session */
    uint8_t dummy_in[40] = {0}, dummy_out[40] = {0};
    size_t dummy_out_sz = 40;
    CHECK(acd_kext_call(k, ACD_SEL_IOACCEL_RES_IMPORT, NULL, 0, dummy_in, 32, NULL, NULL, dummy_out, &dummy_out_sz) == 0);
-   CHECK(f.ncalls == 4 && f.calls[3].sel == 59 && f.calls[3].stinsz == 32);
+   CHECK(f.ncalls == 1 && f.calls[0].sel == 59 && f.calls[0].stinsz == 32);
    dummy_out_sz = 32;
    CHECK(acd_kext_call(k, ACD_SEL_IOACCEL_RES_SYNC_STATE, NULL, 0, dummy_in, 40, NULL, NULL, dummy_out, &dummy_out_sz) == 0);
-   CHECK(f.ncalls == 5 && f.calls[4].sel == 60 && f.calls[4].stinsz == 40);
+   CHECK(f.ncalls == 2 && f.calls[1].sel == 60 && f.calls[1].stinsz == 40);
    /* Session-reuse probe/timeline/UMQ selectors (0, 1, 46..50, 52..53, 55..56) pass through */
    const uint64_t hello_in[2] = {RDNA4N_ABI_VERSION, RDNA4N_HELLO_F_MINOR};
    uint32_t hnout = 4;
@@ -616,8 +584,8 @@ test_scanx_call(void)
    CHECK(acd_kext_call(k, ACD_SEL_UMQ_CREATE, NULL, 0, dummy_in, 32, NULL, NULL, dummy_out, &dummy_out_sz) == 0);
    CHECK(acd_kext_call(k, ACD_SEL_UMQ_DESTROY, one, 1, NULL, 0, NULL, NULL, NULL, NULL) == 0);
    const unsigned calls_before_bad = f.ncalls;
-   /* anything else is refused BEFORE the kernel is asked */
-   const uint32_t bad[] = {2, 3, 4, 5, 6, 7, 8, 9, 10, 12, 13, 14, 15, 16, 19, 20, 21, 27, 45, 51, 54, 57, 58, 61, 255};
+   /* anything else (including retired scanout 9..14 and 22..26) is refused BEFORE the kernel is asked */
+   const uint32_t bad[] = {2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 19, 20, 21, 22, 23, 24, 25, 26, 27, 45, 51, 54, 57, 58, 61, 255};
    for (unsigned i = 0; i < sizeof(bad) / sizeof(bad[0]); i++)
       CHECK(acd_kext_call(k, bad[i], one, 1, NULL, 0, sout, &nout, NULL, NULL) == -EPERM);
    CHECK(f.ncalls == calls_before_bad);
@@ -627,9 +595,9 @@ test_scanx_call(void)
    CHECK(acd_kext_get_conn(NULL, &conn_out) == -EINVAL);
    CHECK(acd_kext_get_conn(k, NULL) == -EINVAL);
    f.next_kr = (int)ACD_KR_UNSUPPORTED;
-   CHECK(acd_kext_call(k, ACD_SEL_SCANX_ACQUIRE, one, 1, NULL, 0, sout, &nout, NULL, NULL) == -EINVAL); /* a latch OFF in the kernel */
+   CHECK(acd_kext_call(k, ACD_SEL_IOACCEL_RES_IMPORT, NULL, 0, dummy_in, 32, NULL, NULL, dummy_out, &dummy_out_sz) == -ENOTSUP);
    f.next_kr = (int)ACD_KR_BUSY;
-   CHECK(acd_kext_call(k, ACD_SEL_SCANX_STATUS, one, 1, NULL, 0, sout, &nout, NULL, NULL) == -EBUSY);
+   CHECK(acd_kext_call(k, ACD_SEL_TIMELINE_QUERY, one, 1, NULL, 0, sout, &nout, NULL, NULL) == -EBUSY);
    acd_kext_destroy(k);
 }
 
@@ -1348,7 +1316,7 @@ main(void)
    test_wait();
    test_misc();
    test_import_host();
-   test_scanx_call();
+   test_passthrough_call();
    test_service_class();
    test_sparse_prt_va();
    test_vcn_abi();
