@@ -68,8 +68,8 @@ test_abi_2_1_layout_and_gating(void)
    CHECK(acd_abi_at_least(1, 9, 1, ACD_ABI_MINOR_IMPORT_HOST));
    CHECK(acd_abi_at_least(2, 0, 1, ACD_ABI_MINOR_IMPORT_HOST));
    CHECK(acd_abi_at_least(2, 1, 1, ACD_ABI_MINOR_IMPORT_HOST));
-   CHECK(acd_abi_at_least(2, 0, 1, ACD_ABI_MINOR_SCANX));
-   CHECK(acd_abi_at_least(2, 1, 1, ACD_ABI_MINOR_SCANX));
+   CHECK(acd_abi_at_least(2, 0, 1, ACD_ABI_MINOR_VM_PRT));
+   CHECK(acd_abi_at_least(2, 1, 1, ACD_ABI_MINOR_VM_PRT));
    CHECK(acd_abi_at_least(2, 1, 1, ACD_ABI_MINOR_WEBKIT_SAFE_APP));
    CHECK(acd_abi_at_least(2, 1, 1, 15));
    CHECK(acd_abi_at_least(2, 1, 1, ACD_ABI_MINOR_TIMESTAMP));

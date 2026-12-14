@@ -66,13 +66,7 @@ enum {
     RDNA4N_SEL_SUBMIT             = 7,
     RDNA4N_SEL_WAITSEQ            = 8,
     RDNA4N_SEL_COUNT              = 9,
-    /* Scanout selectors (ABI 1.1) */
-    RDNA4N_SEL_SCAN_QUERY         = 9,
-    RDNA4N_SEL_SCAN_ACQUIRE       = 10,
-    RDNA4N_SEL_SCAN_REGISTER      = 11,
-    RDNA4N_SEL_SCAN_PRESENT       = 12,
-    RDNA4N_SEL_SCAN_STATUS        = 13,
-    RDNA4N_SEL_SCAN_RELEASE       = 14,
+    /* Reserved retired scanout selector slots (9..14, return kIOReturnUnsupported) */
     RDNA4N_SEL_COUNT_1_1          = 15,
     /* Display clock and mode-trial selectors (ABI 1.2..1.7) */
     RDNA4N_SEL_DAL_STEP           = 15,
@@ -89,12 +83,7 @@ enum {
     /* Host memory import selector (ABI 1.9) */
     RDNA4N_SEL_BO_IMPORT_HOST = 21,
     RDNA4N_SEL_COUNT_1_9     = 22,
-    /* Secondary scanout selectors (ABI 1.11) */
-    RDNA4N_SEL_SCANX_ACQUIRE      = 22,
-    RDNA4N_SEL_SCANX_REGISTER     = 23,
-    RDNA4N_SEL_SCANX_PRESENT      = 24,
-    RDNA4N_SEL_SCANX_STATUS       = 25,
-    RDNA4N_SEL_SCANX_RELEASE      = 26,
+    /* Reserved retired secondary scanout selector slots (22..26, return kIOReturnUnsupported) */
     RDNA4N_SEL_COUNT_1_11         = 27,
     RDNA4N_SEL_COUNT_1_12         = 27,
     /* Bounded buffer ops and video capability query (ABI 1.12+) */
@@ -146,11 +135,6 @@ struct rdna4n_buffer_op {
     uint64_t reserved;
 };
 RDNA4N_STATIC_ASSERT(sizeof(struct rdna4n_buffer_op) == 48, "rdna4n_buffer_op must be 48 B");
-
-#define RDNA4N_SCANX_INSTANCE      2u
-#define RDNA4N_SCANX_SLOT_TAG      0x20u
-#define RDNA4N_SCANX_INSTANCE_MONA 1u
-#define RDNA4N_SCANX_SLOT_TAG_MONA 0x10u
 
 /* ---- Memory domains, placement flags, VM ops, and HW IP constants ---- */
 #define RDNA4N_GEM_DOMAIN_CPU      0x1u
@@ -608,69 +592,6 @@ RDNA4N_STATIC_ASSERT(sizeof(struct rdna4n_video_info) == 64, "rdna4n_video_info 
 #define RDNA4N_IMPORT_MAX_BO       (256ull << 20)
 #define RDNA4N_IMPORT_CAP          (4096ull << 20)
 
-/* ---- Scanout query, registration, slot, and status ABI ---- */
-#define RDNA4N_SCAN_MAX_SLOTS       3u
-#define RDNA4N_SCAN_NO_SLOT         0xFFFFFFFFu
-#define RDNA4N_SCAN_FMT_ARGB8888    8u
-#define RDNA4N_SCAN_FMT_ARGB2101010 10u
-
-#define RDNA4N_SCANQ_LIT       (1u << 0)
-#define RDNA4N_SCANQ_NATIVE    (1u << 1)
-#define RDNA4N_SCANQ_ACQUIRED  (1u << 2)
-#define RDNA4N_SCANQ_GEOM_OK   (1u << 3)
-#define RDNA4N_SCANQ_DTO_VALID (1u << 4)
-#define RDNA4N_SCANQ_M6        (1u << 5)
-#define RDNA4N_SCANQ_M6FLIP    (1u << 6)
-#define RDNA4N_SCANQ_M6FLIP1        (1u << 7)
-#define RDNA4N_SCANQ_HDR10          (1u << 8)
-#define RDNA4N_SCANQ_DUAL_SAME_GEOM (1u << 9)
-#define RDNA4N_SCANQ_DUAL_ACTIVE    (1u << 10)
-
-#define RDNA4N_SCANSLOT_PENDING  (1u << 0)
-#define RDNA4N_SCANSLOT_INUSE    (1u << 1)
-#define RDNA4N_SCANSLOT_REUSABLE (1u << 2)
-
-#define RDNA4N_SCANST_RESTORING    (1u << 0)
-#define RDNA4N_SCANST_STORM        (1u << 1)
-#define RDNA4N_SCANST_WANT_RESTORE (1u << 2)
-#define RDNA4N_SCANST_MODE_CHANGE  (1u << 3)
-
-struct rdna4n_scan_query {
-    uint32_t h_active, v_active, h_total, v_total;
-    uint32_t pitch_px, hubp_format, sw_mode, otg;
-    uint32_t refresh_mhz, pix_clk_khz, dcc_en, flags;
-    uint64_t frame_count;
-    uint64_t console_mc;
-    uint64_t plane_mc;
-    uint64_t earliest_mc;
-    uint32_t acquired, plane_w, plane_h, hdr_ref_white_nits;
-};
-
-struct rdna4n_scan_reg {
-    uint32_t handle, reserved0;
-    uint64_t offset;
-    uint32_t pitch_bytes, height;
-    uint32_t width, format;
-};
-
-struct rdna4n_scan_slot {
-    uint64_t mc;
-    uint64_t latched_frame;
-    uint32_t used, flags;
-    uint32_t presents, latches;
-};
-
-struct rdna4n_scan_status {
-    uint32_t acquired, flags, front_slot, pending_slot;
-    uint64_t frame_count;
-    uint64_t console_mc, plane_mc, earliest_mc;
-    uint64_t presents, latched, replaced, repeats;
-    uint64_t vupdates, latch_irq, latch_poll, refused;
-    uint64_t first_latch_ns, last_latch_ns;
-    uint64_t idle_ms, watchdog_restores, storm_trips, geom_refused;
-    struct rdna4n_scan_slot slot[RDNA4N_SCAN_MAX_SLOTS];
-};
-
 /* ---- Display clock step ABI ---- */
 #define RDNA4N_DAL_STEP_E1B            1u
 #define RDNA4N_DAL_STEP_E2             2u
@@ -868,10 +789,6 @@ RDNA4N_STATIC_ASSERT(sizeof(struct rdna4n_info) == 224, "info size");
 RDNA4N_STATIC_ASSERT(offsetof(struct rdna4n_info, vram_pressure_level) == 192, "info.vram_pressure_level");
 RDNA4N_STATIC_ASSERT(offsetof(struct rdna4n_info, vram_free_bytes) == 200, "info.vram_free_bytes");
 RDNA4N_STATIC_ASSERT(offsetof(struct rdna4n_info, vram_budget_bytes) == 208, "info.vram_budget_bytes");
-RDNA4N_STATIC_ASSERT(sizeof(struct rdna4n_scan_query) == 96, "scan_query size");
-RDNA4N_STATIC_ASSERT(sizeof(struct rdna4n_scan_reg) == 32, "scan_reg size");
-RDNA4N_STATIC_ASSERT(sizeof(struct rdna4n_scan_slot) == 32, "scan_slot size");
-RDNA4N_STATIC_ASSERT(sizeof(struct rdna4n_scan_status) == 256, "scan_status size");
 RDNA4N_STATIC_ASSERT(sizeof(struct rdna4n_dal_result) == 256, "dal_result size");
 RDNA4N_STATIC_ASSERT(sizeof(struct rdna4n_mode_ext) == 256, "mode_ext size");
 RDNA4N_STATIC_ASSERT(sizeof(struct rdna4n_mode_result) == 512, "mode_result size");
@@ -883,7 +800,6 @@ RDNA4N_STATIC_ASSERT(offsetof(struct rdna4n_info, vram_vis_total) == 32, "info.v
 RDNA4N_STATIC_ASSERT(offsetof(struct rdna4n_info, gtt_cap) == 64, "info.gtt_cap");
 RDNA4N_STATIC_ASSERT(offsetof(struct rdna4n_info, seq_emitted) == 104, "info.seq_emitted");
 RDNA4N_STATIC_ASSERT(offsetof(struct rdna4n_info, reserved) == 160, "info.reserved");
-RDNA4N_STATIC_ASSERT(offsetof(struct rdna4n_scan_query, hdr_ref_white_nits) == 92, "scan_query.hdr_ref_white_nits");
 RDNA4N_STATIC_ASSERT(offsetof(struct rdna4n_mode_result, ext) == 256, "mode_result.ext");
 /* ---- Admin-gated dual-clock GPU timeline trace ring (ABI 2.1) ---- */
 enum {

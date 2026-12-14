@@ -58,10 +58,6 @@ _Static_assert(ACD_SEL_UMQ_CREATE == RDNA4N_SEL_UMQ_CREATE && ACD_SEL_UMQ_DESTRO
 _Static_assert(RDNA4N_CAP_MES_UMQ == (1u << 21) && RDNA4N_MEM_UMQ_DOORBELL_PAGE == 0x80000003u,
                "ABI 2.0 MES UMQ capability and doorbell handle");
 _Static_assert(sizeof(struct rdna4n_video_info) == 64 && ACD_SEL_QUERY_VIDEO == RDNA4N_SEL_QUERY_VIDEO, "video info ABI");
-_Static_assert(ACD_SEL_SCAN_QUERY == RDNA4N_SEL_SCAN_QUERY && ACD_SEL_SCAN_ACQUIRE == RDNA4N_SEL_SCAN_ACQUIRE &&
-               ACD_SEL_SCAN_REGISTER == RDNA4N_SEL_SCAN_REGISTER && ACD_SEL_SCAN_PRESENT == RDNA4N_SEL_SCAN_PRESENT &&
-               ACD_SEL_SCAN_STATUS == RDNA4N_SEL_SCAN_STATUS && ACD_SEL_SCAN_RELEASE == RDNA4N_SEL_SCAN_RELEASE,
-               "scanout selector numbers");
 
 /* my selector enum must equal the header's */
 _Static_assert(ACD_SEL_HELLO == RDNA4N_SEL_HELLO && ACD_SEL_QUERY_INFO == RDNA4N_SEL_QUERYINFO &&
@@ -1879,7 +1875,7 @@ acd_kext_wait_deadline(struct acd_kext *k, uint64_t seq, uint64_t abs_deadline_n
    }
 }
 
-/* ---- ABI 1.11 (RDNA4 M6 Stage 1b): the instance-2 scanout selectors, passed through ---- */
+/* ---- Allowlisted passthrough selectors (probe, timeline syncobj, UMQ, IOAccelResource2) ---- */
 
 int
 acd_kext_call(struct acd_kext *k, uint32_t sel, const uint64_t *sin, uint32_t nsin, const void *stin, size_t stinsz,
@@ -1889,8 +1885,6 @@ acd_kext_call(struct acd_kext *k, uint32_t sel, const uint64_t *sin, uint32_t ns
       return -EINVAL;
    const bool ok = sel == ACD_SEL_HELLO ||
                    sel == ACD_SEL_QUERY_INFO ||
-                   sel == ACD_SEL_SCAN_REGISTER ||
-                   (sel >= ACD_SEL_SCANX_ACQUIRE && sel <= ACD_SEL_SCANX_RELEASE) ||
                    (sel >= ACD_SEL_TIMELINE_CREATE && sel <= ACD_SEL_TIMELINE_WAIT) ||
                    sel == ACD_SEL_TIMELINE_EXPORT ||
                    sel == ACD_SEL_TIMELINE_IMPORT ||
@@ -1900,10 +1894,9 @@ acd_kext_call(struct acd_kext *k, uint32_t sel, const uint64_t *sin, uint32_t ns
                    sel == ACD_SEL_IOACCEL_RES_SYNC_STATE;
    if (!ok)
       return -EPERM;
-   if (sel == ACD_SEL_SCAN_REGISTER || sel == ACD_SEL_SCANX_REGISTER || sel == ACD_SEL_SCANX_PRESENT ||
-       sel == ACD_SEL_UMQ_CREATE || sel == ACD_SEL_UMQ_DESTROY ||
+   if (sel == ACD_SEL_UMQ_CREATE || sel == ACD_SEL_UMQ_DESTROY ||
        sel == ACD_SEL_IOACCEL_RES_IMPORT || sel == ACD_SEL_IOACCEL_RES_SYNC_STATE)
-      acd_sfence(); /* CPU-written (WC) pixels / metadata must be visible before flip, UMQ, or SDMA sync */
+      acd_sfence(); /* CPU-written (WC) metadata must be visible before UMQ or SDMA sync */
    return kcall(k, sel, sin, nsin, stin, stinsz, sout, nsout, stout, stoutsz);
 }
 
@@ -1922,70 +1915,4 @@ acd_kext_get_conn(const struct acd_kext *k, uint32_t *out_conn)
       return -ENODEV;
    *out_conn = conn;
    return 0;
-}
-
-/* ---- ABI 1.1 scanout ---- */
-
-int
-acd_kext_scan_query(struct acd_kext *k, struct rdna4n_scan_query *q)
-{
-   size_t sz = sizeof(*q);
-   memset(q, 0, sizeof(*q));
-   int r = kcall(k, ACD_SEL_SCAN_QUERY, NULL, 0, NULL, 0, NULL, NULL, q, &sz);
-   return r ? r : (sz == sizeof(*q) ? 0 : -EIO);
-}
-
-int
-acd_kext_scan_acquire(struct acd_kext *k, uint64_t *console_mc, uint64_t *frame_count)
-{
-   const uint64_t sin[1] = {0};
-   uint64_t sout[2] = {0};
-   uint32_t nout = 2;
-   int r = kcall(k, ACD_SEL_SCAN_ACQUIRE, sin, 1, NULL, 0, sout, &nout, NULL, NULL);
-   if (r)
-      return r;
-   *console_mc = sout[0];
-   *frame_count = sout[1];
-   return nout == 2 ? 0 : -EIO;
-}
-
-int
-acd_kext_scan_register(struct acd_kext *k, const struct rdna4n_scan_reg *reg, uint32_t *slot, uint64_t *mc)
-{
-   uint64_t sout[2] = {0};
-   uint32_t nout = 2;
-   acd_sfence();
-   int r = kcall(k, ACD_SEL_SCAN_REGISTER, NULL, 0, reg, sizeof(*reg), sout, &nout, NULL, NULL);
-   if (r)
-      return r;
-   *slot = (uint32_t)sout[0];
-   *mc = sout[1];
-   return nout == 2 ? 0 : -EIO;
-}
-
-int
-acd_kext_scan_present(struct acd_kext *k, uint32_t slot, uint64_t out[3])
-{
-   const uint64_t sin[2] = {slot, 0};
-   uint32_t nout = 3;
-   acd_sfence(); /* CPU-written (WC) scanout pixels must be visible before the flip */
-   int r = kcall(k, ACD_SEL_SCAN_PRESENT, sin, 2, NULL, 0, out, &nout, NULL, NULL);
-   return r ? r : (nout == 3 ? 0 : -EIO);
-}
-
-int
-acd_kext_scan_status(struct acd_kext *k, struct rdna4n_scan_status *st)
-{
-   size_t sz = sizeof(*st);
-   memset(st, 0, sizeof(*st));
-   int r = kcall(k, ACD_SEL_SCAN_STATUS, NULL, 0, NULL, 0, NULL, NULL, st, &sz);
-   return r ? r : (sz == sizeof(*st) ? 0 : -EIO);
-}
-
-int
-acd_kext_scan_release(struct acd_kext *k, uint64_t out[2])
-{
-   uint32_t nout = 2;
-   int r = kcall(k, ACD_SEL_SCAN_RELEASE, NULL, 0, NULL, 0, out, &nout, NULL, NULL);
-   return r ? r : (nout == 2 ? 0 : -EIO);
 }

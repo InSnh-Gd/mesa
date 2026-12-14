@@ -62,20 +62,7 @@ struct mock {
    uint32_t sdma_slots_mask;
    uint64_t lag_ns;
    uint64_t submits;
-   /* scanout model (ABI 1.1): a 60 Hz OTG frame counter from a timer, VUPDATE-latched flips */
    uint64_t t0_ns;
-   bool scan_acq;
-   uint64_t scan_acq_frame, scan_synced_frame;
-   struct {
-      bool used;
-      uint32_t handle;
-      uint64_t mc;
-      uint64_t latched_frame;
-      uint32_t presents, latches;
-   } sslot[RDNA4N_SCAN_MAX_SLOTS];
-   int front, pending;      /* slot index or -1 */
-   uint64_t pending_frame;  /* frame count at program */
-   uint64_t s_presents, s_latched, s_replaced, s_repeats, s_vupdates, s_refused, first_latch_ns, last_latch_ns;
    bool hang_mode; /* RADV_DARWIN_MOCK_HANG=1: the first WaitSeq on a submitted seq reports the hang */
    bool hung;
    /* UMQ model (ABI 2.0/2.1) */
@@ -532,177 +519,6 @@ do_wait_seq(struct mock *m, uint64_t target, uint64_t timeout_ns, uint64_t *sout
 }
 
 
-/* ---- scanout model ---- */
-#define MOCK_SCAN_W 2560u
-#define MOCK_SCAN_H 1440u
-#define MOCK_SCAN_PITCH_PX 2560u
-#define MOCK_SCAN_HZ 60ull
-
-static uint64_t
-scan_frame_now(struct mock *m)
-{
-   return (mnow() - m->t0_ns) * MOCK_SCAN_HZ / 1000000000ull;
-}
-
-/* Advance the model to the current frame: every frame boundary is one VUPDATE; a pending flip latches at
- * the first one after its program, later ones with nothing pending are repeats of the front. */
-static void
-scan_advance(struct mock *m)
-{
-   if (!m->scan_acq)
-      return;
-   const uint64_t f = scan_frame_now(m);
-   if (f <= m->scan_synced_frame)
-      return;
-   uint64_t vu = f - m->scan_synced_frame;
-   m->s_vupdates += vu;
-   if (m->pending >= 0 && f > m->pending_frame) {
-      /* one of the vupdates latched the pending flip (the first after program) */
-      const int p = m->pending;
-      m->sslot[p].latched_frame = m->pending_frame + 1;
-      m->sslot[p].latches++;
-      m->s_latched++;
-      if (!m->first_latch_ns)
-         m->first_latch_ns = mnow();
-      m->last_latch_ns = mnow();
-      m->front = p;
-      m->pending = -1;
-      vu -= 1;
-   }
-   if (m->front >= 0)
-      m->s_repeats += vu;
-   m->scan_synced_frame = f;
-}
-
-static int
-scan_slot_flags(struct mock *m, int i)
-{
-   if (i == m->pending)
-      return RDNA4N_SCANSLOT_PENDING;
-   if (i == m->front)
-      return RDNA4N_SCANSLOT_INUSE; /* the front slot is what the hardware is showing */
-   return RDNA4N_SCANSLOT_REUSABLE;
-}
-
-static int
-do_scan(struct mock *m, uint32_t sel, const uint64_t *sin, const void *stin, uint64_t *sout, void *stout)
-{
-   scan_advance(m);
-   switch (sel) {
-   case ACD_SEL_SCAN_QUERY: {
-      struct rdna4n_scan_query q;
-      memset(&q, 0, sizeof(q));
-      q.h_active = MOCK_SCAN_W; q.v_active = MOCK_SCAN_H; q.h_total = 2720; q.v_total = 1481;
-      q.pitch_px = MOCK_SCAN_PITCH_PX; q.hubp_format = RDNA4N_SCAN_FMT_ARGB8888; q.sw_mode = 0; q.otg = 0;
-      q.refresh_mhz = MOCK_SCAN_HZ * 1000; q.pix_clk_khz = 241700; q.dcc_en = 0;
-      q.flags = RDNA4N_SCANQ_LIT | RDNA4N_SCANQ_NATIVE | RDNA4N_SCANQ_GEOM_OK | RDNA4N_SCANQ_DTO_VALID |
-                (m->scan_acq ? RDNA4N_SCANQ_ACQUIRED : 0);
-      q.frame_count = scan_frame_now(m);
-      q.console_mc = 0x8000000000ull;
-      q.plane_mc = q.earliest_mc = 0x8000000000ull;
-      q.acquired = m->scan_acq;
-      q.plane_w = MOCK_SCAN_W; q.plane_h = MOCK_SCAN_H;
-      memcpy(stout, &q, sizeof(q));
-      return ACD_KR_SUCCESS;
-   }
-   case ACD_SEL_SCAN_ACQUIRE:
-      if (sin[0] != 0)
-         REFUSE(ACD_KR_BAD_ARGUMENT, "acquire flags != 0");
-      if (m->scan_acq)
-         return ACD_KR_BUSY;
-      m->scan_acq = true;
-      m->front = m->pending = -1;
-      m->scan_acq_frame = m->scan_synced_frame = scan_frame_now(m);
-      sout[0] = 0x8000000000ull;
-      sout[1] = m->scan_acq_frame;
-      return ACD_KR_SUCCESS;
-   case ACD_SEL_SCAN_REGISTER: {
-      struct rdna4n_scan_reg r;
-      memcpy(&r, stin, sizeof(r));
-      if (!m->scan_acq)
-         return ACD_KR_NOT_READY;
-      if (r.reserved0 || r.format != RDNA4N_SCAN_FMT_ARGB8888)
-         REFUSE(ACD_KR_BAD_ARGUMENT, "register reserved/format");
-      if (r.width != MOCK_SCAN_W || r.height != MOCK_SCAN_H || r.pitch_bytes != MOCK_SCAN_PITCH_PX * 4)
-         REFUSE(ACD_KR_BAD_ARGUMENT, "register geometry != live plane");
-      struct mock_bo *b = find_bo(m, r.handle);
-      if (!b)
-         return ACD_KR_NOT_FOUND;
-      if (b->domain != 4 || !(b->bits & RDNA4N_PLACED_CPU_MAPPABLE))
-         REFUSE(ACD_KR_BAD_ARGUMENT, "register: BO is not visible-pool VRAM");
-      if (r.offset > b->size || (uint64_t)r.pitch_bytes * r.height > b->size - r.offset)
-         REFUSE(ACD_KR_BAD_ARGUMENT, "register: offset + pitch*height > BO size");
-      const uint64_t mc = 0x9000000000ull + ((uint64_t)r.handle << 28) + r.offset;
-      if (mc & 0xFFFF)
-         REFUSE(ACD_KR_BAD_ARGUMENT, "register: MC not 64 KiB aligned");
-      int fr = -1;
-      for (int i = 0; i < (int)RDNA4N_SCAN_MAX_SLOTS; i++) {
-         if (m->sslot[i].used && m->sslot[i].mc == mc)
-            REFUSE(ACD_KR_BAD_ARGUMENT, "register: slot already registered");
-         if (!m->sslot[i].used && fr < 0)
-            fr = i;
-      }
-      if (fr < 0)
-         return ACD_KR_NO_RESOURCES;
-      m->sslot[fr].used = true;
-      m->sslot[fr].handle = r.handle;
-      m->sslot[fr].mc = mc;
-      sout[0] = fr;
-      sout[1] = mc;
-      return ACD_KR_SUCCESS;
-   }
-   case ACD_SEL_SCAN_PRESENT: {
-      if (!m->scan_acq)
-         return ACD_KR_NOT_READY;
-      if (sin[1] != 0 || sin[0] >= RDNA4N_SCAN_MAX_SLOTS || !m->sslot[sin[0]].used) {
-         m->s_refused++;
-         REFUSE(ACD_KR_BAD_ARGUMENT, "present: bad slot/flags");
-      }
-      if (m->pending >= 0)
-         m->s_replaced++;
-      m->pending = (int)sin[0];
-      m->pending_frame = scan_frame_now(m);
-      m->sslot[sin[0]].presents++;
-      m->s_presents++;
-      sout[0] = m->s_presents;
-      sout[1] = m->pending_frame + 1;
-      sout[2] = m->s_vupdates;
-      return ACD_KR_SUCCESS;
-   }
-   case ACD_SEL_SCAN_STATUS: {
-      struct rdna4n_scan_status st;
-      memset(&st, 0, sizeof(st));
-      st.acquired = m->scan_acq;
-      st.front_slot = m->front >= 0 ? (uint32_t)m->front : RDNA4N_SCAN_NO_SLOT;
-      st.pending_slot = m->pending >= 0 ? (uint32_t)m->pending : RDNA4N_SCAN_NO_SLOT;
-      st.frame_count = scan_frame_now(m);
-      st.console_mc = st.plane_mc = st.earliest_mc = 0x8000000000ull;
-      st.presents = m->s_presents; st.latched = m->s_latched; st.replaced = m->s_replaced;
-      st.repeats = m->s_repeats; st.vupdates = m->s_vupdates; st.latch_poll = m->s_latched;
-      st.refused = m->s_refused;
-      st.first_latch_ns = m->first_latch_ns; st.last_latch_ns = m->last_latch_ns;
-      for (int i = 0; i < (int)RDNA4N_SCAN_MAX_SLOTS; i++) {
-         st.slot[i].mc = m->sslot[i].mc;
-         st.slot[i].latched_frame = m->sslot[i].latched_frame;
-         st.slot[i].used = m->sslot[i].used;
-         st.slot[i].flags = m->sslot[i].used ? scan_slot_flags(m, i) : 0;
-         st.slot[i].presents = m->sslot[i].presents;
-         st.slot[i].latches = m->sslot[i].latches;
-      }
-      memcpy(stout, &st, sizeof(st));
-      return ACD_KR_SUCCESS;
-   }
-   case ACD_SEL_SCAN_RELEASE:
-      m->scan_acq = false;
-      m->front = m->pending = -1;
-      memset(m->sslot, 0, sizeof(m->sslot));
-      sout[0] = 1;
-      sout[1] = 0x8000000000ull;
-      return ACD_KR_SUCCESS;
-   }
-   return ACD_KR_BAD_ARGUMENT;
-}
-
 #define NEED(cond)                                                                                 \
    do {                                                                                           \
       if (!(cond)) {                                                                              \
@@ -875,38 +691,6 @@ mock_call(void *ctx, uint32_t sel, const uint64_t *sin, uint32_t nsin, const voi
       kr = do_submit(m, stin, stinsz, sout);
       if (!kr)
          *nsout = 1;
-      break;
-   case ACD_SEL_SCAN_QUERY:
-      NEED(shape(0, 0, 0, sizeof(struct rdna4n_scan_query)));
-      kr = do_scan(m, sel, sin, stin, sout, stout);
-      break;
-   case ACD_SEL_SCAN_ACQUIRE:
-      NEED(shape(1, 2, 0, 0));
-      kr = do_scan(m, sel, sin, stin, sout, stout);
-      if (!kr)
-         *nsout = 2;
-      break;
-   case ACD_SEL_SCAN_REGISTER:
-      NEED(shape(0, 2, sizeof(struct rdna4n_scan_reg), 0));
-      kr = do_scan(m, sel, sin, stin, sout, stout);
-      if (!kr)
-         *nsout = 2;
-      break;
-   case ACD_SEL_SCAN_PRESENT:
-      NEED(shape(2, 3, 0, 0));
-      kr = do_scan(m, sel, sin, stin, sout, stout);
-      if (!kr)
-         *nsout = 3;
-      break;
-   case ACD_SEL_SCAN_STATUS:
-      NEED(shape(0, 0, 0, sizeof(struct rdna4n_scan_status)));
-      kr = do_scan(m, sel, sin, stin, sout, stout);
-      break;
-   case ACD_SEL_SCAN_RELEASE:
-      NEED(shape(0, 2, 0, 0));
-      kr = do_scan(m, sel, sin, stin, sout, stout);
-      if (!kr)
-         *nsout = 2;
       break;
    case ACD_SEL_SDMA_QUERY: {
       const char *mock_sdma = getenv("RADV_DARWIN_MOCK_ASYNC_SDMA");
@@ -1248,7 +1032,6 @@ acd_mock_open(struct acd_kext **out)
    }
    pthread_mutex_init(&m->lock, NULL);
    m->t0_ns = mnow();
-   m->front = m->pending = -1;
    const char *hang = getenv("RADV_DARWIN_MOCK_HANG");
    m->hang_mode = hang && hang[0] == '1';
    const char *lag = getenv("RADV_DARWIN_MOCK_LAG_MS");
