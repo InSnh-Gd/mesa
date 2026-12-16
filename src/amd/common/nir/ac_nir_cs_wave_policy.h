@@ -29,17 +29,14 @@ static inline void
 ac_nir_cs_wave32_observe_loop_var(struct ac_nir_cs_wave32_state *st,
                                   unsigned var_size,
                                   unsigned scratch_threshold,
-                                  bool promoted_to_lds,
-                                  bool vmem_stack_scratch_wave32,
-                                  bool in_vmem_loop)
+                                  bool promoted_to_lds)
 {
    if (!promoted_to_lds && var_size > AC_NIR_CS_DIVERGENT_WAVE32_MAX_SCRATCH_BYTES) {
       st->has_large_non_lds_scratch = true;
       return;
    }
    if (promoted_to_lds ||
-       (var_size > scratch_threshold && var_size <= AC_NIR_CS_DIVERGENT_WAVE32_MAX_SCRATCH_BYTES) ||
-       (vmem_stack_scratch_wave32 && in_vmem_loop)) {
+       (var_size > scratch_threshold && var_size <= AC_NIR_CS_DIVERGENT_WAVE32_MAX_SCRATCH_BYTES)) {
       st->want_wave32 = true;
    }
 }

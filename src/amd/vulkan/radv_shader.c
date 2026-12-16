@@ -465,16 +465,12 @@ radv_shader_choose_subgroup_size(const struct radv_compiler_info *compiler_info,
                compiler_info->key.gfx12_cs_divergent_wave32 && radv_cs_is_subgroup_invariant(nir)) {
          const ac_nir_cs_indirect_derefs_options indirect_opts = {
             .scratch_threshold = 256,
-            .max_lds_bytes = MIN2(compiler_info->ac->lds_size_per_workgroup, 32768u),
+            .max_lds_bytes = MIN2(ac_get_max_lds_size_per_wg(compiler_info->ac->gfx_level, MESA_SHADER_COMPUTE, false), 32768u),
             .promote_to_lds = compiler_info->key.gfx12_cs_private_stack_opt,
-            .vmem_stack_scratch = compiler_info->key.gfx12_cs_vmem_stack_scratch != 0,
-            .soa_lds_stack = compiler_info->key.gfx12_cs_soa_lds_stack,
          };
-         default_wave_size =
-            ac_nir_cs_should_use_divergent_wave32(nir, compiler_info->ac, &indirect_opts,
-                                                  compiler_info->key.gfx12_cs_vmem_stack_scratch == 2)
-               ? 32
-               : compiler_info->key.cs_wave_size;
+         default_wave_size = ac_nir_cs_should_use_divergent_wave32(nir, compiler_info->ac, &indirect_opts)
+                                ? 32
+                                : compiler_info->key.cs_wave_size;
       } else
          default_wave_size = compiler_info->key.cs_wave_size;
 
@@ -723,7 +719,6 @@ radv_shader_spirv_to_nir(const struct radv_compiler_info *compiler_info, struct 
        * genuinely indirect post-split member arrays instead of whole structs.
        */
       if (nir->info.stage == MESA_SHADER_COMPUTE) {
-         NIR_PASS(_, nir, nir_split_var_copies);
          NIR_PASS(_, nir, nir_split_struct_vars, nir_var_function_temp | nir_var_shader_temp);
       }
 
