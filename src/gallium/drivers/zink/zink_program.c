@@ -2650,7 +2650,7 @@ gfx_program_precompile_job(void *data, void *gdata, int thread_index)
    state.optimal_key = state.shader_keys_optimal.key.val;
    generate_gfx_program_modules_optimal(NULL, screen, prog, &state);
    zink_screen_get_pipeline_cache(screen, &prog->base, true);
-   if (!screen->info.have_EXT_shader_object) {
+   if (screen->info.have_EXT_graphics_pipeline_library && prog->libs && !prog->base.uses_shobj) {
       simple_mtx_lock(&prog->libs->lock);
       zink_create_pipeline_lib(screen, prog, &state);
       simple_mtx_unlock(&prog->libs->lock);
@@ -2695,7 +2695,7 @@ gfx_draw_variant_job(void *data, void *gdata, int thread_index)
       }
       prog->draw_variant_objs[stage] = zm->obj;
    }
-   if (prog->libs && !screen->info.have_EXT_shader_object) {
+   if (screen->info.have_EXT_graphics_pipeline_library && prog->libs && !prog->base.uses_shobj) {
       simple_mtx_lock(&prog->libs->lock);
       create_pipeline_lib(screen, prog, &state, prog->draw_variant_objs);
       simple_mtx_unlock(&prog->libs->lock);
