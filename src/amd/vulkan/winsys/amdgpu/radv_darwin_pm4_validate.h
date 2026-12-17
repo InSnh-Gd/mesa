@@ -311,6 +311,216 @@ radv_darwin_normalize_wait_seqno_v1(uint32_t queue_class, uint64_t seqno, uint64
    return 0;
 }
 
+/* GFX12 SPI_SHADER_PGM_RSRC2_{GS,PS}: USER_SGPR=[1:5], USER_SGPR_MSB=[27:27]. */
+static inline uint32_t
+radv_darwin_pm4_gfx_rsrc2_user_sgprs(uint32_t rsrc2)
+{
+   return ((rsrc2 >> 1) & 0x1Fu) | (((rsrc2 >> 27) & 0x1u) << 5);
+}
+
+static inline int
+radv_darwin_validate_gfx3d_stage_sgprs_v1(const radv_darwin_gfx3d_stage_sgprs_v1 *locs,
+                                          uint32_t num_user_sgprs,
+                                          bool is_vs,
+                                          uint64_t inline_push_constant_mask)
+{
+   if (!locs || num_user_sgprs > RADV_DARWIN_GFX3D_MAX_USER_SGPRS)
+      return -ENOTSUP;
+   if (locs->reserved0 != 0u ||
+       locs->reserved_loc.sgpr_idx != -1 || locs->reserved_loc.num_sgprs != 0u)
+      return -EINVAL;
+
+   /* Single-view only in v1; reject multiview shaders fail-closed. */
+   if (locs->view_index.sgpr_idx != -1 || locs->view_index.num_sgprs != 0u)
+      return -ENOTSUP;
+
+   if (is_vs) {
+      if (locs->ps_state.sgpr_idx != -1 || locs->ps_state.num_sgprs != 0u)
+         return -EINVAL;
+   } else {
+      if (locs->vs_vertex_buffers.sgpr_idx != -1 || locs->vs_vertex_buffers.num_sgprs != 0u ||
+          locs->vs_base_vertex_start_instance.sgpr_idx != -1 ||
+          locs->vs_base_vertex_start_instance.num_sgprs != 0u ||
+          locs->ngg_lds_layout.sgpr_idx != -1 || locs->ngg_lds_layout.num_sgprs != 0u ||
+          locs->ngg_state.sgpr_idx != -1 || locs->ngg_state.num_sgprs != 0u)
+         return -EINVAL;
+   }
+
+   uint32_t max_end = 0u;
+   for (uint32_t i = 0u; i < RADV_DARWIN_COMPUTE_MAX_SETS; i++) {
+      const bool en = (locs->descriptor_sets_enabled & (1u << i)) != 0u;
+      if (en) {
+         if (locs->descriptor_sets[i].sgpr_idx < 0 ||
+             !radv_darwin_pm4_loc_valid(locs->descriptor_sets[i], num_user_sgprs))
+            return -ENOTSUP;
+         uint32_t end = radv_darwin_pm4_loc_end(locs->descriptor_sets[i]);
+         if (end > max_end)
+            max_end = end;
+      } else if (locs->descriptor_sets[i].sgpr_idx != -1 || locs->descriptor_sets[i].num_sgprs != 0u) {
+         return -EINVAL;
+      }
+   }
+
+   const radv_darwin_user_sgpr_loc_v1 special[10] = {
+      locs->indirect_descriptors,
+      locs->push_constants,
+      locs->inline_push_constants,
+      locs->dynamic_descriptors,
+      locs->dynamic_descriptors_offset_addr,
+      locs->vs_vertex_buffers,
+      locs->vs_base_vertex_start_instance,
+      locs->ngg_lds_layout,
+      locs->ngg_state,
+      locs->ps_state,
+   };
+   for (uint32_t i = 0u; i < 10u; i++) {
+      if (!radv_darwin_pm4_loc_valid(special[i], num_user_sgprs))
+         return -ENOTSUP;
+      uint32_t end = radv_darwin_pm4_loc_end(special[i]);
+      if (end > max_end)
+         max_end = end;
+   }
+   if (max_end > num_user_sgprs)
+      return -ENOTSUP;
+
+   if (inline_push_constant_mask != 0ull) {
+      const uint32_t n_inline = radv_darwin_pm4_popcount64(inline_push_constant_mask);
+      if (locs->inline_push_constants.sgpr_idx < 0 ||
+          locs->inline_push_constants.num_sgprs != n_inline)
+         return -ENOTSUP;
+   }
+
+   return 0;
+}
+
+/*
+ * Validates an exported GFX12 VS+FS graphics PSO template fail-closed.
+ */
+static inline int
+radv_darwin_validate_gfx3d_pso_v1(const radv_darwin_gfx3d_pso_v1 *pso)
+{
+   if (!pso)
+      return -EINVAL;
+   if (pso->abi_version != RADV_DARWIN_GFX3D_PM4_ABI_V1 ||
+       pso->struct_size != sizeof(*pso))
+      return -EINVAL;
+   if ((pso->gc_version >> 16) != 12u)
+      return -ENOTSUP;
+   if (pso->color_target_count > RADV_DARWIN_GFX3D_MAX_RTS)
+      return -ENOTSUP;
+   if ((pso->flags & (RADV_DARWIN_GFX3D_F_DUAL_SRC_BLEND |
+                      RADV_DARWIN_GFX3D_F_LOGIC_OP |
+                      RADV_DARWIN_GFX3D_F_ALPHA_TO_COVERAGE |
+                      RADV_DARWIN_GFX3D_F_RASTER_DISCARD)) != 0u)
+      return -ENOTSUP;
+
+   if (pso->vs_code_va == 0ull || (pso->vs_code_va & 0xFFull) != 0ull ||
+       !radv_darwin_pm4_va_canonical(pso->vs_code_va))
+      return -EINVAL;
+   if (pso->ps_code_va == 0ull || (pso->ps_code_va & 0xFFull) != 0ull ||
+       !radv_darwin_pm4_va_canonical(pso->ps_code_va))
+      return -EINVAL;
+   if (pso->vs_code_size == 0u || (pso->vs_code_size & 3u) != 0u ||
+       pso->ps_code_size == 0u || (pso->ps_code_size & 3u) != 0u)
+      return -EINVAL;
+
+   if ((pso->vs_rsrc2 & RADV_DARWIN_GFX12_RSRC2_SCRATCH_EN) != 0u ||
+       (pso->ps_rsrc2 & RADV_DARWIN_GFX12_RSRC2_SCRATCH_EN) != 0u)
+      return -ENOTSUP;
+
+   const uint32_t vs_rsrc2_sgprs = radv_darwin_pm4_gfx_rsrc2_user_sgprs(pso->vs_rsrc2);
+   const uint32_t ps_rsrc2_sgprs = radv_darwin_pm4_gfx_rsrc2_user_sgprs(pso->ps_rsrc2);
+   if (pso->vs_num_user_sgprs > RADV_DARWIN_GFX3D_MAX_USER_SGPRS ||
+       vs_rsrc2_sgprs > RADV_DARWIN_GFX3D_MAX_USER_SGPRS ||
+       pso->vs_num_user_sgprs != vs_rsrc2_sgprs)
+      return -ENOTSUP;
+   if (pso->ps_num_user_sgprs > RADV_DARWIN_GFX3D_MAX_USER_SGPRS ||
+       ps_rsrc2_sgprs > RADV_DARWIN_GFX3D_MAX_USER_SGPRS ||
+       pso->ps_num_user_sgprs != ps_rsrc2_sgprs)
+      return -ENOTSUP;
+
+   if (pso->ps_num_inputs > RADV_DARWIN_GFX3D_MAX_PS_INPUTS)
+      return -ENOTSUP;
+
+   int r = radv_darwin_validate_gfx3d_stage_sgprs_v1(&pso->vs_sgprs, pso->vs_num_user_sgprs, true,
+                                                     pso->vs_inline_push_constant_mask);
+   if (r != 0)
+      return r;
+   r = radv_darwin_validate_gfx3d_stage_sgprs_v1(&pso->ps_sgprs, pso->ps_num_user_sgprs, false,
+                                                 pso->ps_inline_push_constant_mask);
+   if (r != 0)
+      return r;
+
+   if ((pso->flags & RADV_DARWIN_GFX3D_F_USES_BASE_INSTANCE) != 0u &&
+       (pso->vs_sgprs.vs_base_vertex_start_instance.sgpr_idx < 0 ||
+        pso->vs_sgprs.vs_base_vertex_start_instance.num_sgprs < 2u))
+      return -ENOTSUP;
+   if ((pso->flags & RADV_DARWIN_GFX3D_F_USES_DRAW_ID) != 0u &&
+       pso->vs_sgprs.vs_base_vertex_start_instance.sgpr_idx < 0)
+      return -ENOTSUP;
+   if ((pso->flags & RADV_DARWIN_GFX3D_F_HAS_VERTEX_BUFFERS) != 0u &&
+       pso->vs_sgprs.vs_vertex_buffers.sgpr_idx < 0)
+      return -ENOTSUP;
+
+   for (uint32_t i = 0u; i < 4u; i++) {
+      if (pso->reserved[i] != 0ull)
+         return -EINVAL;
+   }
+   return 0;
+}
+
+/*
+ * Validates an exported GFX12 color or depth/stencil surface descriptor fail-closed.
+ */
+static inline int
+radv_darwin_validate_surface_desc_v1(const radv_darwin_surface_desc_v1 *surf)
+{
+   if (!surf)
+      return -EINVAL;
+   if (surf->abi_version != RADV_DARWIN_SURFACE_PM4_ABI_V1 ||
+       surf->struct_size != sizeof(*surf))
+      return -EINVAL;
+   if ((surf->gc_version >> 16) != 12u)
+      return -ENOTSUP;
+   if (surf->width == 0u || surf->height == 0u ||
+       surf->width > 16384u || surf->height > 16384u)
+      return -EINVAL;
+   if (surf->samples != 1u || surf->layer_count != 1u)
+      return -ENOTSUP;
+   if (surf->reserved0 != 0u || surf->reserved_cb != 0u || surf->reserved_ds != 0u)
+      return -EINVAL;
+   for (uint32_t i = 0u; i < 4u; i++) {
+      if (surf->reserved[i] != 0ull)
+         return -EINVAL;
+   }
+
+   if (surf->kind == RADV_DARWIN_SURFACE_COLOR) {
+      if (surf->cb_color_base == 0ull || !radv_darwin_pm4_va_canonical(surf->cb_color_base << 8))
+         return -EINVAL;
+      if ((surf->flags & (RADV_DARWIN_SURF_F_HAS_HIZ |
+                          RADV_DARWIN_SURF_F_HAS_DEPTH |
+                          RADV_DARWIN_SURF_F_HAS_STENCIL)) != 0u)
+         return -EINVAL;
+      return 0;
+   }
+   if (surf->kind == RADV_DARWIN_SURFACE_DEPTH_STENCIL) {
+      const bool has_d = (surf->flags & RADV_DARWIN_SURF_F_HAS_DEPTH) != 0u;
+      const bool has_s = (surf->flags & RADV_DARWIN_SURF_F_HAS_STENCIL) != 0u;
+      if (!has_d && !has_s)
+         return -EINVAL;
+      if (has_d && (surf->db_z_base == 0ull || !radv_darwin_pm4_va_canonical(surf->db_z_base << 8)))
+         return -EINVAL;
+      if (has_s && (surf->db_stencil_base == 0ull || !radv_darwin_pm4_va_canonical(surf->db_stencil_base << 8)))
+         return -EINVAL;
+      if ((surf->flags & RADV_DARWIN_SURF_F_HAS_HIZ) != 0u &&
+          (surf->pa_sc_hiz_info == 0u || surf->pa_sc_hiz_base == 0ull ||
+           !radv_darwin_pm4_va_canonical(surf->pa_sc_hiz_base << 8)))
+         return -EINVAL;
+      return 0;
+   }
+   return -EINVAL;
+}
+
 #ifdef __cplusplus
 }
 #endif

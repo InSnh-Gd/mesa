@@ -604,10 +604,191 @@ test_end_to_end_umq_and_timeline_routing(void)
    }
 }
 
+static radv_darwin_gfx3d_pso_v1
+make_valid_gfx3d_pso(void)
+{
+   radv_darwin_gfx3d_pso_v1 p;
+   memset(&p, 0, sizeof(p));
+   p.abi_version = RADV_DARWIN_GFX3D_PM4_ABI_V1;
+   p.struct_size = sizeof(p);
+   p.gc_version = 0x0c0000u;
+   p.address32_hi = 0x00000010u;
+   p.pipeline_hash = 0x123456789ABCDEF0ull;
+   p.flags = RADV_DARWIN_GFX3D_F_VS_WAVE32 | RADV_DARWIN_GFX3D_F_PS_WAVE32 |
+             RADV_DARWIN_GFX3D_F_USES_BASE_INSTANCE | RADV_DARWIN_GFX3D_F_HAS_VERTEX_BUFFERS |
+             RADV_DARWIN_GFX3D_F_HAS_RBPLUS;
+   p.color_target_count = 2u;
+
+   p.vs_code_va = 0x0000001000002000ull;
+   p.vs_code_size = 512u;
+   p.vs_exec_size = 448u;
+   p.vs_rsrc1 = 0x00000040u;
+   p.vs_rsrc2 = (8u << 1); /* 8 user SGPRs, scratch_en=0 */
+   p.vs_rsrc4 = 0x000003FFu;
+   p.vs_num_user_sgprs = 8u;
+   p.vs_ngg_lds_layout_val = 0x00000040u;
+
+   p.ps_code_va = 0x0000001000003000ull;
+   p.ps_code_size = 384u;
+   p.ps_exec_size = 320u;
+   p.ps_rsrc1 = 0x00000040u;
+   p.ps_rsrc2 = (4u << 1); /* 4 user SGPRs, scratch_en=0 */
+   p.ps_rsrc4 = 0x000003FFu;
+   p.ps_num_user_sgprs = 4u;
+   p.ps_num_inputs = 2u;
+
+   for (uint32_t i = 0u; i < RADV_DARWIN_COMPUTE_MAX_SETS; i++) {
+      p.vs_sgprs.descriptor_sets[i] = (radv_darwin_user_sgpr_loc_v1){-1, 0u};
+      p.ps_sgprs.descriptor_sets[i] = (radv_darwin_user_sgpr_loc_v1){-1, 0u};
+   }
+   const radv_darwin_user_sgpr_loc_v1 unused = {-1, 0u};
+   p.vs_sgprs.descriptor_sets_enabled = 1u << 0;
+   p.vs_sgprs.descriptor_sets[0] = (radv_darwin_user_sgpr_loc_v1){0, 1u};
+   p.vs_sgprs.indirect_descriptors = unused;
+   p.vs_sgprs.push_constants = (radv_darwin_user_sgpr_loc_v1){1, 2u};
+   p.vs_sgprs.inline_push_constants = unused;
+   p.vs_sgprs.dynamic_descriptors = unused;
+   p.vs_sgprs.dynamic_descriptors_offset_addr = unused;
+   p.vs_sgprs.vs_vertex_buffers = (radv_darwin_user_sgpr_loc_v1){3, 1u};
+   p.vs_sgprs.vs_base_vertex_start_instance = (radv_darwin_user_sgpr_loc_v1){4, 2u};
+   p.vs_sgprs.ngg_lds_layout = (radv_darwin_user_sgpr_loc_v1){6, 1u};
+   p.vs_sgprs.ngg_state = (radv_darwin_user_sgpr_loc_v1){7, 1u};
+   p.vs_sgprs.ps_state = unused;
+   p.vs_sgprs.view_index = unused;
+   p.vs_sgprs.reserved_loc = unused;
+
+   p.ps_sgprs.descriptor_sets_enabled = 1u << 0;
+   p.ps_sgprs.descriptor_sets[0] = (radv_darwin_user_sgpr_loc_v1){0, 1u};
+   p.ps_sgprs.indirect_descriptors = unused;
+   p.ps_sgprs.push_constants = (radv_darwin_user_sgpr_loc_v1){1, 2u};
+   p.ps_sgprs.inline_push_constants = unused;
+   p.ps_sgprs.dynamic_descriptors = unused;
+   p.ps_sgprs.dynamic_descriptors_offset_addr = unused;
+   p.ps_sgprs.vs_vertex_buffers = unused;
+   p.ps_sgprs.vs_base_vertex_start_instance = unused;
+   p.ps_sgprs.ngg_lds_layout = unused;
+   p.ps_sgprs.ngg_state = unused;
+   p.ps_sgprs.ps_state = (radv_darwin_user_sgpr_loc_v1){3, 1u};
+   p.ps_sgprs.view_index = unused;
+   p.ps_sgprs.reserved_loc = unused;
+   return p;
+}
+
+static void
+test_validate_gfx3d_and_surface(void)
+{
+   radv_darwin_gfx3d_pso_v1 p = make_valid_gfx3d_pso();
+   CHECK(sizeof(radv_darwin_gfx3d_stage_sgprs_v1) == 96u);
+   CHECK(sizeof(radv_darwin_gfx3d_pso_v1) == 624u);
+   CHECK(sizeof(radv_darwin_surface_desc_v1) == 184u);
+   CHECK(radv_darwin_validate_gfx3d_pso_v1(&p) == 0);
+   CHECK(radv_darwin_validate_gfx3d_pso_v1(NULL) == -EINVAL);
+
+   /* GFX12 USER_SGPR_MSB is bit 27 -> supports 32 user SGPRs cleanly. */
+   radv_darwin_gfx3d_pso_v1 p32 = p;
+   p32.vs_num_user_sgprs = 32u;
+   p32.vs_rsrc2 = (1u << 27); /* USER_SGPR=0, USER_SGPR_MSB=1 -> 32 */
+   CHECK(radv_darwin_pm4_gfx_rsrc2_user_sgprs(p32.vs_rsrc2) == 32u);
+   CHECK(radv_darwin_validate_gfx3d_pso_v1(&p32) == 0);
+
+   /* Non-GFX12, MRT > 4, scratch, unsupported flags, bad VAs, view_index, stage mismatch -> fail closed. */
+   radv_darwin_gfx3d_pso_v1 bad = p;
+   bad.gc_version = 0x0b0000u;
+   CHECK(radv_darwin_validate_gfx3d_pso_v1(&bad) == -ENOTSUP);
+   bad = p;
+   bad.color_target_count = 5u;
+   CHECK(radv_darwin_validate_gfx3d_pso_v1(&bad) == -ENOTSUP);
+   bad = p;
+   bad.vs_rsrc2 |= RADV_DARWIN_GFX12_RSRC2_SCRATCH_EN;
+   CHECK(radv_darwin_validate_gfx3d_pso_v1(&bad) == -ENOTSUP);
+   bad = p;
+   bad.ps_rsrc2 |= RADV_DARWIN_GFX12_RSRC2_SCRATCH_EN;
+   CHECK(radv_darwin_validate_gfx3d_pso_v1(&bad) == -ENOTSUP);
+   bad = p;
+   bad.flags |= RADV_DARWIN_GFX3D_F_DUAL_SRC_BLEND;
+   CHECK(radv_darwin_validate_gfx3d_pso_v1(&bad) == -ENOTSUP);
+   bad = p;
+   bad.flags |= RADV_DARWIN_GFX3D_F_LOGIC_OP;
+   CHECK(radv_darwin_validate_gfx3d_pso_v1(&bad) == -ENOTSUP);
+   bad = p;
+   bad.vs_code_va += 16u;
+   CHECK(radv_darwin_validate_gfx3d_pso_v1(&bad) == -EINVAL);
+   bad = p;
+   bad.ps_sgprs.vs_vertex_buffers = (radv_darwin_user_sgpr_loc_v1){0, 1u};
+   CHECK(radv_darwin_validate_gfx3d_pso_v1(&bad) == -EINVAL);
+   bad = p;
+   bad.vs_sgprs.view_index = (radv_darwin_user_sgpr_loc_v1){0, 1u};
+   CHECK(radv_darwin_validate_gfx3d_pso_v1(&bad) == -ENOTSUP);
+   bad = p;
+   bad.ps_inline_push_constant_mask = 0x3ull;
+   CHECK(radv_darwin_validate_gfx3d_pso_v1(&bad) == -ENOTSUP);
+
+   /* Color surface descriptor validation (including GFX12 FDCC/DCC bits). */
+   radv_darwin_surface_desc_v1 col;
+   memset(&col, 0, sizeof(col));
+   col.abi_version = RADV_DARWIN_SURFACE_PM4_ABI_V1;
+   col.struct_size = sizeof(col);
+   col.gc_version = 0x0c0000u;
+   col.kind = RADV_DARWIN_SURFACE_COLOR;
+   col.vk_format = 44u; /* VK_FORMAT_B8G8R8A8_UNORM */
+   col.width = 1920u;
+   col.height = 1080u;
+   col.samples = 1u;
+   col.layer_count = 1u;
+   col.flags = RADV_DARWIN_SURF_F_HAS_DCC;
+   col.cb_color_base = 0x0000001000010000ull >> 8;
+   col.cb_color_fdcc_control = 0x00000015u;
+   col.cb_color_info = 0x0000880Au;
+   CHECK(radv_darwin_validate_surface_desc_v1(&col) == 0);
+
+   radv_darwin_surface_desc_v1 bad_s = col;
+   bad_s.samples = 4u;
+   CHECK(radv_darwin_validate_surface_desc_v1(&bad_s) == -ENOTSUP);
+   bad_s = col;
+   bad_s.layer_count = 2u;
+   CHECK(radv_darwin_validate_surface_desc_v1(&bad_s) == -ENOTSUP);
+   bad_s = col;
+   bad_s.cb_color_base = 0ull;
+   CHECK(radv_darwin_validate_surface_desc_v1(&bad_s) == -EINVAL);
+   bad_s = col;
+   bad_s.flags |= RADV_DARWIN_SURF_F_HAS_HIZ;
+   CHECK(radv_darwin_validate_surface_desc_v1(&bad_s) == -EINVAL);
+
+   /* Depth/stencil + HiZ surface descriptor validation. */
+   radv_darwin_surface_desc_v1 ds;
+   memset(&ds, 0, sizeof(ds));
+   ds.abi_version = RADV_DARWIN_SURFACE_PM4_ABI_V1;
+   ds.struct_size = sizeof(ds);
+   ds.gc_version = 0x0c0001u;
+   ds.kind = RADV_DARWIN_SURFACE_DEPTH_STENCIL;
+   ds.vk_format = 130u; /* VK_FORMAT_D32_SFLOAT_S8_UINT */
+   ds.width = 2560u;
+   ds.height = 1440u;
+   ds.samples = 1u;
+   ds.layer_count = 1u;
+   ds.flags = RADV_DARWIN_SURF_F_HAS_DEPTH | RADV_DARWIN_SURF_F_HAS_STENCIL |
+              RADV_DARWIN_SURF_F_HAS_HIZ | RADV_DARWIN_SURF_F_HIZ_WA_PARTIAL;
+   ds.db_z_base = 0x0000001000080000ull >> 8;
+   ds.db_stencil_base = 0x0000001000100000ull >> 8;
+   ds.pa_sc_hiz_base = 0x0000001000180000ull >> 8;
+   ds.pa_sc_hiz_info = 0x00000003u;
+   ds.db_z_info = 0x00000003u;
+   ds.db_stencil_info = 0x00000001u;
+   CHECK(radv_darwin_validate_surface_desc_v1(&ds) == 0);
+
+   bad_s = ds;
+   bad_s.pa_sc_hiz_base = 0ull;
+   CHECK(radv_darwin_validate_surface_desc_v1(&bad_s) == -EINVAL);
+   bad_s = ds;
+   bad_s.db_stencil_base = 0ull;
+   CHECK(radv_darwin_validate_surface_desc_v1(&bad_s) == -EINVAL);
+}
+
 int
 main(void)
 {
    test_validate_compute_pm4();
+   test_validate_gfx3d_and_surface();
    test_validate_submit_and_normalize_seqno();
    test_end_to_end_umq_and_timeline_routing();
    printf("acd_pm4_export_test: %d checks, %d failures\n", g_checks, g_fails);
