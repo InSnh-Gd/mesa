@@ -387,6 +387,9 @@ cache_put_job(void *data, void *gdata, int thread_index)
 {
    struct zink_program *pg = data;
    struct zink_screen *screen = gdata;
+   /* Vulkan VkPipelineCacheHeaderVersionOne (32 B) + entry count (4 B);
+    * never persist a header-only cache with zero compiled pipelines. */
+   const size_t min_nonempty_cache_size = sizeof(VkPipelineCacheHeaderVersionOne) + sizeof(uint32_t);
    size_t size = 0;
    u_rwlock_rdlock(&pg->pipeline_cache_lock);
    VkResult result = VKSCR(GetPipelineCacheData)(screen->dev, pg->pipeline_cache, &size, NULL);
@@ -395,7 +398,7 @@ cache_put_job(void *data, void *gdata, int thread_index)
       mesa_loge("ZINK: vkGetPipelineCacheData failed (%s)", vk_Result_to_str(result));
       return;
    }
-   if (pg->pipeline_cache_size == size) {
+   if (size <= min_nonempty_cache_size || pg->pipeline_cache_size == size) {
       u_rwlock_rdunlock(&pg->pipeline_cache_lock);
       return;
    }
@@ -406,14 +409,19 @@ cache_put_job(void *data, void *gdata, int thread_index)
    }
    result = VKSCR(GetPipelineCacheData)(screen->dev, pg->pipeline_cache, &size, pipeline_data);
    u_rwlock_rdunlock(&pg->pipeline_cache_lock);
-   if (result == VK_SUCCESS) {
+   if (result == VK_SUCCESS && size > min_nonempty_cache_size) {
       pg->pipeline_cache_size = size;
 
       cache_key key;
       disk_cache_compute_key(screen->disk_cache, pg->blake3, sizeof(pg->blake3), key);
+      /* Remove any smaller prior entry so Mesa's no-overwrite disk cache policy
+       * does not drop newly added pipeline variants. */
+      disk_cache_remove(screen->disk_cache, key);
       disk_cache_put_nocopy(screen->disk_cache, key, pipeline_data, size, NULL);
    } else {
-      mesa_loge("ZINK: vkGetPipelineCacheData failed (%s)", vk_Result_to_str(result));
+      free(pipeline_data);
+      if (result != VK_SUCCESS)
+         mesa_loge("ZINK: vkGetPipelineCacheData failed (%s)", vk_Result_to_str(result));
    }
 }
 
