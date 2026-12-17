@@ -1845,6 +1845,7 @@ zink_set_constant_buffer_internal(struct pipe_context *pctx,
                 !!res != !!buffer || (res && res->obj->buffer != new_res->obj->buffer) ||
                 ctx->ubos[shader][index].buffer_size != cb->buffer_size;
       if (new_res) {
+         bool need_barrier = true;
          if (new_res != res) {
             unbind_ubo(ctx, res, shader, index);
             new_res->ubo_bind_count[shader == MESA_SHADER_COMPUTE]++;
@@ -1852,9 +1853,21 @@ zink_set_constant_buffer_internal(struct pipe_context *pctx,
             new_res->gfx_barrier |= zink_pipeline_flags_from_pipe_stage(shader);
             new_res->barrier_access[shader == MESA_SHADER_COMPUTE] |= VK_ACCESS_UNIFORM_READ_BIT;
             update_buf_bind_count(ctx, new_res, shader == MESA_SHADER_COMPUTE, false);
+         } else if (zink_resource_usage_matches(new_res, ctx->bs)) {
+            /* Match zink_resource_memory_barrier() early-out: skip only when this
+             * batch already tracks UNIFORM_READ covering all bound gfx_barrier stages
+             * on the active (unordered vs ordered) access path. */
+            const bool unordered_ubo = new_res->obj->unordered_write ||
+                                       !zink_batch_usage_matches(new_res->obj->bo->writes.u, ctx->bs);
+            const VkAccessFlags cur_access = unordered_ubo ? new_res->obj->unordered_access : new_res->obj->access;
+            const VkPipelineStageFlags cur_stage = unordered_ubo ? new_res->obj->unordered_access_stage : new_res->obj->access_stage;
+            if ((cur_access & VK_ACCESS_UNIFORM_READ_BIT) &&
+                (cur_stage & new_res->gfx_barrier) == new_res->gfx_barrier)
+               need_barrier = false;
          }
-         zink_screen(ctx->base.screen)->buffer_barrier(ctx, new_res, VK_ACCESS_UNIFORM_READ_BIT,
-                                      new_res->gfx_barrier);
+         if (need_barrier)
+            zink_screen(ctx->base.screen)->buffer_barrier(ctx, new_res, VK_ACCESS_UNIFORM_READ_BIT,
+                                         new_res->gfx_barrier);
          zink_batch_resource_usage_set(ctx->bs, new_res, false, true);
          if (!ctx->unordered_blitting)
             zink_resource_disable_unordered(new_res, false);

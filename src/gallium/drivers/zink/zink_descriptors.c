@@ -1424,12 +1424,14 @@ zink_descriptors_update(struct zink_context *ctx, enum zink_pipeline_idx pidx)
          if (ctx->dd.push_state_changed[pidx]) {
             assert(bs->dd.db->base.b.width0 > bs->dd.db_offset + ctx->dd.db_size[pidx]);
             for (unsigned i = 0; i < (is_compute ? 1 : ZINK_GFX_SHADER_COUNT); i++) {
+               /* mesh push consts pack as VS/TCS */
+               enum mesa_shader_stage stage = is_compute ? MESA_SHADER_COMPUTE : is_mesh && i <= MESA_SHADER_TESS_CTRL ? i + MESA_SHADER_TASK : i;
+               if (!(pg->dd.push_usage & BITFIELD_BIT(stage)))
+                  continue;
                VkDescriptorGetInfoEXT info;
                info.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_GET_INFO_EXT;
                info.pNext = NULL;
                info.type = VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER;
-               /* mesh push consts pack as VS/TCS */
-               enum mesa_shader_stage stage = is_compute ? MESA_SHADER_COMPUTE : is_mesh && i <= MESA_SHADER_TESS_CTRL ? i + MESA_SHADER_TASK : i;
                info.data.pUniformBuffer = &ctx->di.db.ubos[stage][0];
                uint64_t stage_offset = offset + (is_compute ? 0 : ctx->dd.db_offset[i]);
                VKSCR(GetDescriptorEXT)(screen->dev, &info, screen->info.db_props.robustUniformBufferDescriptorSize,
