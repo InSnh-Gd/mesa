@@ -138,6 +138,13 @@ struct ntv_context {
    SpvId float_array_type[2];
 };
 
+static inline void
+ntv_emit_name(struct ntv_context *ctx, SpvId target, const char *name)
+{
+   if (ctx->sinfo->emit_debug_names)
+      spirv_builder_emit_name(&ctx->builder, target, name);
+}
+
 static SpvId
 get_fvec_constant(struct ntv_context *ctx, unsigned bit_size,
                   unsigned num_components, double value);
@@ -868,7 +875,7 @@ input_var_init(struct ntv_context *ctx, struct nir_variable *var)
    SpvId var_id = spirv_builder_emit_var(&ctx->builder, pointer_type, sc);
 
    if (var->name)
-      spirv_builder_emit_name(&ctx->builder, var_id, var->name);
+      ntv_emit_name(ctx, var_id, var->name);
 
    if (var->data.mode == nir_var_mem_push_const) {
       ctx->push_const_var = var_id;
@@ -985,7 +992,7 @@ emit_output(struct ntv_context *ctx, struct nir_variable *var)
    SpvId var_id = spirv_builder_emit_var(&ctx->builder, pointer_type,
                                          SpvStorageClassOutput);
    if (var->name)
-      spirv_builder_emit_name(&ctx->builder, var_id, var->name);
+      ntv_emit_name(ctx, var_id, var->name);
 
    if (var->data.precision == GLSL_PRECISION_MEDIUM || var->data.precision == GLSL_PRECISION_LOW) {
       spirv_builder_emit_decoration(&ctx->builder, var_id,
@@ -1097,7 +1104,7 @@ emit_shader_temp(struct ntv_context *ctx, struct nir_variable *var)
    SpvId var_id = spirv_builder_emit_var(&ctx->builder, pointer_type,
                                          SpvStorageClassPrivate);
    if (var->name)
-      spirv_builder_emit_name(&ctx->builder, var_id, var->name);
+      ntv_emit_name(ctx, var_id, var->name);
 
    _mesa_hash_table_insert(ctx->vars, var, (void *)(intptr_t)var_id);
 
@@ -1117,7 +1124,7 @@ emit_temp(struct ntv_context *ctx, struct nir_variable *var)
    SpvId var_id = spirv_builder_emit_var(&ctx->builder, pointer_type,
                                          SpvStorageClassFunction);
    if (var->name)
-      spirv_builder_emit_name(&ctx->builder, var_id, var->name);
+      ntv_emit_name(ctx, var_id, var->name);
 
    _mesa_hash_table_insert(ctx->vars, var, (void *)(intptr_t)var_id);
 }
@@ -1360,7 +1367,7 @@ emit_image(struct ntv_context *ctx, struct nir_variable *var, SpvId image_type)
    }
 
    if (var->name)
-      spirv_builder_emit_name(&ctx->builder, var_id, var->name);
+      ntv_emit_name(ctx, var_id, var->name);
 
    if (var->data.fb_fetch_output)
       spirv_builder_emit_input_attachment_index(&ctx->builder, var_id, var->data.index);
@@ -1399,9 +1406,11 @@ emit_sampler(struct ntv_context *ctx, nir_variable *var)
 
    SpvId var_id = spirv_builder_emit_var(&ctx->builder, pointer_type,
                                          SpvStorageClassUniformConstant);
-   char buf[128];
-   snprintf(buf, sizeof(buf), "sampler_%u", var->data.driver_location);
-   spirv_builder_emit_name(&ctx->builder, var_id, buf);
+   if (ctx->sinfo->emit_debug_names) {
+      char buf[128];
+      snprintf(buf, sizeof(buf), "sampler_%u", var->data.driver_location);
+      spirv_builder_emit_name(&ctx->builder, var_id, buf);
+   }
    spirv_builder_emit_descriptor_set(&ctx->builder, var_id, var->data.descriptor_set);
    spirv_builder_emit_binding(&ctx->builder, var_id, var->data.driver_location);
    _mesa_hash_table_insert(ctx->vars, var, (void *)(intptr_t)var_id);
@@ -1481,7 +1490,7 @@ get_bo_struct_type(struct ntv_context *ctx, struct nir_variable *var)
       if (runtime_array)
          spirv_builder_emit_member_offset(&ctx->builder, struct_type, 1, 0);
    }
-   if (var->name) {
+   if (ctx->sinfo->emit_debug_names && var->name) {
       char struct_name[100];
       snprintf(struct_name, sizeof(struct_name), "struct_%s", var->name);
       spirv_builder_emit_name(&ctx->builder, struct_type, struct_name);
@@ -1509,7 +1518,7 @@ emit_bo(struct ntv_context *ctx, struct nir_variable *var, bool aliased)
    SpvId var_id = spirv_builder_emit_var(&ctx->builder, pointer_type,
                                          ssbo ? SpvStorageClassStorageBuffer : SpvStorageClassUniform);
    if (var->name)
-      spirv_builder_emit_name(&ctx->builder, var_id, var->name);
+      ntv_emit_name(ctx, var_id, var->name);
 
    if (aliased)
       spirv_builder_emit_decoration(&ctx->builder, var_id, SpvDecorationAliased);
@@ -2722,7 +2731,7 @@ create_builtin_var(struct ntv_context *ctx, SpvId var_type,
                                                    var_type);
    SpvId var = spirv_builder_emit_var(&ctx->builder, pointer_type,
                                       storage_class);
-   spirv_builder_emit_name(&ctx->builder, var, name);
+   ntv_emit_name(ctx, var, name);
    spirv_builder_emit_builtin(&ctx->builder, var, builtin);
 
    if (ctx->stage == MESA_SHADER_FRAGMENT) {
@@ -5286,7 +5295,7 @@ nir_to_spirv(struct nir_shader *s, const struct ntv_info *sinfo)
    SpvId type_void_func = spirv_builder_type_function(&ctx.builder, type_void,
                                                       NULL, 0);
    SpvId entry_point = spirv_builder_new_id(&ctx.builder);
-   spirv_builder_emit_name(&ctx.builder, entry_point, "main");
+   ntv_emit_name(&ctx, entry_point, "main");
 
    ctx.vars = _mesa_hash_table_create(ctx.mem_ctx, _mesa_hash_pointer,
                                       _mesa_key_pointer_equal);
@@ -5505,12 +5514,12 @@ nir_to_spirv(struct nir_shader *s, const struct ntv_info *sinfo)
          for (int i = 0; i < 3; i ++) {
             sizes[i] = spirv_builder_spec_const_uint(&ctx.builder, 32);
             spirv_builder_emit_specid(&ctx.builder, sizes[i], ids[i]);
-            spirv_builder_emit_name(&ctx.builder, sizes[i], names[i]);
+            ntv_emit_name(&ctx, sizes[i], names[i]);
          }
          SpvId var_type = get_uvec_type(&ctx, 32, 3);
          // Even when using LocalSizeId this need to be initialized for nir_intrinsic_load_workgroup_size
          ctx.local_group_size_var = spirv_builder_spec_const_composite(&ctx.builder, var_type, sizes, 3);
-         spirv_builder_emit_name(&ctx.builder, ctx.local_group_size_var, "gl_LocalGroupSizeARB");
+         ntv_emit_name(&ctx, ctx.local_group_size_var, "gl_LocalGroupSizeARB");
 
          /* WorkgroupSize is deprecated in SPIR-V 1.6 */
          if (sinfo->spirv_version >= SPIRV_VERSION(1, 6)) {
@@ -5524,7 +5533,7 @@ nir_to_spirv(struct nir_shader *s, const struct ntv_info *sinfo)
       if (s->info.cs.has_variable_shared_mem) {
          ctx.shared_mem_size = spirv_builder_spec_const_uint(&ctx.builder, 32);
          spirv_builder_emit_specid(&ctx.builder, ctx.shared_mem_size, ZINK_VARIABLE_SHARED_MEM);
-         spirv_builder_emit_name(&ctx.builder, ctx.shared_mem_size, "variable_shared_mem");
+         ntv_emit_name(&ctx, ctx.shared_mem_size, "variable_shared_mem");
       }
       if (s->info.derivative_group) {
          SpvCapability caps[] = { 0, SpvCapabilityComputeDerivativeGroupQuadsNV, SpvCapabilityComputeDerivativeGroupLinearNV };
@@ -5578,7 +5587,7 @@ nir_to_spirv(struct nir_shader *s, const struct ntv_info *sinfo)
 
    if (s->info.stage == MESA_SHADER_FRAGMENT && s->info.fs.uses_discard) {
       ctx.discard_func = spirv_builder_new_id(&ctx.builder);
-      spirv_builder_emit_name(&ctx.builder, ctx.discard_func, "discard");
+      ntv_emit_name(&ctx, ctx.discard_func, "discard");
       spirv_builder_function(&ctx.builder, ctx.discard_func, type_void,
                              SpvFunctionControlMaskNone,
                              type_void_func);

@@ -54,6 +54,7 @@ struct ntv_info {
    bool is_native_vulkan; //ignore zink-isms
    bool have_shader_viewport_index_layer;
    bool have_shader_output_layer;
+   bool emit_debug_names;
    struct {
       uint8_t flush_denorms:3; // 16, 32, 64
       uint8_t preserve_denorms:3; // 16, 32, 64

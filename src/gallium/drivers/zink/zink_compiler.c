@@ -1368,6 +1368,7 @@ zink_screen_init_compiler(struct zink_screen *screen)
    screen->ntv_info.broken_arbitary_type_const = screen->driver_compiler_workarounds.broken_const;
    screen->ntv_info.have_shader_viewport_index_layer = screen->info.have_EXT_shader_viewport_index_layer;
    screen->ntv_info.have_shader_output_layer = screen->info.feats12.shaderOutputLayer;
+   screen->ntv_info.emit_debug_names = !!(zink_debug & (ZINK_DEBUG_SPIRV | ZINK_DEBUG_VALIDATION));
    screen->ntv_info.spirv_version = screen->spirv_version;
    if (screen->info.have_KHR_shader_float_controls) {
       if (screen->info.props12.shaderDenormFlushToZeroFloat16)
