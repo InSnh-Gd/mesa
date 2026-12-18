@@ -198,6 +198,33 @@ bool
 ac_nir_cs_should_use_divergent_wave32(const nir_shader *shader, const struct ac_compiler_info *info,
                                       const ac_nir_cs_indirect_derefs_options *opts);
 
+typedef struct {
+   const struct ac_compiler_info *ac;
+   unsigned cs_wave_size;
+   unsigned ps_wave_size;
+   unsigned ge_wave_size;
+   unsigned rt_wave_size;
+   unsigned default_subgroup_size;
+   bool gfx12_cs_divergent_wave32;
+   bool gfx12_cs_private_stack_opt;
+} ac_nir_subgroup_size_options;
+
+unsigned
+ac_nir_swmmac_required_wave_size(const nir_shader *nir);
+
+bool
+ac_nir_cs_is_subgroup_invariant(const nir_shader *nir);
+
+unsigned
+ac_nir_choose_subgroup_size(nir_shader *nir, const ac_nir_subgroup_size_options *opts);
+
+bool
+ac_nir_lower_cooperative_matrix(nir_shader *shader, enum amd_gfx_level gfx_level,
+                                unsigned wave_size);
+
+bool
+ac_nir_opt_cooperative_matrix(nir_shader *shader, enum amd_gfx_level gfx_level);
+
 bool
 ac_nir_lower_indirect_derefs_cs(nir_shader *shader, const struct ac_compiler_info *info,
                                 const ac_nir_cs_indirect_derefs_options *opts);

@@ -368,60 +368,6 @@ radv_spirv_nir_debug(void *private_data, enum nir_spirv_debug_level level, size_
    vk_debug_report(debug_data->debug_report, vk_flags[level], debug_data->object, 0, 0, "radv", buffer);
 }
 
-static unsigned
-radv_swmmac_required_wave_size(const nir_shader *nir)
-{
-   unsigned wave_size = 0;
-
-   nir_foreach_function_impl (impl, nir) {
-      nir_foreach_block (block, impl) {
-         nir_foreach_instr (instr, block) {
-            if (instr->type != nir_instr_type_intrinsic)
-               continue;
-            const nir_intrinsic_instr *intrin = nir_instr_as_intrinsic(instr);
-            if (intrin->intrinsic != nir_intrinsic_swmmac_amd)
-               continue;
-            const unsigned op = nir_intrinsic_base(intrin);
-            const unsigned w32_d = (op == 2 || op == 3) ? 4 : 8;
-            const unsigned req = intrin->def.num_components == w32_d ? 32 : 64;
-            if (wave_size && wave_size != req)
-               return UINT_MAX;
-            wave_size = req;
-         }
-      }
-   }
-
-   return wave_size;
-}
-
-static bool
-radv_cs_is_subgroup_invariant(const nir_shader *nir)
-{
-   if (nir->info.uses_wide_subgroup_intrinsics || nir->info.cs.has_cooperative_matrix ||
-       radv_swmmac_required_wave_size(nir) != 0)
-      return false;
-
-   static const gl_system_value subgroup_sysvals[] = {
-      SYSTEM_VALUE_SUBGROUP_SIZE,     SYSTEM_VALUE_SUBGROUP_INVOCATION, SYSTEM_VALUE_SUBGROUP_ID,
-      SYSTEM_VALUE_NUM_SUBGROUPS,     SYSTEM_VALUE_SUBGROUP_EQ_MASK,    SYSTEM_VALUE_SUBGROUP_GE_MASK,
-      SYSTEM_VALUE_SUBGROUP_GT_MASK,  SYSTEM_VALUE_SUBGROUP_LE_MASK,    SYSTEM_VALUE_SUBGROUP_LT_MASK,
-   };
-   for (unsigned i = 0; i < ARRAY_SIZE(subgroup_sysvals); i++) {
-      if (BITSET_TEST(nir->info.system_values_read, subgroup_sysvals[i]))
-         return false;
-   }
-
-   /* Before nir_lower_system_values(), SPIR-V subgroup builtins still exist as nir_var_system_value vars. */
-   nir_foreach_variable_with_modes (var, nir, nir_var_system_value) {
-      for (unsigned i = 0; i < ARRAY_SIZE(subgroup_sysvals); i++) {
-         if (var->data.location == (int)subgroup_sysvals[i])
-            return false;
-      }
-   }
-
-   return true;
-}
-
 static void
 radv_shader_choose_subgroup_size(const struct radv_compiler_info *compiler_info, nir_shader *nir,
                                  const struct radv_shader_stage_key *stage_key, unsigned spirv_version)
@@ -440,84 +386,17 @@ radv_shader_choose_subgroup_size(const struct radv_compiler_info *compiler_info,
                         rss_info.requiredSubgroupSize ? &rss_info : NULL, stage_key->subgroup_allow_varying,
                         stage_key->subgroup_require_full);
 
-   nir_shader_gather_info(nir, nir_shader_get_entrypoint(nir));
-
-   unsigned swmmac_wave_size = 0;
-   if (compiler_info->ac->gfx_level == GFX12 && nir->info.stage == MESA_SHADER_COMPUTE)
-      swmmac_wave_size = radv_swmmac_required_wave_size(nir);
-
-   unsigned wave_size;
-
-   if (nir->info.min_subgroup_size == nir->info.max_subgroup_size) {
-      wave_size = nir->info.min_subgroup_size;
-   } else if (swmmac_wave_size == 32 || swmmac_wave_size == 64) {
-      wave_size = swmmac_wave_size;
-   } else if (mesa_shader_stage_uses_workgroup(nir->info.stage)) {
-      const unsigned local_size =
-         nir->info.workgroup_size[0] * nir->info.workgroup_size[1] * nir->info.workgroup_size[2];
-
-      unsigned default_wave_size;
-      if (nir->info.ray_queries)
-         default_wave_size = compiler_info->key.rt_wave_size;
-      else if (nir->info.stage == MESA_SHADER_MESH)
-         default_wave_size = compiler_info->key.ge_wave_size;
-      else if (compiler_info->ac->gfx_level >= GFX12 && nir->info.stage == MESA_SHADER_COMPUTE &&
-               compiler_info->key.gfx12_cs_divergent_wave32 && radv_cs_is_subgroup_invariant(nir)) {
-         const ac_nir_cs_indirect_derefs_options indirect_opts = {
-            .scratch_threshold = 256,
-            .max_lds_bytes = MIN2(ac_get_max_lds_size_per_wg(compiler_info->ac->gfx_level, MESA_SHADER_COMPUTE, false), 32768u),
-            .promote_to_lds = compiler_info->key.gfx12_cs_private_stack_opt,
-         };
-         default_wave_size = ac_nir_cs_should_use_divergent_wave32(nir, compiler_info->ac, &indirect_opts)
-                                ? 32
-                                : compiler_info->key.cs_wave_size;
-      } else
-         default_wave_size = compiler_info->key.cs_wave_size;
-
-      /* Games don't always request full subgroups when they should, which can cause bugs if cswave32
-       * is enabled. Furthermore, if cooperative matrices or subgroup info are used, we can't transparently change
-       * the subgroup size.
-       */
-      const bool require_full_subgroups =
-         (default_wave_size == 32 &&
-          (nir->info.uses_wide_subgroup_intrinsics ||
-           (nir->info.stage == MESA_SHADER_COMPUTE && nir->info.cs.has_cooperative_matrix)) &&
-          local_size % RADV_SUBGROUP_SIZE == 0);
-
-      /* Use wave32 for small workgroups. */
-      if (local_size <= 32)
-         wave_size = 32;
-      else if (require_full_subgroups)
-         wave_size = 64;
-      else
-         wave_size = default_wave_size;
-   } else if (nir->info.stage == MESA_SHADER_GEOMETRY &&
-              (compiler_info->ac->gfx_level >= GFX10 && compiler_info->ac->gfx_level <= GFX10_3)) {
-      /* Legacy GS doesn't support wave32. */
-      wave_size = 64;
-   } else if (nir->info.stage == MESA_SHADER_FRAGMENT) {
-      if (nir->info.ray_queries)
-         wave_size = compiler_info->key.rt_wave_size;
-      else
-         wave_size = compiler_info->key.ps_wave_size;
-   } else if (mesa_shader_stage_is_rt(nir->info.stage)) {
-      wave_size = compiler_info->key.rt_wave_size;
-   } else {
-      wave_size = compiler_info->key.ge_wave_size;
-   }
-
-   if (nir->info.api_subgroup_size == 0) {
-      /* Report real wave_size for allow_varying. */
-      nir->info.api_subgroup_size = wave_size;
-   }
-
-   nir->info.max_subgroup_size = wave_size;
-
-   /* We might still decide to use ngg later. */
-   if (nir->info.stage == MESA_SHADER_GEOMETRY)
-      nir->info.min_subgroup_size = compiler_info->key.ge_wave_size;
-   else
-      nir->info.min_subgroup_size = wave_size;
+   const ac_nir_subgroup_size_options subgroup_opts = {
+      .ac = compiler_info->ac,
+      .cs_wave_size = compiler_info->key.cs_wave_size,
+      .ps_wave_size = compiler_info->key.ps_wave_size,
+      .ge_wave_size = compiler_info->key.ge_wave_size,
+      .rt_wave_size = compiler_info->key.rt_wave_size,
+      .default_subgroup_size = RADV_SUBGROUP_SIZE,
+      .gfx12_cs_divergent_wave32 = compiler_info->key.gfx12_cs_divergent_wave32,
+      .gfx12_cs_private_stack_opt = compiler_info->key.gfx12_cs_private_stack_opt,
+   };
+   ac_nir_choose_subgroup_size(nir, &subgroup_opts);
 }
 
 struct radv_lower_ycbcr_state {
@@ -737,7 +616,7 @@ radv_shader_spirv_to_nir(const struct radv_compiler_info *compiler_info, struct 
          NIR_PASS(_, nir, nir_remove_dead_variables, nir_var_function_temp | nir_var_shader_temp, NULL);
       }
 
-      NIR_PASS(progress, nir, radv_nir_lower_cooperative_matrix, compiler_info->ac->gfx_level,
+      NIR_PASS(progress, nir, ac_nir_lower_cooperative_matrix, compiler_info->ac->gfx_level,
                nir->info.max_subgroup_size);
       if (progress) {
          NIR_PASS(_, nir, nir_opt_dce);
@@ -3315,7 +3194,7 @@ radv_postprocess_nir(const struct radv_compiler_info *compiler_info, const struc
       gfx_level >= GFX8, gfx_level);
 
    if (stage->nir->info.cs.has_cooperative_matrix)
-      NIR_PASS(_, stage->nir, radv_nir_opt_cooperative_matrix, gfx_level);
+      NIR_PASS(_, stage->nir, ac_nir_opt_cooperative_matrix, gfx_level);
 
    NIR_PASS(_, stage->nir, nir_lower_fp16_casts, nir_lower_fp16_split_fp64);
 
