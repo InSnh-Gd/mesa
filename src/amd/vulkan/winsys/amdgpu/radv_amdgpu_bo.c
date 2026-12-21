@@ -960,6 +960,8 @@ radv_amdgpu_winsys_bo_create_internal(struct radeon_winsys *_ws, uint64_t size, 
       fprintf(stderr, "radv/amdgpu:    size      : %" PRIu64 " bytes\n", size);
       fprintf(stderr, "radv/amdgpu:    alignment : %u bytes\n", alignment);
       fprintf(stderr, "radv/amdgpu:    domains   : %u\n", initial_domain);
+      fprintf(stderr, "radv/amdgpu:    flags     : 0x%" PRIx64 "\n", (uint64_t)request.flags);
+      fprintf(stderr, "radv/amdgpu:    ret       : %d\n", r);
       result = VK_ERROR_OUT_OF_DEVICE_MEMORY;
       goto error_bo_alloc;
    }

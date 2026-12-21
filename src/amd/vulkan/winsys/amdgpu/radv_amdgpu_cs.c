@@ -220,6 +220,14 @@ radv_amdgpu_cs_domain(const struct radeon_winsys *_ws)
    if (ws->cs_domain_mode == RADV_AMDGPU_CS_DOMAIN_GTT)
       return RADEON_DOMAIN_GTT;
 
+   /* Small-BAR: visible VRAM is a small fraction of total VRAM, so command
+    * buffers must default to GTT to avoid exhausting the visible-VRAM window.
+    */
+   const bool small_bar = ws->info.vram_vis_size_kb > 0 &&
+                          (uint64_t)ws->info.vram_size_kb > ws->info.vram_vis_size_kb * 2;
+   if (small_bar)
+      return RADEON_DOMAIN_GTT;
+
    bool enough_vram = ws->info.all_vram_visible || p_atomic_read_relaxed(&ws->alloc_tracker->allocated_vram_vis) * 2 <=
                                                       (uint64_t)ws->info.vram_vis_size_kb * 1024;
 
@@ -234,21 +242,62 @@ radv_amdgpu_cs_domain(const struct radeon_winsys *_ws)
 }
 
 static VkResult
-radv_amdgpu_cs_bo_create(struct radv_amdgpu_cs *cs, uint32_t ib_size)
+radv_amdgpu_cs_bo_create(struct radv_amdgpu_cs *cs, uint32_t ib_size, bool force_gtt)
 {
    struct radeon_winsys *ws = &cs->ws->base;
 
    /* Avoid memcpy from VRAM when a secondary cmdbuf can't always rely on IB2. */
    const bool can_always_use_ib2 = cs->ws->info.gfx_level >= GFX8 && cs->hw_ip == AMD_IP_GFX;
    const bool avoid_vram = cs->is_secondary && !can_always_use_ib2;
-   const enum radeon_bo_domain domain = avoid_vram ? RADEON_DOMAIN_GTT : radv_amdgpu_cs_domain(ws);
-   const enum radeon_bo_flag gtt_wc_flag = domain == RADEON_DOMAIN_GTT ? 0 : RADEON_FLAG_GTT_WC;
+   const enum radeon_bo_domain domain =
+      force_gtt ? RADEON_DOMAIN_GTT : (avoid_vram ? RADEON_DOMAIN_GTT : radv_amdgpu_cs_domain(ws));
    /* Bypass GL2 because command buffers are read only once and it's better for latency. */
-   const enum radeon_bo_flag flags = RADEON_FLAG_CPU_ACCESS | RADEON_FLAG_NO_INTERPROCESS_SHARING |
-                                     RADEON_FLAG_READ_ONLY | RADEON_FLAG_GL2_BYPASS | gtt_wc_flag;
+   const enum radeon_bo_flag base_flags = RADEON_FLAG_CPU_ACCESS | RADEON_FLAG_NO_INTERPROCESS_SHARING |
+                                          RADEON_FLAG_READ_ONLY | RADEON_FLAG_GL2_BYPASS;
+   const enum radeon_bo_flag gtt_wc_flag = domain == RADEON_DOMAIN_GTT ? 0 : RADEON_FLAG_GTT_WC;
+   const unsigned ib_alignment = cs->ws->info.ip[cs->hw_ip].ib_alignment;
 
-   return ws->buffer_create(ws, ib_size, cs->ws->info.ip[cs->hw_ip].ib_alignment, domain, flags, RADV_BO_PRIORITY_CS, 0,
-                            &cs->ib_buffer);
+   VkResult result = ws->buffer_create(ws, ib_size, ib_alignment, domain, base_flags | gtt_wc_flag,
+                                       RADV_BO_PRIORITY_CS, 0, &cs->ib_buffer);
+   if (result != VK_SUCCESS && domain == RADEON_DOMAIN_VRAM) {
+      result = ws->buffer_create(ws, ib_size, ib_alignment, RADEON_DOMAIN_GTT, base_flags,
+                                 RADV_BO_PRIORITY_CS, 0, &cs->ib_buffer);
+   }
+
+   return result;
+}
+
+static VkResult
+radv_amdgpu_cs_create_ib_mapped(struct radv_amdgpu_cs *cs, uint32_t ib_size, uint8_t **out_map)
+{
+   VkResult result = radv_amdgpu_cs_bo_create(cs, ib_size, false);
+   if (result != VK_SUCCESS)
+      return result;
+
+   *out_map = radv_buffer_map(&cs->ws->base, cs->ib_buffer);
+   if (*out_map)
+      return VK_SUCCESS;
+
+   const bool was_vram =
+      (radv_amdgpu_winsys_bo(cs->ib_buffer)->base.initial_domain & RADEON_DOMAIN_VRAM) != 0;
+   cs->ws->base.buffer_destroy(&cs->ws->base, cs->ib_buffer);
+   cs->ib_buffer = NULL;
+
+   if (!was_vram)
+      return VK_ERROR_OUT_OF_DEVICE_MEMORY;
+
+   result = radv_amdgpu_cs_bo_create(cs, ib_size, true);
+   if (result != VK_SUCCESS)
+      return result;
+
+   *out_map = radv_buffer_map(&cs->ws->base, cs->ib_buffer);
+   if (!*out_map) {
+      cs->ws->base.buffer_destroy(&cs->ws->base, cs->ib_buffer);
+      cs->ib_buffer = NULL;
+      return VK_ERROR_OUT_OF_DEVICE_MEMORY;
+   }
+
+   return VK_SUCCESS;
 }
 
 static VkResult
@@ -257,15 +306,9 @@ radv_amdgpu_cs_get_new_ib(struct ac_cmdbuf *_cs, uint32_t ib_size)
    struct radv_amdgpu_cs *cs = radv_amdgpu_cs(_cs);
    VkResult result;
 
-   result = radv_amdgpu_cs_bo_create(cs, ib_size);
+   result = radv_amdgpu_cs_create_ib_mapped(cs, ib_size, &cs->ib_mapped);
    if (result != VK_SUCCESS)
       return result;
-
-   cs->ib_mapped = radv_buffer_map(&cs->ws->base, cs->ib_buffer);
-   if (!cs->ib_mapped) {
-      cs->ws->base.buffer_destroy(&cs->ws->base, cs->ib_buffer);
-      return VK_ERROR_OUT_OF_DEVICE_MEMORY;
-   }
 
    cs->ib.ib_mc_address = radv_amdgpu_winsys_bo(cs->ib_buffer)->base.va;
    cs->base.buf = (uint32_t *)cs->ib_mapped;
@@ -486,21 +529,8 @@ radv_amdgpu_cs_grow(struct ac_cmdbuf *_cs, size_t min_size)
 
    ib_size = align(MIN2(ib_size, ~C_3F3_IB_SIZE), ib_alignment);
 
-   result = radv_amdgpu_cs_bo_create(cs, ib_size);
+   result = radv_amdgpu_cs_create_ib_mapped(cs, ib_size, &cs->ib_mapped);
    if (result != VK_SUCCESS) {
-      radv_amdgpu_cs_set_error(cs, VK_ERROR_OUT_OF_DEVICE_MEMORY);
-      cs->ib_mapped = prev_ib_mapped;
-      radv_amdgpu_cs_error_space(cs, min_size);
-      cs->last_cp_dma_header = NULL;
-      return;
-   }
-
-   cs->ib_mapped = radv_buffer_map(&cs->ws->base, cs->ib_buffer);
-   if (!cs->ib_mapped) {
-      cs->ws->base.buffer_destroy(&cs->ws->base, cs->ib_buffer);
-      cs->ib_buffer = NULL;
-
-      /* VK_ERROR_MEMORY_MAP_FAILED is not valid for vkEndCommandBuffer. */
       radv_amdgpu_cs_set_error(cs, VK_ERROR_OUT_OF_DEVICE_MEMORY);
       cs->ib_mapped = prev_ib_mapped;
       radv_amdgpu_cs_error_space(cs, min_size);
@@ -574,6 +604,12 @@ static VkResult
 radv_amdgpu_cs_finalize(struct ac_cmdbuf *_cs)
 {
    struct radv_amdgpu_cs *cs = radv_amdgpu_cs(_cs);
+
+   /* The stream is already dead: don't pad, patch the IB size field, or
+    * re-append the restored IB; just report the error status.
+    */
+   if (cs->status != VK_SUCCESS)
+      return cs->status;
 
    assert(cs->base.cdw <= cs->base.reserved_dw);
 
@@ -927,18 +963,11 @@ radv_amdgpu_cs_chain_dgc_ib(struct ac_cmdbuf *_cs, uint64_t va, uint32_t cdw, ui
       /* Allocate a new CS BO with initial size. */
       const uint64_t ib_size = radv_amdgpu_cs_get_initial_size(cs->ws, cs->hw_ip);
 
-      result = radv_amdgpu_cs_bo_create(cs, ib_size);
+      uint8_t *const prev_ib_mapped = cs->ib_mapped;
+      result = radv_amdgpu_cs_create_ib_mapped(cs, ib_size, &cs->ib_mapped);
       if (result != VK_SUCCESS) {
+         cs->ib_mapped = prev_ib_mapped;
          radv_amdgpu_cs_set_error(cs, result);
-         return;
-      }
-
-      cs->ib_mapped = radv_buffer_map(&cs->ws->base, cs->ib_buffer);
-      if (!cs->ib_mapped) {
-         cs->ws->base.buffer_destroy(&cs->ws->base, cs->ib_buffer);
-         cs->ib_buffer = NULL;
-
-         radv_amdgpu_cs_set_error(cs, VK_ERROR_OUT_OF_DEVICE_MEMORY);
          return;
       }
 
