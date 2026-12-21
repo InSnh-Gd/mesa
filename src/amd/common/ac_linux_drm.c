@@ -140,6 +140,7 @@ int ac_drm_device_initialize(int fd, bool is_virtio,
          (*dev)->is_darwin = true;
       } else {
          free(*dev);
+         *dev = NULL;
       }
       return r;
    }
@@ -172,9 +173,10 @@ int ac_drm_device_initialize(int fd, bool is_virtio,
    if (r == 0) {
       (*dev)->is_virtio = is_virtio;
       (*dev)->is_darwin = false;
-   }
-   else
+   } else {
       free(*dev);
+      *dev = NULL;
+   }
 
    return r;
 }
@@ -191,7 +193,11 @@ uintptr_t ac_drm_device_get_cookie(ac_drm_device *dev)
 
 void ac_drm_device_deinitialize(ac_drm_device *dev)
 {
-   dev->p->finalize(dev->p);
+   if (!dev)
+      return;
+
+   if (dev->p)
+      dev->p->finalize(dev->p);
 
 #ifdef HAVE_AMDGPU_DARWIN
    if (dev->is_darwin)
