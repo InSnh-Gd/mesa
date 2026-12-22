@@ -89,6 +89,14 @@ int acd_submit_pm4_timeline(acd_device_handle dev, const struct acd_cs_plan *pla
                             const struct rdna4n_timeline_dep *waits, uint32_t num_waits,
                             const struct rdna4n_timeline_dep *signals, uint32_t num_signals,
                             uint64_t timeout_ns, struct rdna4n_cs_timeline_out *out);
+/* Paired COMPUTE+GFX gang PM4 submit (ACE follower launched first, then GFX leader).
+ * Returns the GFX leader seqno in out->seqno and the COMPUTE follower seqno in *out_comp_seqno.
+ * Non-zero waits/signals return -ENOTSUP until cross-engine gang timeline deps are wired. */
+int acd_submit_pm4_gang_timeline(acd_device_handle dev, const struct acd_cs_plan *plan,
+                                 const struct rdna4n_timeline_dep *waits, uint32_t num_waits,
+                                 const struct rdna4n_timeline_dep *signals, uint32_t num_signals,
+                                 uint64_t timeout_ns, struct rdna4n_cs_timeline_out *out,
+                                 uint64_t *out_comp_seqno);
 int acd_submit_pm4_plan(acd_device_handle dev, const struct acd_cs_plan *plan, uint64_t *out_seqno);
 int acd_wait_seqno(acd_device_handle dev, uint64_t seqno, uint64_t timeout_ns, bool *busy);
 

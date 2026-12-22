@@ -109,6 +109,19 @@ int ac_drm_darwin_submit_pm4_timeline(ac_drm_device *dev, const struct acd_cs_pl
                                   signals, num_signals, timeout_ns, out);
 }
 
+int ac_drm_darwin_submit_pm4_gang_timeline(ac_drm_device *dev, const struct acd_cs_plan *plan,
+                                           const struct rdna4n_timeline_dep *waits, uint32_t num_waits,
+                                           const struct rdna4n_timeline_dep *signals, uint32_t num_signals,
+                                           uint64_t timeout_ns, struct rdna4n_cs_timeline_out *out,
+                                           uint64_t *out_comp_seqno)
+{
+   if (!dev || !dev->is_darwin)
+      return -ENODEV;
+   return acd_submit_pm4_gang_timeline(dev->ddev, plan, waits, num_waits,
+                                       signals, num_signals, timeout_ns, out,
+                                       out_comp_seqno);
+}
+
 int ac_drm_darwin_wait_seqno(ac_drm_device *dev, uint64_t seqno, uint64_t timeout_ns, bool *busy)
 {
    if (!dev || !dev->is_darwin)

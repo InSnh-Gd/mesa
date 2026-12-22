@@ -43,6 +43,7 @@ struct pm4_fake_umq {
    uint32_t queue_type;
    uint64_t ctrl_va;
    uint8_t *ctrl_mem;
+   uint8_t *ring_mem;
    uint64_t seq;
 };
 
@@ -51,6 +52,12 @@ struct pm4_fake {
    uint32_t abi_major;
    uint32_t abi_minor;
    bool force_deferred;
+   bool fail_umq_comp;
+   bool fail_umq_gfx;
+   bool fail_submit_comp;
+   bool fail_submit_gfx;
+   uint32_t submit_ips[8];
+   uint32_t submit_ips_count;
    struct pm4_fake_bo bos[64];
    struct {
       bool used;
@@ -181,12 +188,16 @@ fake_call(void *ctx, uint32_t sel, const uint64_t *sin, uint32_t nsin,
    }
    case ACD_SEL_UMQ_CREATE: {
       const struct rdna4n_umq_create_in *in = (const struct rdna4n_umq_create_in *)stin;
+      if ((in->queue_type == RDNA4N_UMQ_TYPE_COMPUTE && f->fail_umq_comp) ||
+          (in->queue_type == RDNA4N_UMQ_TYPE_GFX && f->fail_umq_gfx))
+         return ACD_KR_NO_RESOURCES;
       uint32_t slot = in->queue_type == RDNA4N_UMQ_TYPE_COMPUTE ? 1u : 0u;
       f->umq[slot].active = true;
       f->umq[slot].queue_id = slot + 10u;
       f->umq[slot].queue_type = in->queue_type;
       f->umq[slot].ctrl_va = in->rptr_gpu_va;
       f->umq[slot].ctrl_mem = fake_find_va_mem(f, in->rptr_gpu_va);
+      f->umq[slot].ring_mem = fake_find_va_mem(f, in->ring_gpu_va);
       f->umq[slot].seq = 0;
       const uint32_t in_page = (in->queue_type == RDNA4N_UMQ_TYPE_GFX) ? 0x480u : 0x040u;
       struct rdna4n_umq_create_out out = {
@@ -214,6 +225,12 @@ fake_call(void *ctx, uint32_t sel, const uint64_t *sin, uint32_t nsin,
       const struct rdna4n_cs_in *hdr = (const struct rdna4n_cs_in *)stin;
       const struct rdna4n_cs_ib *ib0 = (const struct rdna4n_cs_ib *)((const uint8_t *)stin + sizeof(*hdr));
       f->submit_calls++;
+      if (f->submit_ips_count < 8u)
+         f->submit_ips[f->submit_ips_count++] = ib0->ip_type;
+      if (ib0->ip_type == RDNA4N_HW_IP_COMPUTE && f->fail_submit_comp)
+         return ACD_KR_BAD_ARGUMENT;
+      if (ib0->ip_type == RDNA4N_HW_IP_GFX && f->fail_submit_gfx)
+         return ACD_KR_BAD_ARGUMENT;
       if (ib0->ip_type == RDNA4N_HW_IP_COMPUTE)
          sout[0] = (++f->comp_seq) | RDNA4N_SEQ_RING_COMPUTE;
       else
@@ -784,6 +801,160 @@ test_validate_gfx3d_and_surface(void)
    CHECK(radv_darwin_validate_surface_desc_v1(&bad_s) == -EINVAL);
 }
 
+static void
+test_end_to_end_gang_submit_timeline(void)
+{
+   memset(&g_fake, 0, sizeof(g_fake));
+   g_fake.abi_major = RDNA4N_ABI_VERSION;
+   g_fake.abi_minor = 2u;
+   g_fake.info_flags = RDNA4N_INFO_S1B_POSITIVE | RDNA4N_INFO_NATIVE_BOOT |
+                       RDNA4N_CAP_ASYNC_COMPUTE | RDNA4N_CAP_MES_UMQ | RDNA4N_CAP_TIMELINE_SYNCOBJ;
+   setenv("RADV_DARWIN_MOCK", "1", 1);
+   unsetenv("GARNET_NO_UMQ");
+   unsetenv("GARNET_UMQ");
+
+   uint32_t maj = 0, min = 0;
+   acd_device_handle dev = NULL;
+   CHECK(acd_device_initialize(&maj, &min, &dev) == 0 && dev != NULL);
+
+   struct rdna4n_cs_ib gang_ibs[2] = {
+      {.va_start = 0x1000000ull, .ib_bytes = 64u, .ip_type = RDNA4N_HW_IP_GFX},
+      {.va_start = 0x1001000ull, .ib_bytes = 64u, .ip_type = RDNA4N_HW_IP_COMPUTE},
+   };
+   struct acd_cs_plan gplan = {
+      .ctx_id = 1u,
+      .ibs = gang_ibs,
+      .n_ibs = 2u,
+      .ring_mask = (1u << ACD_RING_GFX) | (1u << ACD_RING_COMPUTE),
+   };
+   struct rdna4n_cs_timeline_out out = {0};
+   uint64_t comp_seq = 0ull;
+
+   /* 1. Existing acd_submit_pm4_timeline still rejects mixed COMPUTE+GFX. */
+   CHECK(acd_submit_pm4_timeline(dev, &gplan, NULL, 0u, NULL, 0u, 0ull, &out) == -EINVAL);
+
+   /* 2. Fail-closed parameter validation. */
+   CHECK(acd_submit_pm4_gang_timeline(NULL, &gplan, NULL, 0u, NULL, 0u, 0ull, &out, &comp_seq) == -EINVAL);
+   CHECK(acd_submit_pm4_gang_timeline(dev, &gplan, NULL, 0u, NULL, 0u, 0ull, NULL, &comp_seq) == -EINVAL);
+   CHECK(acd_submit_pm4_gang_timeline(dev, &gplan, NULL, 0u, NULL, 0u, 0ull, &out, NULL) == -EINVAL);
+
+   struct acd_cs_plan single_gfx = {.ctx_id = 1u, .ibs = &gang_ibs[0], .n_ibs = 1u};
+   struct acd_cs_plan single_comp = {.ctx_id = 1u, .ibs = &gang_ibs[1], .n_ibs = 1u};
+   CHECK(acd_submit_pm4_gang_timeline(dev, &single_gfx, NULL, 0u, NULL, 0u, 0ull, &out, &comp_seq) == -EINVAL);
+   CHECK(acd_submit_pm4_gang_timeline(dev, &single_comp, NULL, 0u, NULL, 0u, 0ull, &out, &comp_seq) == -EINVAL);
+
+   struct acd_cs_plan bad_mask = gplan;
+   bad_mask.ring_mask = 1u << ACD_RING_GFX;
+   CHECK(acd_submit_pm4_gang_timeline(dev, &bad_mask, NULL, 0u, NULL, 0u, 0ull, &out, &comp_seq) == -EINVAL);
+   bad_mask.ring_mask = (1u << ACD_RING_GFX) | (1u << ACD_RING_COMPUTE) | (1u << ACD_RING_SDMA);
+   CHECK(acd_submit_pm4_gang_timeline(dev, &bad_mask, NULL, 0u, NULL, 0u, 0ull, &out, &comp_seq) == -EINVAL);
+
+   struct rdna4n_cs_ib bad_ip[3] = {
+      gang_ibs[0],
+      gang_ibs[1],
+      {.va_start = 0x1002000ull, .ib_bytes = 64u, .ip_type = AMDGPU_HW_IP_DMA},
+   };
+   struct acd_cs_plan bad_ip_plan = {.ctx_id = 1u, .ibs = bad_ip, .n_ibs = 3u};
+   CHECK(acd_submit_pm4_gang_timeline(dev, &bad_ip_plan, NULL, 0u, NULL, 0u, 0ull, &out, &comp_seq) == -EINVAL);
+
+   struct rdna4n_timeline_dep dep = {.handle = 5u, .flags = 0u, .value = 1ull};
+   CHECK(acd_submit_pm4_gang_timeline(dev, &gplan, &dep, 1u, NULL, 0u, 0ull, &out, &comp_seq) == -ENOTSUP);
+   CHECK(acd_submit_pm4_gang_timeline(dev, &gplan, NULL, 0u, &dep, 1u, 0ull, &out, &comp_seq) == -ENOTSUP);
+
+   /* 3. Eligible 0-dep COMPUTE+GFX gang submit hits UMQ on both rings and returns dual seqnos. */
+   CHECK(acd_submit_pm4_gang_timeline(dev, &gplan, NULL, 0u, NULL, 0u, 0ull, &out, &comp_seq) == 0);
+   CHECK((out.seqno & ACD_SEQ_RING_UMQ) != 0ull && (out.seqno & RDNA4N_SEQ_RING_COMPUTE) == 0ull);
+   CHECK((comp_seq & ACD_SEQ_RING_UMQ) != 0ull && (comp_seq & RDNA4N_SEQ_RING_COMPUTE) != 0ull);
+   CHECK(g_fake.submit_calls == 0u && g_fake.submit_tl_calls == 0u);
+
+   bool busy = false;
+   CHECK(acd_wait_seqno(dev, out.seqno, 0ull, &busy) == 0 && busy);
+   CHECK(acd_wait_seqno(dev, comp_seq, 0ull, &busy) == 0 && busy);
+   fake_complete_umq(RDNA4N_UMQ_TYPE_GFX, out.seqno & ~ACD_SEQ_RING_UMQ);
+   fake_complete_umq(RDNA4N_UMQ_TYPE_COMPUTE, comp_seq & ~(ACD_SEQ_RING_UMQ | RDNA4N_SEQ_RING_COMPUTE));
+   CHECK(acd_wait_seqno(dev, out.seqno, 0ull, &busy) == 0 && !busy);
+   CHECK(acd_wait_seqno(dev, comp_seq, 0ull, &busy) == 0 && !busy);
+
+   /* 4. Kernel fallback (has_fence=true) drains active UMQ work and submits ACE follower before GFX leader. */
+   struct acd_cs_plan fplan = gplan;
+   fplan.has_fence = true;
+   fplan.fence_handle = 1u;
+   fplan.fence_offset = 0u;
+   g_fake.submit_ips_count = 0u;
+   CHECK(acd_submit_pm4_gang_timeline(dev, &fplan, NULL, 0u, NULL, 0u, 0ull, &out, &comp_seq) == 0);
+   CHECK(g_fake.submit_calls == 2u && g_fake.submit_ips_count == 2u);
+   CHECK(g_fake.submit_ips[0] == RDNA4N_HW_IP_COMPUTE && g_fake.submit_ips[1] == RDNA4N_HW_IP_GFX);
+   CHECK((out.seqno & ACD_SEQ_RING_UMQ) == 0ull && out.seqno == 1ull);
+   CHECK((comp_seq & ACD_SEQ_RING_UMQ) == 0ull && comp_seq == (1ull | RDNA4N_SEQ_RING_COMPUTE));
+
+   /* 5. Subsequent 0-dep gang submit drains prior kernel seqnos on both rings before re-entering UMQ. */
+   uint32_t waits_before = g_fake.wait_calls;
+   CHECK(acd_submit_pm4_gang_timeline(dev, &gplan, NULL, 0u, NULL, 0u, 0ull, &out, &comp_seq) == 0);
+   CHECK(g_fake.wait_calls >= waits_before + 2u);
+   CHECK((out.seqno & ACD_SEQ_RING_UMQ) != 0ull && (comp_seq & ACD_SEQ_RING_UMQ) != 0ull);
+   fake_complete_umq(RDNA4N_UMQ_TYPE_GFX, out.seqno & ~ACD_SEQ_RING_UMQ);
+   fake_complete_umq(RDNA4N_UMQ_TYPE_COMPUTE, comp_seq & ~(ACD_SEQ_RING_UMQ | RDNA4N_SEQ_RING_COMPUTE));
+
+   struct util_sync_provider *sync = acd_device_get_sync_provider(dev);
+   sync->finalize(sync);
+   acd_device_deinitialize(dev);
+
+   /* 6. Partial failure paths without UMQ: comp failure blocks GFX; gfx failure returns launched comp_seq. */
+   memset(&g_fake, 0, sizeof(g_fake));
+   g_fake.abi_major = RDNA4N_ABI_VERSION;
+   g_fake.abi_minor = 0u;
+   g_fake.info_flags = RDNA4N_INFO_S1B_POSITIVE | RDNA4N_INFO_NATIVE_BOOT | RDNA4N_CAP_ASYNC_COMPUTE;
+   dev = NULL;
+   CHECK(acd_device_initialize(&maj, &min, &dev) == 0 && dev != NULL);
+
+   g_fake.fail_submit_comp = true;
+   g_fake.submit_ips_count = 0u;
+   CHECK(acd_submit_pm4_gang_timeline(dev, &gplan, NULL, 0u, NULL, 0u, 0ull, &out, &comp_seq) != 0);
+   CHECK(g_fake.submit_calls == 1u && g_fake.submit_ips[0] == RDNA4N_HW_IP_COMPUTE);
+   CHECK(out.seqno == 0ull && comp_seq == 0ull);
+
+   g_fake.fail_submit_comp = false;
+   g_fake.fail_submit_gfx = true;
+   g_fake.submit_calls = 0u;
+   g_fake.submit_ips_count = 0u;
+   CHECK(acd_submit_pm4_gang_timeline(dev, &gplan, NULL, 0u, NULL, 0u, 0ull, &out, &comp_seq) != 0);
+   CHECK(g_fake.submit_calls == 2u &&
+         g_fake.submit_ips[0] == RDNA4N_HW_IP_COMPUTE && g_fake.submit_ips[1] == RDNA4N_HW_IP_GFX);
+   CHECK(out.seqno == 0ull && comp_seq == (1ull | RDNA4N_SEQ_RING_COMPUTE));
+
+   sync = acd_device_get_sync_provider(dev);
+   sync->finalize(sync);
+   acd_device_deinitialize(dev);
+
+   /* 7. Mixed fallback: compute UMQ creation fails -> ACE on KCQ, GFX on UMQ. */
+   memset(&g_fake, 0, sizeof(g_fake));
+   g_fake.abi_major = RDNA4N_ABI_VERSION;
+   g_fake.abi_minor = 2u;
+   g_fake.fail_umq_comp = true;
+   g_fake.info_flags = RDNA4N_INFO_S1B_POSITIVE | RDNA4N_INFO_NATIVE_BOOT |
+                       RDNA4N_CAP_ASYNC_COMPUTE | RDNA4N_CAP_MES_UMQ | RDNA4N_CAP_TIMELINE_SYNCOBJ;
+   dev = NULL;
+   CHECK(acd_device_initialize(&maj, &min, &dev) == 0 && dev != NULL);
+   CHECK(acd_submit_pm4_gang_timeline(dev, &gplan, NULL, 0u, NULL, 0u, 0ull, &out, &comp_seq) == 0);
+   CHECK((out.seqno & ACD_SEQ_RING_UMQ) != 0ull && (comp_seq & ACD_SEQ_RING_UMQ) == 0ull);
+   CHECK(comp_seq == (1ull | RDNA4N_SEQ_RING_COMPUTE) && g_fake.submit_calls == 1u);
+   /* Verify the mixed-fallback GFX UMQ packet emits a full GL2 ACQUIRE_MEM sync preamble. */
+   CHECK(g_fake.umq[0].ring_mem != NULL);
+   if (g_fake.umq[0].ring_mem) {
+      const uint32_t *dw = (const uint32_t *)g_fake.umq[0].ring_mem;
+      bool saw_full_gl2 = false;
+      for (uint32_t i = 0u; i + 7u < 32u; i++) {
+         if (dw[i] == ACD_PM4_ACQUIRE_MEM && dw[i + 7u] == ACD_PM4_GFX12_GCR_CNTL)
+            saw_full_gl2 = true;
+      }
+      CHECK(saw_full_gl2);
+   }
+   fake_complete_umq(RDNA4N_UMQ_TYPE_GFX, out.seqno & ~ACD_SEQ_RING_UMQ);
+   sync = acd_device_get_sync_provider(dev);
+   sync->finalize(sync);
+   acd_device_deinitialize(dev);
+}
+
 int
 main(void)
 {
@@ -791,6 +962,7 @@ main(void)
    test_validate_gfx3d_and_surface();
    test_validate_submit_and_normalize_seqno();
    test_end_to_end_umq_and_timeline_routing();
+   test_end_to_end_gang_submit_timeline();
    printf("acd_pm4_export_test: %d checks, %d failures\n", g_checks, g_fails);
    return g_fails != 0;
 }

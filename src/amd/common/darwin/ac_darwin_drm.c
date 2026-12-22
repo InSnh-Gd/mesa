@@ -1977,6 +1977,198 @@ acd_submit_pm4_timeline(acd_device_handle dev, const struct acd_cs_plan *plan,
    return r;
 }
 
+static void
+record_pm4_compute_seq(struct acd_core *core, uint64_t seq)
+{
+   if (seq == 0ull || seq == RDNA4N_SEQ_LAST || (seq & ACD_SEQ_RING_UMQ) != 0ull ||
+       (seq & RDNA4N_SEQ_RING_COMPUTE) == 0ull)
+      return;
+   uint64_t cur = __atomic_load_n(&core->last_compute_seq, __ATOMIC_RELAXED);
+   while ((seq & ~RDNA4N_SEQ_RING_COMPUTE) > (cur & ~RDNA4N_SEQ_RING_COMPUTE) &&
+          !__atomic_compare_exchange_n(&core->last_compute_seq, &cur, seq, false,
+                                       __ATOMIC_RELEASE, __ATOMIC_RELAXED))
+      ;
+}
+
+static int
+drain_pm4_kern_queue(struct acd_core *core, uint32_t qtype, bool *had_drain)
+{
+   *had_drain = false;
+   if (core->last_pm4_kern_seq[qtype] == 0ull)
+      return 0;
+   const uint64_t dl = acd_kext_now_ns(core->kext) + ACD_CS_DEP_TIMEOUT_NS;
+   bool busy = false;
+   int dr = acd_kext_wait_deadline(core->kext, core->last_pm4_kern_seq[qtype], dl, &busy);
+   if (dr || busy)
+      return dr ? dr : -ETIME;
+   core->last_pm4_kern_seq[qtype] = 0ull;
+   *had_drain = true;
+   return 0;
+}
+
+static int
+drain_pm4_umq_queue(struct acd_core *core, uint32_t qtype)
+{
+   const uint64_t active_umq_seq = acd_umq_last_seq(&core->umq, qtype);
+   if (active_umq_seq == 0ull)
+      return 0;
+   const uint64_t dl = acd_kext_now_ns(core->kext) + ACD_CS_DEP_TIMEOUT_NS;
+   bool busy = false;
+   int dr = acd_umq_wait_deadline(&core->umq, active_umq_seq, dl, &busy);
+   if (dr || busy)
+      return dr ? dr : -ETIME;
+   return 0;
+}
+
+int
+acd_submit_pm4_gang_timeline(acd_device_handle dev, const struct acd_cs_plan *plan,
+                             const struct rdna4n_timeline_dep *waits, uint32_t num_waits,
+                             const struct rdna4n_timeline_dep *signals, uint32_t num_signals,
+                             uint64_t timeout_ns, struct rdna4n_cs_timeline_out *out,
+                             uint64_t *out_comp_seqno)
+{
+   (void)timeout_ns;
+   if (!dev || !dev->core || !plan || !out || !out_comp_seqno)
+      return -EINVAL;
+   memset(out, 0, sizeof(*out));
+   *out_comp_seqno = 0ull;
+   struct acd_core *core = dev->core;
+   if (!core->kext)
+      return -ENODEV;
+   if (!plan->ibs || plan->n_ibs == 0u || plan->n_ibs > RDNA4N_MAX_IBS)
+      return -EINVAL;
+   if (num_waits > RDNA4N_TIMELINE_MAX_DEPS || num_signals > RDNA4N_TIMELINE_MAX_DEPS ||
+       (num_waits > 0u && !waits) || (num_signals > 0u && !signals))
+      return -EINVAL;
+
+   uint32_t n_gfx = 0u, n_comp = 0u;
+   for (uint32_t i = 0u; i < plan->n_ibs; i++) {
+      if (plan->ibs[i].ip_type == AMDGPU_HW_IP_GFX)
+         n_gfx++;
+      else if (plan->ibs[i].ip_type == AMDGPU_HW_IP_COMPUTE)
+         n_comp++;
+      else
+         return -EINVAL;
+   }
+   if (n_gfx == 0u || n_comp == 0u)
+      return -EINVAL;
+
+   const uint32_t expected_mask = (1u << ACD_RING_GFX) | (1u << ACD_RING_COMPUTE);
+   if (plan->ring_mask != 0u && plan->ring_mask != expected_mask)
+      return -EINVAL;
+   if (num_waits > 0u || num_signals > 0u)
+      return -ENOTSUP;
+
+   struct rdna4n_cs_ib *comp_ibs = malloc((size_t)n_comp * sizeof(*comp_ibs));
+   struct rdna4n_cs_ib *gfx_ibs = malloc((size_t)n_gfx * sizeof(*gfx_ibs));
+   if (!comp_ibs || !gfx_ibs) {
+      free(comp_ibs);
+      free(gfx_ibs);
+      return -ENOMEM;
+   }
+   uint32_t ci = 0u, gi = 0u;
+   for (uint32_t i = 0u; i < plan->n_ibs; i++) {
+      if (plan->ibs[i].ip_type == AMDGPU_HW_IP_COMPUTE)
+         comp_ibs[ci++] = plan->ibs[i];
+      else
+         gfx_ibs[gi++] = plan->ibs[i];
+   }
+
+   pthread_mutex_lock(&core->pm4_lock);
+
+   uint64_t comp_seq = 0ull;
+   uint64_t gfx_seq = 0ull;
+   int r = 0;
+
+   const bool umq_eligible = !plan->has_fence && core->umq.enabled;
+   bool use_umq_comp = false;
+   bool use_umq_gfx = false;
+   bool had_kern_drain_gfx = false;
+
+   if (umq_eligible) {
+      bool had_kern_drain_comp = false;
+      r = drain_pm4_kern_queue(core, RDNA4N_UMQ_TYPE_COMPUTE, &had_kern_drain_comp);
+      if (r == 0)
+         r = drain_pm4_kern_queue(core, RDNA4N_UMQ_TYPE_GFX, &had_kern_drain_gfx);
+      if (r != 0)
+         goto out_unlock;
+      (void)had_kern_drain_comp;
+      use_umq_comp = (acd_umq_ensure_queue(&core->umq, RDNA4N_UMQ_TYPE_COMPUTE) == 0);
+      use_umq_gfx = (acd_umq_ensure_queue(&core->umq, RDNA4N_UMQ_TYPE_GFX) == 0);
+   }
+
+   /* If a ring is falling back to KCQ/kernel, drain any in-flight UMQ work on that ring first. */
+   if (!use_umq_comp) {
+      r = drain_pm4_umq_queue(core, RDNA4N_UMQ_TYPE_COMPUTE);
+      if (r != 0)
+         goto out_unlock;
+   }
+   if (!use_umq_gfx) {
+      r = drain_pm4_umq_queue(core, RDNA4N_UMQ_TYPE_GFX);
+      if (r != 0)
+         goto out_unlock;
+   }
+
+   if (use_umq_comp || use_umq_gfx) {
+      if (use_umq_comp) {
+         r = acd_umq_submit_ex(&core->umq, RDNA4N_UMQ_TYPE_COMPUTE, comp_ibs, n_comp,
+                               false, 0ull, ACD_UMQ_SUBMIT_F_FULL_GL2_SYNC, &comp_seq);
+      } else {
+         struct acd_cs_plan cplan = {.ctx_id = plan->ctx_id, .ibs = comp_ibs, .n_ibs = n_comp};
+         r = acd_kext_submit(core->kext, &cplan, &comp_seq);
+         if (r == 0 && comp_seq != 0ull)
+            core->last_pm4_kern_seq[RDNA4N_UMQ_TYPE_COMPUTE] = comp_seq;
+      }
+      if (r == 0) {
+         if (use_umq_gfx) {
+            r = acd_umq_submit_ex(&core->umq, RDNA4N_UMQ_TYPE_GFX, gfx_ibs, n_gfx,
+                                  false, 0ull,
+                                  (had_kern_drain_gfx || !use_umq_comp)
+                                     ? ACD_UMQ_SUBMIT_F_FULL_GL2_SYNC : 0u,
+                                  &gfx_seq);
+         } else {
+            struct acd_cs_plan gplan = {
+               .ctx_id = plan->ctx_id,
+               .ibs = gfx_ibs,
+               .n_ibs = n_gfx,
+               .has_fence = plan->has_fence,
+               .fence_handle = plan->fence_handle,
+               .fence_offset = plan->fence_offset,
+            };
+            r = acd_kext_submit(core->kext, &gplan, &gfx_seq);
+            if (r == 0 && gfx_seq != 0ull)
+               core->last_pm4_kern_seq[RDNA4N_UMQ_TYPE_GFX] = gfx_seq;
+         }
+      }
+   } else {
+      r = acd_kext_submit_ex(core->kext, plan, &gfx_seq, &comp_seq);
+      if (comp_seq != 0ull)
+         core->last_pm4_kern_seq[RDNA4N_UMQ_TYPE_COMPUTE] = comp_seq;
+      if (r == 0 && gfx_seq != 0ull)
+         core->last_pm4_kern_seq[RDNA4N_UMQ_TYPE_GFX] = gfx_seq;
+   }
+
+   /* Always report any launched ACE follower seqno even if the GFX leader subsequently fails,
+    * so the caller can drain/retire it safely before freeing shared task-ring or IB memory. */
+   if (comp_seq != 0ull) {
+      *out_comp_seqno = comp_seq;
+      record_pm4_compute_seq(core, comp_seq);
+      if ((comp_seq & ACD_SEQ_RING_UMQ) == 0ull)
+         acd_umq_mark_gl2_dirty(&core->umq);
+   }
+   if (r == 0) {
+      out->seqno = gfx_seq;
+      out->flags = 0u;
+      acd_umq_mark_gl2_dirty(&core->umq);
+   }
+
+out_unlock:
+   pthread_mutex_unlock(&core->pm4_lock);
+   free(comp_ibs);
+   free(gfx_ibs);
+   return r;
+}
+
 int
 acd_submit_pm4_plan(acd_device_handle dev, const struct acd_cs_plan *plan, uint64_t *out_seqno)
 {

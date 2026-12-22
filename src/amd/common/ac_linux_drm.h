@@ -453,6 +453,11 @@ int ac_drm_darwin_submit_pm4_timeline(ac_drm_device *dev, const struct acd_cs_pl
                                       const struct rdna4n_timeline_dep *waits, uint32_t num_waits,
                                       const struct rdna4n_timeline_dep *signals, uint32_t num_signals,
                                       uint64_t timeout_ns, struct rdna4n_cs_timeline_out *out);
+int ac_drm_darwin_submit_pm4_gang_timeline(ac_drm_device *dev, const struct acd_cs_plan *plan,
+                                           const struct rdna4n_timeline_dep *waits, uint32_t num_waits,
+                                           const struct rdna4n_timeline_dep *signals, uint32_t num_signals,
+                                           uint64_t timeout_ns, struct rdna4n_cs_timeline_out *out,
+                                           uint64_t *out_comp_seqno);
 int ac_drm_darwin_wait_seqno(ac_drm_device *dev, uint64_t seqno, uint64_t timeout_ns, bool *busy);
 #endif
 MESAPROC int ac_drm_bo_free(ac_drm_device *dev, ac_drm_bo bo) TAIL;
