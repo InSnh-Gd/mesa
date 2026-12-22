@@ -317,6 +317,12 @@ struct radv_cond_render_state {
    uint8_t suspend_count;     /* Suspend/resume can be nested (meta ops inside barriers). */
 };
 
+/* An overflow span holds two dispatches with their state, about 110 dwords in practice. It may not move to a new IB
+ * chunk, so its reservation also covers the largest radeon_check_space made while it records, the one for descriptors.
+ */
+#define RADV_OVERFLOW_SPAN_MAX_DW     512
+#define RADV_OVERFLOW_SPAN_RESERVE_DW (RADV_OVERFLOW_SPAN_MAX_DW + MAX_SETS * MESA_VULKAN_SHADER_STAGES * 4 + 256)
+
 struct radv_cmd_state {
    uint64_t dirty;
    uint64_t dirty_dynamic;
@@ -345,6 +351,10 @@ struct radv_cmd_state {
    struct radv_vertex_buffer_state vertex_buffer;
    struct radv_index_buffer_state index_buffer;
    struct radv_cond_render_state cond_render;
+
+   /* Nonzero: the next dispatch runs only if this dword is nonzero (radv_darwin_cmd_end_dispatch_overflow_v1). */
+   uint64_t dispatch_in_range_va;
+   uint64_t dispatch_args_va; /* VRAM copy of that dispatch's group counts */
    struct radv_rendering_state render;
    struct radv_meta_saved_state meta;
 
@@ -514,6 +524,14 @@ struct radv_cmd_buffer {
    struct radv_cmd_state state;
    enum radv_queue_family qf;
    bool is_mec;
+
+   /* Open span of radv_darwin_cmd_begin_dispatch_overflow_v1. */
+   struct {
+      uint32_t *predication; /* its COND_EXEC dword count, NULL when no span is open */
+      uint32_t *buf;
+      uint64_t in_range_va;
+      uint64_t args_va;
+   } overflow_span;
 
    uint8_t push_constants[MAX_PUSH_CONSTANTS_SIZE];
    VkShaderStageFlags push_constant_stages;

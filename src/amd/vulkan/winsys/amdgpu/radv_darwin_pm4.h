@@ -337,6 +337,9 @@ int radv_darwin_export_compute_pm4_v1(VkDevice device, VkPipeline pipeline,
                                       radv_darwin_compute_pm4_v1 *out);
 int radv_darwin_submit_compute_pm4_v1(VkDevice device, VkQueue queue,
                                       const radv_darwin_pm4_submit_v1 *req);
+int radv_darwin_cmd_begin_dispatch_overflow_v1(VkCommandBuffer commandBuffer, uint64_t indirect_va,
+                                               uint32_t in_host_memory);
+int radv_darwin_cmd_end_dispatch_overflow_v1(VkCommandBuffer commandBuffer);
 int radv_darwin_wait_seqno_v1(VkDevice device, uint32_t queue_class,
                               uint64_t seqno, uint64_t timeout_ns);
 int radv_darwin_export_gfx3d_pm4_v1(VkDevice device, VkPipeline pipeline,
