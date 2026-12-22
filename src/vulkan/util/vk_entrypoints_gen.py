@@ -24,6 +24,8 @@ COPYRIGHT=u"""
 
 import argparse
 import os
+import subprocess
+import sys
 
 from mako.template import Template
 
@@ -151,13 +153,21 @@ extern const struct vk_device_entrypoint_table ${tmpl_prefix}_device_entrypoints
 TEMPLATE_C = Template(COPYRIGHT + """
 /* This file generated from ${filename}, don't edit directly. */
 
+% if defined_symbols is None:
 /* This file is the only place we rely on undefined symbols to fall back to
  * NULL. Other files use regular symbol declarations.
  * See also comments on VK_ENTRY_WEAK.
  */
 #define VK_ENTRY_USE_WEAK 1
+% else:
+/* Sparse entrypoint table: only symbols defined in the compiled objects are
+ * referenced; unimplemented slots are zero-initialized to NULL without weak
+ * undefined imports.
+ */
+% endif
 #include "${header}"
 
+% if defined_symbols is None:
 /* Weak aliases for all potential implementations. These will resolve to
  * NULL if they're not defined, which lets the resolve_entrypoint() function
  * either pick the correct entry point.
@@ -166,9 +176,10 @@ TEMPLATE_C = Template(COPYRIGHT + """
  * all argument sizes for 32-bit because computing the actual size would be
  * difficult.
  */
+% endif
 
 <%def name="entrypoint_table(type, entrypoints, prefixes)">
-% if gen_weak:
+% if gen_weak and defined_symbols is None:
   % for e in entrypoints:
     % if e.guard is not None:
 #ifdef ${e.guard}
@@ -203,17 +214,34 @@ TEMPLATE_C = Template(COPYRIGHT + """
 
 % for p in prefixes:
 const struct vk_${type}_entrypoint_table ${p}_${type}_entrypoints = {
-  % for e in entrypoints:
-    % if e.guard is not None:
+  % if defined_symbols is not None:
+    <% present = [e for e in entrypoints if f'{p}_{e.name}' in defined_symbols] %>
+    % if not present:
+    0
+    % else:
+      % for e in present:
+        % if e.guard is not None:
 #ifdef ${e.guard}
-    % endif
+        % endif
     .${e.name} = ${p}_${e.name},
-    % if e.guard is not None:
+        % if e.guard is not None:
+#endif // ${e.guard}
+        % endif
+      % endfor
+    % endif
+  % else:
+    % for e in entrypoints:
+      % if e.guard is not None:
+#ifdef ${e.guard}
+      % endif
+    .${e.name} = ${p}_${e.name},
+      % if e.guard is not None:
 #elif defined(_MSC_VER)
     .${e.name} = (PFN_vkVoidFunction)vk_entrypoint_stub,
 #endif // ${e.guard}
-    % endif
-  % endfor
+      % endif
+    % endfor
+  % endif
 };
 % endfor
 
@@ -242,10 +270,49 @@ ${entrypoint_table('device', device_entrypoints, device_prefixes)}
 """)
 
 
+def load_defined_symbols(nm_exe, archives, symbol_prefix):
+    defined = set()
+    for archive in archives:
+        proc = subprocess.run(
+            [nm_exe, '-g', '-P', archive],
+            check=True,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+        )
+        for line in proc.stdout.splitlines():
+            line = line.strip()
+            if not line or line.endswith(':'):
+                continue
+            parts = line.split()
+            if len(parts) < 2:
+                continue
+            sym, sym_type = parts[0], parts[1]
+            # Include globally defined text/ifunc symbols only (exclude U/t/data).
+            if sym_type not in ('T', 'W', 'V', 'I'):
+                continue
+            if symbol_prefix:
+                if not sym.startswith(symbol_prefix):
+                    continue
+                sym = sym[len(symbol_prefix):]
+            defined.add(sym)
+    if not defined:
+        raise RuntimeError(
+            f'No globally defined text symbols found in {archives} via {nm_exe}'
+        )
+    return defined
+
+
 def main():
     parser = argparse.ArgumentParser()
-    parser.add_argument('--out-c', required=True, help='Output C file.')
-    parser.add_argument('--out-h', required=True, help='Output H file.')
+    parser.add_argument('--out-c', help='Output C file.')
+    parser.add_argument('--out-h', help='Output H file.')
+    parser.add_argument('--header', help='Header basename to #include from --out-c.')
+    parser.add_argument('--nm', default='nm', help='nm executable for --defined-from.')
+    parser.add_argument('--defined-from', action='append', default=[],
+                        help='Archive/object file to scan for defined entrypoint symbols.')
+    parser.add_argument('--symbol-prefix', default='',
+                        help='Platform symbol prefix to strip (e.g. _ on Mach-O).')
     parser.add_argument('--beta', action='store_true',
                         help='Enable beta extensions.')
     parser.add_argument('--xml',
@@ -295,12 +362,32 @@ def main():
         else:
             instance_entrypoints.append(e)
 
-    assert os.path.dirname(args.out_c) == os.path.dirname(args.out_h)
+    if not args.out_h and not args.out_c:
+        parser.error('At least one of --out-h or --out-c is required.')
+    if args.out_h and args.out_c:
+        assert os.path.dirname(args.out_c) == os.path.dirname(args.out_h)
+
+    defined_symbols = None
+    if args.defined_from:
+        if not args.out_c:
+            parser.error('--defined-from requires --out-c.')
+        if args.tmpl_variants:
+            parser.error('--defined-from does not support --tmpl-variants.')
+        defined_symbols = load_defined_symbols(args.nm, args.defined_from, args.symbol_prefix)
+
+    header_name = (
+        args.header
+        if args.header
+        else os.path.basename(args.out_h)
+        if args.out_h
+        else os.path.basename(args.out_c).removesuffix('.c') + '.h'
+    )
 
     environment = {
         'gen_proto': args.gen_proto,
         'gen_weak': args.gen_weak,
-        'header': os.path.basename(args.out_h),
+        'header': header_name,
+        'defined_symbols': defined_symbols,
         'instance_entrypoints': instance_entrypoints,
         'instance_prefixes': instance_prefixes,
         'physical_device_entrypoints': physical_device_entrypoints,
@@ -318,18 +405,19 @@ def main():
     # For outputting entrypoints.h we generate a anv_EntryPoint() prototype
     # per entry point.
     try:
-        with open(args.out_h, 'w', encoding='utf-8') as f:
-            guard = os.path.basename(args.out_h).replace('.', '_').upper()
-            f.write(TEMPLATE_H.render(guard=guard, **environment))
-        with open(args.out_c, 'w', encoding='utf-8') as f:
-            f.write(TEMPLATE_C.render(**environment))
+        if args.out_h:
+            with open(args.out_h, 'w', encoding='utf-8') as f:
+                guard = os.path.basename(args.out_h).replace('.', '_').upper()
+                f.write(TEMPLATE_H.render(guard=guard, **environment))
+        if args.out_c:
+            with open(args.out_c, 'w', encoding='utf-8') as f:
+                f.write(TEMPLATE_C.render(**environment))
 
     except Exception:
         # In the event there's an error, this imports some helpers from mako
         # to print a useful stack trace and prints it, then exits with
         # status 1, if python is run with debug; otherwise it just raises
         # the exception
-        import sys
         from mako import exceptions
         print(exceptions.text_error_template().render(), file=sys.stderr)
         sys.exit(1)

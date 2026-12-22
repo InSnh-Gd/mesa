@@ -21,12 +21,7 @@ idep_radv_tracepoints = declare_dependency(
   sources: radv_tracepoints,
 )
 
-radv_entrypoints_gen_command = [
-  prog_python, '@INPUT0@', '--xml', '@INPUT1@', '--proto', '--weak',
-  '--out-h', '@OUTPUT0@', '--out-c', '@OUTPUT1@', vulkan_gen_beta_arg,
-]
-
-radv_entrypoints_gen_command += [
+radv_entrypoints_prefix_args = [
   # RADV entrypooints
   '--prefix', 'radv',
 
@@ -41,13 +36,31 @@ radv_entrypoints_gen_command += [
   '--device-prefix', 'annotate',
 ]
 
-radv_entrypoints = custom_target(
-  'radv_entrypoints',
-  input : [vk_entrypoints_gen, vk_api_xml],
-  output : ['radv_entrypoints.h', 'radv_entrypoints.c'],
-  command : radv_entrypoints_gen_command,
-  depend_files : vk_entrypoints_gen_depend_files,
-)
+if with_vk_sparse_entrypoints
+  radv_entrypoints = custom_target(
+    'radv_entrypoints',
+    input : [vk_entrypoints_gen, vk_api_xml],
+    output : ['radv_entrypoints.h'],
+    command : [
+      prog_python, '@INPUT0@', '--xml', '@INPUT1@', '--proto',
+      '--out-h', '@OUTPUT0@', vulkan_gen_beta_arg,
+      radv_entrypoints_prefix_args,
+    ],
+    depend_files : vk_entrypoints_gen_depend_files,
+  )
+else
+  radv_entrypoints = custom_target(
+    'radv_entrypoints',
+    input : [vk_entrypoints_gen, vk_api_xml],
+    output : ['radv_entrypoints.h', 'radv_entrypoints.c'],
+    command : [
+      prog_python, '@INPUT0@', '--xml', '@INPUT1@', '--proto', '--weak',
+      '--out-h', '@OUTPUT0@', '--out-c', '@OUTPUT1@', vulkan_gen_beta_arg,
+      radv_entrypoints_prefix_args,
+    ],
+    depend_files : vk_entrypoints_gen_depend_files,
+  )
+endif
 
 radv_drirc = custom_target(
   'radv_drirc',
@@ -305,38 +318,105 @@ if with_platform_windows
   radv_deps += cc.find_library('winpthread', static: true, required: false)
 endif
 
-libvulkan_radeon = shared_library(
-  'vulkan_radeon',
-  [libradv_files, radv_entrypoints, radv_drirc, sha1_h, bvh_spv, radv_annotate_layer],
-  vs_module_defs : vulkan_api_def,
-  include_directories : [
-    inc_include, inc_src, inc_amd, inc_amd_common, inc_amd_common_llvm,
-    inc_util, inc_virtio_gpu
-  ],
-  link_with : [
-    libamd_common, libamd_common_llvm, libamd_common_rdp, libamdgpu_addrlib,
-  ],
-  dependencies : [
-    dep_llvm, dep_libdrm_amdgpu, dep_thread, dep_elf, dep_dl, dep_m,
-    dep_valgrind, radv_deps, idep_aco,
-    idep_mesautil, idep_nir, idep_vulkan_util, idep_vulkan_wsi,
-    idep_vulkan_runtime, idep_amd_generated_headers, idep_xmlconfig,
-    idep_radv_tracepoints,
-  ],
-  c_args : [no_override_init_args, radv_flags, c_msvc_compat_args],
-  cpp_args : [radv_flags, cpp_msvc_compat_args],
-  link_args : [
-    ld_args_build_id, ld_args_bsymbolic, ld_args_gc_sections, ld_args_nodelete, vulkan_icd_link_args,
-    # macOS: the weak entrypoint layers (annotate/wsi/ctx_roll) are undefined by
-    # design; same flag as KosmicKrisp. Apple ld64 has no -nodelete flag, so
-    # Darwin self-pins via RTLD_NODELETE in radv_instance.c.
-    with_amdgpu_darwin ? ['-Wl,-undefined,dynamic_lookup', '-framework', 'IOKit', '-framework', 'CoreFoundation'] : [],
-  ],
-  link_depends : vulkan_icd_link_depends,
-  gnu_symbol_visibility : 'hidden',
-  name_prefix : host_machine.system() == 'windows' ? '' : [],
-  install : true,
-)
+radv_link_args = [
+  ld_args_build_id, ld_args_bsymbolic, ld_args_gc_sections, ld_args_nodelete, vulkan_icd_link_args,
+]
+if with_amdgpu_darwin
+  # Apple ld64 has no -nodelete flag, so Darwin self-pins via RTLD_NODELETE in
+  # radv_instance.c. With sparse entrypoints enabled, unimplemented dispatch
+  # slots emit NULL instead of weak flat imports, so -Wl,-undefined,dynamic_lookup
+  # is no longer needed (letting ld64 emit LC_DYLD_CHAINED_FIXUPS).
+  if not with_vk_sparse_entrypoints
+    radv_link_args += '-Wl,-undefined,dynamic_lookup'
+  endif
+  radv_link_args += ['-framework', 'IOKit', '-framework', 'CoreFoundation']
+endif
+
+radv_include_dirs = [
+  inc_include, inc_src, inc_amd, inc_amd_common, inc_amd_common_llvm,
+  inc_util, inc_virtio_gpu
+]
+radv_link_libs = [
+  libamd_common, libamd_common_llvm, libamd_common_rdp, libamdgpu_addrlib,
+]
+radv_core_deps = [
+  dep_llvm, dep_libdrm_amdgpu, dep_thread, dep_elf, dep_dl, dep_m,
+  dep_valgrind, radv_deps, idep_aco,
+  idep_mesautil, idep_nir, idep_vulkan_util_headers, idep_vulkan_wsi_headers,
+  idep_vulkan_runtime_headers, idep_amd_generated_headers, idep_xmlconfig,
+  idep_radv_tracepoints,
+]
+radv_all_deps = [
+  dep_llvm, dep_libdrm_amdgpu, dep_thread, dep_elf, dep_dl, dep_m,
+  dep_valgrind, radv_deps, idep_aco,
+  idep_mesautil, idep_nir, idep_vulkan_util, idep_vulkan_wsi,
+  idep_vulkan_runtime, idep_amd_generated_headers, idep_xmlconfig,
+  idep_radv_tracepoints,
+]
+
+if with_vk_sparse_entrypoints
+  libradv_core = static_library(
+    'radv_core',
+    [libradv_files, radv_entrypoints, radv_drirc, sha1_h, bvh_spv, radv_annotate_layer],
+    include_directories : radv_include_dirs,
+    dependencies : radv_core_deps,
+    c_args : [no_override_init_args, radv_flags, c_msvc_compat_args],
+    cpp_args : [radv_flags, cpp_msvc_compat_args],
+    gnu_symbol_visibility : 'hidden',
+    build_by_default : false,
+  )
+  radv_entrypoints_c = custom_target(
+    'radv_entrypoints.c',
+    input : [vk_entrypoints_gen, vk_api_xml, libradv_core],
+    output : ['radv_entrypoints.c'],
+    command : [
+      prog_python, '@INPUT0@', '--xml', '@INPUT1@',
+      '--out-c', '@OUTPUT0@', '--header', 'radv_entrypoints.h',
+      '--nm', prog_nm, '--symbol-prefix', vk_entrypoints_symbol_prefix,
+      '--defined-from', '@INPUT2@',
+      vulkan_gen_beta_arg,
+      radv_entrypoints_prefix_args,
+    ],
+    depend_files : vk_entrypoints_gen_depend_files,
+  )
+  libvulkan_radeon = shared_library(
+    'vulkan_radeon',
+    [radv_entrypoints, radv_entrypoints_c],
+    vs_module_defs : vulkan_api_def,
+    include_directories : radv_include_dirs,
+    link_whole : [libradv_core],
+    link_with : radv_link_libs,
+    dependencies : [
+      dep_llvm, dep_libdrm_amdgpu, dep_thread, dep_elf, dep_dl, dep_m,
+      dep_valgrind, radv_deps, idep_aco,
+      idep_mesautil, idep_nir, idep_vulkan_util, idep_vulkan_wsi,
+      idep_vulkan_runtime, idep_amd_generated_headers, idep_xmlconfig,
+    ],
+    c_args : [no_override_init_args, radv_flags, c_msvc_compat_args],
+    cpp_args : [radv_flags, cpp_msvc_compat_args],
+    link_args : radv_link_args,
+    link_depends : vulkan_icd_link_depends,
+    gnu_symbol_visibility : 'hidden',
+    name_prefix : host_machine.system() == 'windows' ? '' : [],
+    install : true,
+  )
+else
+  libvulkan_radeon = shared_library(
+    'vulkan_radeon',
+    [libradv_files, radv_entrypoints, radv_drirc, sha1_h, bvh_spv, radv_annotate_layer],
+    vs_module_defs : vulkan_api_def,
+    include_directories : radv_include_dirs,
+    link_with : radv_link_libs,
+    dependencies : radv_all_deps,
+    c_args : [no_override_init_args, radv_flags, c_msvc_compat_args],
+    cpp_args : [radv_flags, cpp_msvc_compat_args],
+    link_args : radv_link_args,
+    link_depends : vulkan_icd_link_depends,
+    gnu_symbol_visibility : 'hidden',
+    name_prefix : host_machine.system() == 'windows' ? '' : [],
+    install : true,
+  )
+endif
 
 if with_symbols_check
   test(
