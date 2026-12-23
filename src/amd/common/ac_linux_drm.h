@@ -459,6 +459,7 @@ int ac_drm_darwin_submit_pm4_gang_timeline(ac_drm_device *dev, const struct acd_
                                            uint64_t timeout_ns, struct rdna4n_cs_timeline_out *out,
                                            uint64_t *out_comp_seqno);
 int ac_drm_darwin_wait_seqno(ac_drm_device *dev, uint64_t seqno, uint64_t timeout_ns, bool *busy);
+uint64_t ac_drm_darwin_peek_retired_seqno(ac_drm_device *dev, uint32_t hw_ip_type);
 #endif
 MESAPROC int ac_drm_bo_free(ac_drm_device *dev, ac_drm_bo bo) TAIL;
 MESAPROC int ac_drm_bo_cpu_map(ac_drm_device *dev, ac_drm_bo bo, void **cpu) TAIL;

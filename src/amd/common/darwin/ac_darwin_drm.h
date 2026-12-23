@@ -101,6 +101,9 @@ int acd_submit_pm4_gang_timeline(acd_device_handle dev, const struct acd_cs_plan
                                  uint64_t *out_comp_seqno);
 int acd_submit_pm4_plan(acd_device_handle dev, const struct acd_cs_plan *plan, uint64_t *out_seqno);
 int acd_wait_seqno(acd_device_handle dev, uint64_t seqno, uint64_t timeout_ns, bool *busy);
+/* Lock-free retired seqno peek per IP (tagged with ACD_SEQ_RING_UMQ / RDNA4N_SEQ_RING_COMPUTE).
+ * Multi-slot AMDGPU_HW_IP_DMA strictly returns 0ull (out-of-order retirement invariant). */
+uint64_t acd_peek_retired_seqno(acd_device_handle dev, uint32_t hw_ip_type);
 
 /* Userspace sync provider (ac_darwin_sync.c). */
 struct acd_sync_backend {

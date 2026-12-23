@@ -86,6 +86,8 @@ struct pm4_fake {
    uint32_t tl_destroyed;
    bool fail_tl_create;
    uint64_t last_wait_seq;
+   bool map_seqno_page;
+   struct rdna4n_session_seqno_page seqno_page;
 };
 
 static struct pm4_fake g_fake;
@@ -329,6 +331,11 @@ fake_map(void *ctx, uint32_t handle, bool wc, void **addr, size_t *size)
    if (handle == RDNA4N_MEM_UMQ_DOORBELL_PAGE) {
       *addr = f->doorbell;
       *size = sizeof(f->doorbell);
+      return ACD_KR_SUCCESS;
+   }
+   if (handle == RDNA4N_MEM_SEQNO_RO_PAGE && f->map_seqno_page) {
+      *addr = &f->seqno_page;
+      *size = sizeof(f->seqno_page);
       return ACD_KR_SUCCESS;
    }
    if (handle > 0 && handle < 64u && f->bos[handle].used) {
@@ -1065,6 +1072,91 @@ test_end_to_end_gang_submit_timeline(void)
    acd_device_deinitialize(dev);
 }
 
+static void
+test_peek_retired_seqno(void)
+{
+   /* 1. NULL device / invalid args always return 0ull. */
+   CHECK(acd_peek_retired_seqno(NULL, AMDGPU_HW_IP_GFX) == 0ull);
+   CHECK(acd_peek_retired_seqno(NULL, AMDGPU_HW_IP_COMPUTE) == 0ull);
+   CHECK(acd_peek_retired_seqno(NULL, AMDGPU_HW_IP_DMA) == 0ull);
+
+   /* 2. Active UMQ on GFX & COMPUTE returns tagged non-zero seqnos; DMA stays 0ull. */
+   memset(&g_fake, 0, sizeof(g_fake));
+   g_fake.abi_major = RDNA4N_ABI_VERSION;
+   g_fake.abi_minor = 2u;
+   g_fake.info_flags = RDNA4N_INFO_S1B_POSITIVE | RDNA4N_INFO_NATIVE_BOOT |
+                       RDNA4N_CAP_ASYNC_COMPUTE | RDNA4N_CAP_MES_UMQ | RDNA4N_CAP_SEQNO_RO_PAGE;
+   g_fake.map_seqno_page = true;
+   g_fake.seqno_page.magic = RDNA4N_SEQNO_PAGE_MAGIC;
+   g_fake.seqno_page.version = RDNA4N_SEQNO_PAGE_VERSION;
+   g_fake.seqno_page.sdma_retired = 99ull;
+
+   uint32_t maj = 0, min = 0;
+   acd_device_handle dev = NULL;
+   CHECK(acd_device_initialize(&maj, &min, &dev) == 0 && dev != NULL);
+
+   CHECK(acd_peek_retired_seqno(dev, AMDGPU_HW_IP_GFX) == 0ull);
+   CHECK(acd_peek_retired_seqno(dev, AMDGPU_HW_IP_COMPUTE) == 0ull);
+   CHECK(acd_peek_retired_seqno(dev, AMDGPU_HW_IP_DMA) == 0ull);
+   CHECK(acd_peek_retired_seqno(dev, 0xFFFFu) == 0ull);
+
+   /* Lazily initialize both GFX and COMPUTE UMQ rings via one gang submit. */
+   struct rdna4n_cs_ib gang_ibs[2] = {
+      {.va_start = 0x1000000ull, .ib_bytes = 64u, .ip_type = RDNA4N_HW_IP_GFX},
+      {.va_start = 0x1001000ull, .ib_bytes = 64u, .ip_type = RDNA4N_HW_IP_COMPUTE},
+   };
+   struct acd_cs_plan gplan = {
+      .ctx_id = 1u,
+      .ibs = gang_ibs,
+      .n_ibs = 2u,
+      .ring_mask = (1u << ACD_RING_GFX) | (1u << ACD_RING_COMPUTE),
+   };
+   struct rdna4n_cs_timeline_out out = {0};
+   uint64_t comp_seq = 0ull;
+   CHECK(acd_submit_pm4_gang_timeline(dev, &gplan, NULL, 0u, NULL, 0u, 0ull, &out, &comp_seq) == 0);
+   CHECK(acd_peek_retired_seqno(dev, AMDGPU_HW_IP_GFX) == 0ull);
+   CHECK(acd_peek_retired_seqno(dev, AMDGPU_HW_IP_COMPUTE) == 0ull);
+
+   fake_complete_umq(RDNA4N_UMQ_TYPE_GFX, 11ull);
+   fake_complete_umq(RDNA4N_UMQ_TYPE_COMPUTE, 22ull);
+   CHECK(acd_peek_retired_seqno(dev, AMDGPU_HW_IP_GFX) == (ACD_SEQ_RING_UMQ | 11ull));
+   CHECK(acd_peek_retired_seqno(dev, AMDGPU_HW_IP_COMPUTE) ==
+         (ACD_SEQ_RING_UMQ | RDNA4N_SEQ_RING_COMPUTE | 22ull));
+   CHECK(acd_peek_retired_seqno(dev, AMDGPU_HW_IP_DMA) == 0ull);
+
+   struct util_sync_provider *sync = acd_device_get_sync_provider(dev);
+   sync->finalize(sync);
+   acd_device_deinitialize(dev);
+
+   /* 3. Non-UMQ (KCQ) reads kernel RO seqno page: GFX raw, COMPUTE tagged, DMA 0ull. */
+   memset(&g_fake, 0, sizeof(g_fake));
+   g_fake.abi_major = RDNA4N_ABI_VERSION;
+   g_fake.abi_minor = 0u;
+   g_fake.info_flags = RDNA4N_INFO_S1B_POSITIVE | RDNA4N_INFO_NATIVE_BOOT |
+                       RDNA4N_CAP_ASYNC_COMPUTE | RDNA4N_CAP_SEQNO_RO_PAGE;
+   g_fake.map_seqno_page = true;
+   g_fake.seqno_page.magic = RDNA4N_SEQNO_PAGE_MAGIC;
+   g_fake.seqno_page.version = RDNA4N_SEQNO_PAGE_VERSION;
+   dev = NULL;
+   CHECK(acd_device_initialize(&maj, &min, &dev) == 0 && dev != NULL);
+
+   CHECK(acd_peek_retired_seqno(dev, AMDGPU_HW_IP_GFX) == 0ull);
+   CHECK(acd_peek_retired_seqno(dev, AMDGPU_HW_IP_COMPUTE) == 0ull);
+
+   __atomic_store_n(&g_fake.seqno_page.gfx_retired, 42ull, __ATOMIC_RELEASE);
+   __atomic_store_n(&g_fake.seqno_page.compute_retired, 77ull, __ATOMIC_RELEASE);
+   __atomic_store_n(&g_fake.seqno_page.sdma_retired, 88ull, __ATOMIC_RELEASE);
+
+   CHECK(acd_peek_retired_seqno(dev, AMDGPU_HW_IP_GFX) == 42ull);
+   CHECK(acd_peek_retired_seqno(dev, AMDGPU_HW_IP_COMPUTE) == (RDNA4N_SEQ_RING_COMPUTE | 77ull));
+   CHECK(acd_peek_retired_seqno(dev, AMDGPU_HW_IP_DMA) == 0ull);
+   CHECK(acd_peek_retired_seqno(dev, 0xFFFFu) == 0ull);
+
+   sync = acd_device_get_sync_provider(dev);
+   sync->finalize(sync);
+   acd_device_deinitialize(dev);
+}
+
 int
 main(void)
 {
@@ -1073,6 +1165,7 @@ main(void)
    test_validate_submit_and_normalize_seqno();
    test_end_to_end_umq_and_timeline_routing();
    test_end_to_end_gang_submit_timeline();
+   test_peek_retired_seqno();
    printf("acd_pm4_export_test: %d checks, %d failures\n", g_checks, g_fails);
    return g_fails != 0;
 }

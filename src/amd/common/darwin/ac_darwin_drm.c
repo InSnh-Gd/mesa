@@ -2270,3 +2270,35 @@ acd_wait_seqno(acd_device_handle dev, uint64_t seqno, uint64_t timeout_ns, bool 
    }
    return r;
 }
+
+uint64_t
+acd_peek_retired_seqno(acd_device_handle dev, uint32_t hw_ip_type)
+{
+   if (!dev || !dev->core)
+      return 0ull;
+   struct acd_core *core = dev->core;
+   if (!core->kext)
+      return 0ull;
+
+   switch (hw_ip_type) {
+   case AMDGPU_HW_IP_GFX:
+      if (acd_umq_is_active(&core->umq, RDNA4N_UMQ_TYPE_GFX)) {
+         uint64_t raw = acd_backend_peek_retired(core, ACD_RING_UMQ_GFX);
+         return raw ? (ACD_SEQ_RING_UMQ | raw) : 0ull;
+      }
+      return acd_backend_peek_retired(core, ACD_RING_GFX);
+
+   case AMDGPU_HW_IP_COMPUTE:
+      if (acd_umq_is_active(&core->umq, RDNA4N_UMQ_TYPE_COMPUTE)) {
+         uint64_t raw = acd_backend_peek_retired(core, ACD_RING_UMQ_COMPUTE);
+         return raw ? (ACD_SEQ_RING_UMQ | RDNA4N_SEQ_RING_COMPUTE | raw) : 0ull;
+      } else {
+         uint64_t raw = acd_backend_peek_retired(core, ACD_RING_COMPUTE);
+         return raw ? (RDNA4N_SEQ_RING_COMPUTE | raw) : 0ull;
+      }
+
+   case AMDGPU_HW_IP_DMA:
+   default:
+      return 0ull;
+   }
+}

@@ -128,6 +128,13 @@ int ac_drm_darwin_wait_seqno(ac_drm_device *dev, uint64_t seqno, uint64_t timeou
       return -ENODEV;
    return acd_wait_seqno(dev->ddev, seqno, timeout_ns, busy);
 }
+
+uint64_t ac_drm_darwin_peek_retired_seqno(ac_drm_device *dev, uint32_t hw_ip_type)
+{
+   if (!dev || !dev->is_darwin)
+      return 0ull;
+   return acd_peek_retired_seqno(dev->ddev, hw_ip_type);
+}
 #endif
 
 int ac_drm_device_initialize(int fd, bool is_virtio,
