@@ -75,6 +75,16 @@ struct pm4_fake {
    uint32_t last_tl_waits;
    uint32_t last_tl_signals;
    uint32_t last_tl_ip;
+   uint32_t tl_ips[8];
+   uint32_t tl_waits[8];
+   uint32_t tl_signals[8];
+   struct rdna4n_timeline_dep tl_sig0[8];
+   struct rdna4n_timeline_dep tl_wait0[8];
+   uint32_t tl_hist_count;
+   uint32_t next_tl_handle;
+   uint32_t tl_created;
+   uint32_t tl_destroyed;
+   bool fail_tl_create;
    uint64_t last_wait_seq;
 };
 
@@ -238,12 +248,26 @@ fake_call(void *ctx, uint32_t sel, const uint64_t *sin, uint32_t nsin,
       *nsout = 1;
       return ACD_KR_SUCCESS;
    }
+   case ACD_SEL_TIMELINE_CREATE: {
+      if (f->fail_tl_create)
+         return ACD_KR_NO_RESOURCES;
+      struct rdna4n_timeline_create_out out = {0};
+      out.handle = ++f->next_tl_handle + 100u;
+      f->tl_created++;
+      memcpy(stout, &out, sizeof(out));
+      *stoutsz = sizeof(out);
+      return ACD_KR_SUCCESS;
+   }
+   case ACD_SEL_TIMELINE_DESTROY:
+      f->tl_destroyed++;
+      return ACD_KR_SUCCESS;
    case ACD_SEL_SUBMIT_TIMELINE: {
       if (!(f->info_flags & RDNA4N_CAP_TIMELINE_SYNCOBJ))
          return ACD_KR_UNSUPPORTED;
       const struct rdna4n_cs_timeline_in *hdr = (const struct rdna4n_cs_timeline_in *)stin;
-      const size_t ib_off = sizeof(*hdr) +
-                            (size_t)(hdr->num_waits + hdr->num_signals) * sizeof(struct rdna4n_timeline_dep);
+      const size_t waits_off = sizeof(*hdr);
+      const size_t sigs_off = waits_off + (size_t)hdr->num_waits * sizeof(struct rdna4n_timeline_dep);
+      const size_t ib_off = sigs_off + (size_t)hdr->num_signals * sizeof(struct rdna4n_timeline_dep);
       if (stinsz != ib_off + (size_t)hdr->num_ibs * sizeof(struct rdna4n_cs_ib))
          return ACD_KR_BAD_ARGUMENT;
       const struct rdna4n_cs_ib *ib0 = (const struct rdna4n_cs_ib *)((const uint8_t *)stin + ib_off);
@@ -251,6 +275,24 @@ fake_call(void *ctx, uint32_t sel, const uint64_t *sin, uint32_t nsin,
       f->last_tl_waits = hdr->num_waits;
       f->last_tl_signals = hdr->num_signals;
       f->last_tl_ip = ib0->ip_type;
+      if (f->tl_hist_count < 8u) {
+         f->tl_ips[f->tl_hist_count] = ib0->ip_type;
+         f->tl_waits[f->tl_hist_count] = hdr->num_waits;
+         f->tl_signals[f->tl_hist_count] = hdr->num_signals;
+         if (hdr->num_waits > 0u)
+            memcpy(&f->tl_wait0[f->tl_hist_count], (const uint8_t *)stin + waits_off, sizeof(struct rdna4n_timeline_dep));
+         else
+            memset(&f->tl_wait0[f->tl_hist_count], 0, sizeof(struct rdna4n_timeline_dep));
+         if (hdr->num_signals > 0u)
+            memcpy(&f->tl_sig0[f->tl_hist_count], (const uint8_t *)stin + sigs_off, sizeof(struct rdna4n_timeline_dep));
+         else
+            memset(&f->tl_sig0[f->tl_hist_count], 0, sizeof(struct rdna4n_timeline_dep));
+         f->tl_hist_count++;
+      }
+      if (ib0->ip_type == RDNA4N_HW_IP_COMPUTE && f->fail_submit_comp)
+         return ACD_KR_BAD_ARGUMENT;
+      if (ib0->ip_type == RDNA4N_HW_IP_GFX && f->fail_submit_gfx)
+         return ACD_KR_BAD_ARGUMENT;
       struct rdna4n_cs_timeline_out out = {0};
       if (f->force_deferred) {
          out.seqno = 0ull;
@@ -857,9 +899,10 @@ test_end_to_end_gang_submit_timeline(void)
    struct acd_cs_plan bad_ip_plan = {.ctx_id = 1u, .ibs = bad_ip, .n_ibs = 3u};
    CHECK(acd_submit_pm4_gang_timeline(dev, &bad_ip_plan, NULL, 0u, NULL, 0u, 0ull, &out, &comp_seq) == -EINVAL);
 
-   struct rdna4n_timeline_dep dep = {.handle = 5u, .flags = 0u, .value = 1ull};
-   CHECK(acd_submit_pm4_gang_timeline(dev, &gplan, &dep, 1u, NULL, 0u, 0ull, &out, &comp_seq) == -ENOTSUP);
-   CHECK(acd_submit_pm4_gang_timeline(dev, &gplan, NULL, 0u, &dep, 1u, 0ull, &out, &comp_seq) == -ENOTSUP);
+   struct rdna4n_timeline_dep dep_w = {.handle = 5u, .flags = 0u, .value = 1ull};
+   struct rdna4n_timeline_dep dep_s = {.handle = 6u, .flags = 0u, .value = 2ull};
+   CHECK(acd_submit_pm4_gang_timeline(dev, &gplan, NULL, 1u, NULL, 0u, 0ull, &out, &comp_seq) == -EINVAL);
+   CHECK(acd_submit_pm4_gang_timeline(dev, &gplan, NULL, 0u, NULL, 1u, 0ull, &out, &comp_seq) == -EINVAL);
 
    /* 3. Eligible 0-dep COMPUTE+GFX gang submit hits UMQ on both rings and returns dual seqnos. */
    CHECK(acd_submit_pm4_gang_timeline(dev, &gplan, NULL, 0u, NULL, 0u, 0ull, &out, &comp_seq) == 0);
@@ -895,9 +938,71 @@ test_end_to_end_gang_submit_timeline(void)
    fake_complete_umq(RDNA4N_UMQ_TYPE_GFX, out.seqno & ~ACD_SEQ_RING_UMQ);
    fake_complete_umq(RDNA4N_UMQ_TYPE_COMPUTE, comp_seq & ~(ACD_SEQ_RING_UMQ | RDNA4N_SEQ_RING_COMPUTE));
 
+   /* 5b. Full GPU async gang timeline deps: waits on ACE COMPUTE, internal link syncobj chains
+    *     COMPUTE -> GFX, and external signals attach to GFX leader (zero CPU bubble). */
+   g_fake.fail_tl_create = true;
+   g_fake.submit_tl_calls = 0u;
+   g_fake.tl_hist_count = 0u;
+   CHECK(acd_submit_pm4_gang_timeline(dev, &gplan, &dep_w, 1u, &dep_s, 1u, 0ull, &out, &comp_seq) != 0);
+   CHECK(g_fake.submit_tl_calls == 0u && out.seqno == 0ull && comp_seq == 0ull);
+   g_fake.fail_tl_create = false;
+
+   g_fake.submit_tl_calls = 0u;
+   g_fake.tl_hist_count = 0u;
+   CHECK(acd_submit_pm4_gang_timeline(dev, &gplan, &dep_w, 1u, &dep_s, 1u, 0ull, &out, &comp_seq) == 0);
+   CHECK(g_fake.tl_created == 1u);
+   CHECK(g_fake.submit_tl_calls == 2u && g_fake.tl_hist_count == 2u);
+   CHECK(g_fake.tl_ips[0] == RDNA4N_HW_IP_COMPUTE && g_fake.tl_waits[0] == 1u && g_fake.tl_signals[0] == 1u);
+   CHECK(g_fake.tl_ips[1] == RDNA4N_HW_IP_GFX && g_fake.tl_waits[1] == 1u && g_fake.tl_signals[1] == 1u);
+   CHECK(g_fake.tl_wait0[0].handle == dep_w.handle && g_fake.tl_wait0[0].value == dep_w.value);
+   CHECK(g_fake.tl_sig0[0].handle == g_fake.tl_wait0[1].handle &&
+         g_fake.tl_sig0[0].value == g_fake.tl_wait0[1].value &&
+         g_fake.tl_sig0[0].handle == 101u && g_fake.tl_sig0[0].value == 1ull);
+   CHECK(g_fake.tl_sig0[1].handle == dep_s.handle && g_fake.tl_sig0[1].value == dep_s.value);
+   CHECK((out.seqno & ACD_SEQ_RING_UMQ) == 0ull && out.seqno == 2ull);
+   CHECK((comp_seq & ACD_SEQ_RING_UMQ) == 0ull && comp_seq == (2ull | RDNA4N_SEQ_RING_COMPUTE));
+   CHECK((out.flags & (RDNA4N_CS_TL_OUT_GPU_WAIT | RDNA4N_CS_TL_OUT_GPU_SIGNAL)) ==
+         (RDNA4N_CS_TL_OUT_GPU_WAIT | RDNA4N_CS_TL_OUT_GPU_SIGNAL));
+   /* DEFERRED compute MUST still chain GFX behind the internal link syncobj (never unchained 0-wait). */
+   g_fake.submit_tl_calls = 0u;
+   g_fake.tl_hist_count = 0u;
+   g_fake.force_deferred = true;
+   CHECK(acd_submit_pm4_gang_timeline(dev, &gplan, &dep_w, 1u, &dep_s, 1u, 0ull, &out, &comp_seq) == 0);
+   CHECK(g_fake.submit_tl_calls == 2u && g_fake.tl_hist_count == 2u);
+   CHECK(g_fake.tl_sig0[0].handle == 101u && g_fake.tl_sig0[0].value == 2ull);
+   CHECK(g_fake.tl_wait0[1].handle == 101u && g_fake.tl_wait0[1].value == 2ull);
+   CHECK((out.flags & RDNA4N_CS_TL_OUT_DEFERRED) != 0u && out.seqno == 0ull && comp_seq == 0ull);
+   g_fake.force_deferred = false;
+   /* Wait-only gang: external signals empty, internal link still chains COMPUTE -> GFX. */
+   g_fake.submit_tl_calls = 0u;
+   g_fake.tl_hist_count = 0u;
+   CHECK(acd_submit_pm4_gang_timeline(dev, &gplan, &dep_w, 1u, NULL, 0u, 0ull, &out, &comp_seq) == 0);
+   CHECK(g_fake.submit_tl_calls == 2u && g_fake.tl_waits[0] == 1u && g_fake.tl_signals[0] == 1u &&
+         g_fake.tl_waits[1] == 1u && g_fake.tl_signals[1] == 0u &&
+         g_fake.tl_sig0[0].handle == 101u && g_fake.tl_sig0[0].value == 3ull &&
+         g_fake.tl_wait0[1].handle == 101u && g_fake.tl_wait0[1].value == 3ull);
+   /* COMP timeline submit failure blocks GFX and never fires signals. */
+   g_fake.submit_tl_calls = 0u;
+   g_fake.tl_hist_count = 0u;
+   g_fake.fail_submit_comp = true;
+   CHECK(acd_submit_pm4_gang_timeline(dev, &gplan, &dep_w, 1u, &dep_s, 1u, 0ull, &out, &comp_seq) != 0);
+   CHECK(g_fake.submit_tl_calls == 1u && g_fake.tl_ips[0] == RDNA4N_HW_IP_COMPUTE);
+   CHECK(out.seqno == 0ull && out.flags == 0u && comp_seq == 0ull);
+   g_fake.fail_submit_comp = false;
+   /* GFX timeline submit failure still exposes launched comp_seq for safe drain. */
+   g_fake.submit_tl_calls = 0u;
+   g_fake.tl_hist_count = 0u;
+   g_fake.fail_submit_gfx = true;
+   CHECK(acd_submit_pm4_gang_timeline(dev, &gplan, &dep_w, 1u, &dep_s, 1u, 0ull, &out, &comp_seq) != 0);
+   CHECK(g_fake.submit_tl_calls == 2u &&
+         g_fake.tl_ips[0] == RDNA4N_HW_IP_COMPUTE && g_fake.tl_ips[1] == RDNA4N_HW_IP_GFX);
+   CHECK(out.seqno == 0ull && comp_seq == (4ull | RDNA4N_SEQ_RING_COMPUTE));
+   g_fake.fail_submit_gfx = false;
+
    struct util_sync_provider *sync = acd_device_get_sync_provider(dev);
    sync->finalize(sync);
    acd_device_deinitialize(dev);
+   CHECK(g_fake.tl_destroyed == 1u);
 
    /* 6. Partial failure paths without UMQ: comp failure blocks GFX; gfx failure returns launched comp_seq. */
    memset(&g_fake, 0, sizeof(g_fake));
@@ -906,6 +1011,11 @@ test_end_to_end_gang_submit_timeline(void)
    g_fake.info_flags = RDNA4N_INFO_S1B_POSITIVE | RDNA4N_INFO_NATIVE_BOOT | RDNA4N_CAP_ASYNC_COMPUTE;
    dev = NULL;
    CHECK(acd_device_initialize(&maj, &min, &dev) == 0 && dev != NULL);
+
+   /* Non-zero deps without RDNA4N_CAP_TIMELINE_SYNCOBJ fail closed with -ENOSYS. */
+   CHECK(acd_submit_pm4_gang_timeline(dev, &gplan, &dep_w, 1u, NULL, 0u, 0ull, &out, &comp_seq) == -ENOSYS);
+   CHECK(acd_submit_pm4_gang_timeline(dev, &gplan, NULL, 0u, &dep_s, 1u, 0ull, &out, &comp_seq) == -ENOSYS);
+   CHECK(g_fake.submit_calls == 0u && g_fake.submit_tl_calls == 0u);
 
    g_fake.fail_submit_comp = true;
    g_fake.submit_ips_count = 0u;

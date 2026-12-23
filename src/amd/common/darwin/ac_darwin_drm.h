@@ -91,7 +91,9 @@ int acd_submit_pm4_timeline(acd_device_handle dev, const struct acd_cs_plan *pla
                             uint64_t timeout_ns, struct rdna4n_cs_timeline_out *out);
 /* Paired COMPUTE+GFX gang PM4 submit (ACE follower launched first, then GFX leader).
  * Returns the GFX leader seqno in out->seqno and the COMPUTE follower seqno in *out_comp_seqno.
- * Non-zero waits/signals return -ENOTSUP until cross-engine gang timeline deps are wired. */
+ * When waits/signals are non-zero, requires ABI 2.0+ RDNA4N_CAP_TIMELINE_SYNCOBJ (-ENOSYS otherwise)
+ * and chains ACE COMPUTE -> GFX via an internal monotonic timeline syncobj (external waits attach
+ * to COMPUTE, external signals attach to GFX; zero CPU bubble). */
 int acd_submit_pm4_gang_timeline(acd_device_handle dev, const struct acd_cs_plan *plan,
                                  const struct rdna4n_timeline_dep *waits, uint32_t num_waits,
                                  const struct rdna4n_timeline_dep *signals, uint32_t num_signals,

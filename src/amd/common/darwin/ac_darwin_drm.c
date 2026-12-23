@@ -94,6 +94,8 @@ struct acd_core {
    struct acd_umq_mgr umq;
    pthread_mutex_t pm4_lock;
    uint64_t last_pm4_kern_seq[ACD_UMQ_NUM_QUEUES];
+   uint32_t gang_link_handle;
+   uint64_t gang_link_val;
    uint32_t active_ctxs;
    struct util_sync_provider *sync; /* master; every device holds a clone */
    pthread_mutex_t bo_lock;
@@ -515,6 +517,10 @@ acd_core_destroy(struct acd_core *c)
       for (uint32_t i = 0; i < c->max_bos; i++)
          free(c->bos[i]);
       free(c->bos);
+   }
+   if (c->gang_link_handle != 0u) {
+      (void)acd_kext_timeline_destroy(c->kext, c->gang_link_handle);
+      c->gang_link_handle = 0u;
    }
    acd_kext_destroy(c->kext); /* IOServiceClose */
    c->sync->finalize(c->sync); /* clones keep the syncobj state alive as long as they need it */
@@ -2027,7 +2033,6 @@ acd_submit_pm4_gang_timeline(acd_device_handle dev, const struct acd_cs_plan *pl
                              uint64_t timeout_ns, struct rdna4n_cs_timeline_out *out,
                              uint64_t *out_comp_seqno)
 {
-   (void)timeout_ns;
    if (!dev || !dev->core || !plan || !out || !out_comp_seqno)
       return -EINVAL;
    memset(out, 0, sizeof(*out));
@@ -2056,8 +2061,7 @@ acd_submit_pm4_gang_timeline(acd_device_handle dev, const struct acd_cs_plan *pl
    const uint32_t expected_mask = (1u << ACD_RING_GFX) | (1u << ACD_RING_COMPUTE);
    if (plan->ring_mask != 0u && plan->ring_mask != expected_mask)
       return -EINVAL;
-   if (num_waits > 0u || num_signals > 0u)
-      return -ENOTSUP;
+   const bool has_deps = (num_waits > 0u || num_signals > 0u);
 
    struct rdna4n_cs_ib *comp_ibs = malloc((size_t)n_comp * sizeof(*comp_ibs));
    struct rdna4n_cs_ib *gfx_ibs = malloc((size_t)n_gfx * sizeof(*gfx_ibs));
@@ -2078,9 +2082,17 @@ acd_submit_pm4_gang_timeline(acd_device_handle dev, const struct acd_cs_plan *pl
 
    uint64_t comp_seq = 0ull;
    uint64_t gfx_seq = 0ull;
+   uint32_t out_flags = 0u;
    int r = 0;
 
-   const bool umq_eligible = !plan->has_fence && core->umq.enabled;
+   const bool has_tl = (core->info_flags & RDNA4N_CAP_TIMELINE_SYNCOBJ) != 0u &&
+                       acd_kext_abi_at_least(core->kext, 2u, 0u);
+   if (has_deps && !has_tl) {
+      r = -ENOSYS;
+      goto out_unlock;
+   }
+
+   const bool umq_eligible = !plan->has_fence && !has_deps && core->umq.enabled;
    bool use_umq_comp = false;
    bool use_umq_gfx = false;
    bool had_kern_drain_gfx = false;
@@ -2140,6 +2152,43 @@ acd_submit_pm4_gang_timeline(acd_device_handle dev, const struct acd_cs_plan *pl
                core->last_pm4_kern_seq[RDNA4N_UMQ_TYPE_GFX] = gfx_seq;
          }
       }
+   } else if (has_deps) {
+      struct rdna4n_cs_timeline_out comp_out = {0};
+      struct rdna4n_cs_timeline_out gfx_out = {0};
+      if (core->gang_link_handle == 0u) {
+         r = acd_kext_timeline_create(core->kext, 0ull, 0u, &core->gang_link_handle);
+         if (r != 0 || core->gang_link_handle == 0u) {
+            core->gang_link_handle = 0u;
+            r = r ? r : -EIO;
+            goto out_unlock;
+         }
+      }
+      /* Chain ACE COMPUTE -> GFX through a monotonic internal timeline syncobj so GFX never races
+       * ahead of external waits or ACE completion even when COMPUTE returns DEFERRED. */
+      const uint64_t link_pt = ++core->gang_link_val;
+      const struct rdna4n_timeline_dep link_dep = {
+         .handle = core->gang_link_handle,
+         .flags = 0u,
+         .value = link_pt,
+      };
+      r = acd_kext_submit_timeline(core->kext, plan->ctx_id, comp_ibs, n_comp,
+                                   false, 0u, 0u,
+                                   waits, num_waits, &link_dep, 1u, timeout_ns, &comp_out);
+      if (r == 0) {
+         comp_seq = comp_out.seqno;
+         if ((comp_out.flags & RDNA4N_CS_TL_OUT_DEFERRED) == 0u && comp_seq != 0ull)
+            core->last_pm4_kern_seq[RDNA4N_UMQ_TYPE_COMPUTE] = comp_seq;
+         r = acd_kext_submit_timeline(core->kext, plan->ctx_id, gfx_ibs, n_gfx,
+                                      plan->has_fence, plan->fence_handle, plan->fence_offset,
+                                      &link_dep, 1u, signals, num_signals, timeout_ns, &gfx_out);
+         if (r == 0) {
+            gfx_seq = gfx_out.seqno;
+            if ((gfx_out.flags & RDNA4N_CS_TL_OUT_DEFERRED) == 0u && gfx_seq != 0ull)
+               core->last_pm4_kern_seq[RDNA4N_UMQ_TYPE_GFX] = gfx_seq;
+            out_flags = gfx_out.flags |
+                        (comp_out.flags & (RDNA4N_CS_TL_OUT_GPU_WAIT | RDNA4N_CS_TL_OUT_DEFERRED));
+         }
+      }
    } else {
       r = acd_kext_submit_ex(core->kext, plan, &gfx_seq, &comp_seq);
       if (comp_seq != 0ull)
@@ -2158,7 +2207,7 @@ acd_submit_pm4_gang_timeline(acd_device_handle dev, const struct acd_cs_plan *pl
    }
    if (r == 0) {
       out->seqno = gfx_seq;
-      out->flags = 0u;
+      out->flags = out_flags;
       acd_umq_mark_gl2_dirty(&core->umq);
    }
 
