@@ -727,6 +727,13 @@ option(
 )
 
 option(
+  'vulkan-sparse-entrypoints',
+  type : 'feature',
+  value : 'auto',
+  description : 'Generate sparse Vulkan entrypoint tables containing only defined symbols (eliminates weak undefined imports; auto-enabled on Darwin).'
+)
+
+option(
   'intel-rt',
   type : 'feature',
   deprecated: {'true': 'enabled', 'false': 'disabled'},

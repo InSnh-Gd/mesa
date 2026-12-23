@@ -16,6 +16,9 @@
 #include "ac_formats.h"
 #include "ac_shader_util.h"
 #include "radv_cp_dma.h"
+#ifdef __APPLE__
+#include "winsys/amdgpu/radv_darwin_pm4.h"
+#endif
 #include "radv_cs.h"
 #include "radv_descriptor_update_template.h"
 #include "radv_descriptors.h"
@@ -15991,7 +15994,15 @@ radv_emit_dispatch_packets(struct radv_cmd_buffer *cmd_buffer, const struct radv
 
    radv_describe_dispatch(cmd_buffer, info);
 
-   ASSERTED unsigned cdw_max = radeon_check_space(ws, cs->b, 30);
+   ASSERTED unsigned cdw_max = radeon_check_space(ws, cs->b, 35);
+
+   /* Skip the whole dispatch when the overflow span recorded just before it ran instead. */
+   uint32_t *overflow_predication = NULL;
+   if (cmd_buffer->state.dispatch_in_range_va) {
+      ac_emit_cp_cond_exec(cs->b, pdev->info.gfx_level, cmd_buffer->state.dispatch_in_range_va, 0, false);
+      overflow_predication = &cs->b->buf[cs->b->cdw - 1];
+      cmd_buffer->state.dispatch_in_range_va = 0;
+   }
 
    if (info->indirect_va) {
       const uint32_t grid_size_offset = radv_get_user_sgpr_loc(compute_shader, AC_UD_CS_GRID_SIZE);
@@ -16069,6 +16080,7 @@ radv_emit_dispatch_packets(struct radv_cmd_buffer *cmd_buffer, const struct radv
    }
 
    radv_cs_end_compute_predication(cs, ace_predication);
+   radv_cs_end_compute_predication(cs, overflow_predication);
 
    if (device->sqtt.bo)
       radv_emit_thread_trace_marker(device, cmd_buffer->cs, cmd_buffer->state.cond_render.enabled);
@@ -16311,8 +16323,139 @@ radv_CmdDispatchIndirect2KHR(VkCommandBuffer commandBuffer, const VkDispatchIndi
    VK_FROM_HANDLE(radv_cmd_buffer, cmd_buffer, commandBuffer);
    struct radv_dispatch_info info = {.indirect_va = pInfo->addressRange.address};
 
+   if (cmd_buffer->state.dispatch_args_va) {
+      info.indirect_va = cmd_buffer->state.dispatch_args_va;
+      cmd_buffer->state.dispatch_args_va = 0;
+   }
+
    radv_compute_dispatch(cmd_buffer, &info);
 }
+
+#ifdef __APPLE__
+static void
+radv_emit_check_atomic64(struct radv_cmd_stream *cs, bool pfp, uint32_t op, uint64_t va, uint64_t data)
+{
+   radeon_begin(cs);
+   radeon_emit(PKT3(PKT3_ATOMIC_MEM, 7, 0));
+   radeon_emit(S_1E1_ATOMIC(op) | S_1E1_COMMAND(V_1E1_WAIT_FOR_WRITE_CONFIRMATION) |
+               S_1E1_ENGINE_SEL(pfp ? V_1E1_PREFETCH_PARSER : V_1E1_MICRO_ENGINE));
+   radeon_emit(va);
+   radeon_emit(va >> 32);
+   radeon_emit(data);
+   radeon_emit(data >> 32);
+   radeon_emit(0);  /* compare data */
+   radeon_emit(0);
+   radeon_emit(10); /* loop interval */
+   radeon_end();
+}
+
+/* GFX12 delivers the Y and Z workgroup IDs in 16 bits, so an indirect dispatch with more than 65536 groups on either
+ * axis wraps them. Metal has no such limit and the counts are GPU data, so the CP tests them here.
+ *
+ * Commands recorded between begin and end run only when a count is out of range; the first dispatch recorded after
+ * end runs only when both are in range. An in-range dispatch pays for these packets and nothing else. As after
+ * vkCmdExecuteCommands, all command buffer state is undefined after end. Outside render passes and conditional
+ * rendering only.
+ */
+__attribute__((visibility("default"))) int
+radv_darwin_cmd_begin_dispatch_overflow_v1(VkCommandBuffer commandBuffer, uint64_t indirect_va, uint32_t in_host_memory)
+{
+   VK_FROM_HANDLE(radv_cmd_buffer, cmd_buffer, commandBuffer);
+   struct radv_device *device = radv_cmd_buffer_device(cmd_buffer);
+   const struct radv_physical_device *pdev = radv_device_physical(device);
+   const enum amd_gfx_level gfx_level = pdev->info.gfx_level;
+   struct radv_cmd_stream *cs = cmd_buffer->cs;
+   uint64_t va;
+
+   if (!indirect_va || (indirect_va & 3))
+      return -EINVAL;
+   if (gfx_level < GFX12 || cmd_buffer->state.cond_render.enabled || cmd_buffer->state.render.active ||
+       cmd_buffer->overflow_span.predication)
+      return -ENOTSUP;
+   if (!radv_cmd_buffer_vram_suballoc(cmd_buffer, 32, 32, &va))
+      return -ENOMEM;
+
+   /* COND_EXEC runs in the PFP, so on a queue that has one the whole check does, after everything before it. */
+   const bool pfp = !cmd_buffer->is_mec;
+   const unsigned write_engine = pfp ? V_371_PREFETCH_PARSER : V_371_MICRO_ENGINE;
+   const enum ac_cp_copy_data_flags copy = AC_CP_COPY_DATA_WR_CONFIRM | (pfp ? AC_CP_COPY_DATA_ENGINE_PFP : 0);
+   const uint64_t in_range_va = va, overflow_va = va + 8;
+   const uint32_t one = 1, zero = 0;
+   const bool xy_pair = !(indirect_va & 7);
+   uint64_t args_va = indirect_va;
+
+   /* The span must stay in one IB chunk: COND_EXEC skips a dword count. */
+   radeon_check_space(device->ws, cs->b, RADV_OVERFLOW_SPAN_RESERVE_DW);
+   radv_gfx12_emit_buffered_regs(device, cs);
+   radv_emit_cache_flush(cmd_buffer, false);
+   if (pfp)
+      ac_emit_cp_pfp_sync_me(cs->b, false);
+
+   radv_cs_write_data(device, cs, write_engine, in_range_va, 1, &one, false);
+
+   /* Every CP read of host memory is a PCIe round trip, and a plain indirect dispatch makes several. Read the counts
+    * once, into VRAM at the same 8-byte phase, and let the check and the dispatch use that copy.
+    */
+   if (in_host_memory) {
+      args_va = va + (xy_pair ? 16 : 20);
+      ac_emit_cp_copy_data(cs->b, COPY_DATA_SRC_MEM, COPY_DATA_DST_MEM, indirect_va + (xy_pair ? 0 : 4),
+                           args_va + (xy_pair ? 0 : 4), copy | AC_CP_COPY_DATA_COUNT_SEL, false);
+      ac_emit_cp_copy_data(cs->b, COPY_DATA_SRC_MEM, COPY_DATA_DST_MEM, indirect_va + (xy_pair ? 8 : 0),
+                           args_va + (xy_pair ? 8 : 0), copy, false);
+   }
+
+   /* overflow = min((z:y) & 0xffff0000ffff0000, 1) */
+   if (xy_pair) {
+      for (uint32_t i = 0; i < 2; i++)
+         ac_emit_cp_copy_data(cs->b, COPY_DATA_SRC_MEM, COPY_DATA_DST_MEM, args_va + 4 + i * 4, overflow_va + i * 4,
+                              copy, false);
+   } else {
+      ac_emit_cp_copy_data(cs->b, COPY_DATA_SRC_MEM, COPY_DATA_DST_MEM, args_va + 4, overflow_va,
+                           copy | AC_CP_COPY_DATA_COUNT_SEL, false);
+   }
+   radv_emit_check_atomic64(cs, pfp, V_1E1_GL2_OP_ATOMIC_AND_64, overflow_va, 0xffff0000ffff0000ull);
+   radv_emit_check_atomic64(cs, pfp, V_1E1_GL2_OP_ATOMIC_UMIN_64, overflow_va, 1);
+
+   ac_emit_cp_cond_exec(cs->b, gfx_level, overflow_va, 0, false);
+   cmd_buffer->overflow_span.predication = &cs->b->buf[cs->b->cdw - 1];
+   cmd_buffer->overflow_span.buf = cs->b->buf;
+   cmd_buffer->overflow_span.in_range_va = in_range_va;
+   cmd_buffer->overflow_span.args_va = args_va;
+   radv_cs_write_data(device, cs, write_engine, in_range_va, 1, &zero, false);
+   return 0;
+}
+
+__attribute__((visibility("default"))) int
+radv_darwin_cmd_end_dispatch_overflow_v1(VkCommandBuffer commandBuffer)
+{
+   VK_FROM_HANDLE(radv_cmd_buffer, cmd_buffer, commandBuffer);
+   struct radv_device *device = radv_cmd_buffer_device(cmd_buffer);
+   struct radv_cmd_stream *cs = cmd_buffer->cs;
+   uint32_t *predication = cmd_buffer->overflow_span.predication;
+   const uint64_t in_range_va = cmd_buffer->overflow_span.in_range_va;
+   const uint64_t args_va = cmd_buffer->overflow_span.args_va;
+
+   if (!predication)
+      return -EINVAL;
+
+   radv_gfx12_emit_buffered_regs(device, cs);
+   radv_emit_cache_flush(cmd_buffer, false);
+
+   const bool same_chunk = cs->b->buf == cmd_buffer->overflow_span.buf;
+   const uint32_t dw = same_chunk ? &cs->b->buf[cs->b->cdw] - predication - 1 : 0;
+   memset(&cmd_buffer->overflow_span, 0, sizeof(cmd_buffer->overflow_span));
+   if (!same_chunk || dw > RADV_OVERFLOW_SPAN_MAX_DW) {
+      vk_command_buffer_set_error(&cmd_buffer->vk, VK_ERROR_UNKNOWN);
+      return -E2BIG;
+   }
+
+   radv_cs_end_compute_predication(cs, predication);
+   radv_invalidate_state(cmd_buffer);
+   cmd_buffer->state.dispatch_in_range_va = in_range_va;
+   cmd_buffer->state.dispatch_args_va = args_va;
+   return 0;
+}
+#endif
 
 void
 radv_unaligned_dispatch(struct radv_cmd_buffer *cmd_buffer, uint32_t x, uint32_t y, uint32_t z)

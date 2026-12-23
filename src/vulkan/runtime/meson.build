@@ -70,17 +70,31 @@ if with_platform_android
   vulkan_lite_runtime_deps += [dep_android, idep_u_gralloc]
 endif
 
-vk_common_entrypoints = custom_target(
-  'vk_common_entrypoints',
-  input : [vk_entrypoints_gen, vk_api_xml],
-  output : ['vk_common_entrypoints.h', 'vk_common_entrypoints.c'],
-  command : [
-    prog_python, '@INPUT0@', '--xml', '@INPUT1@', '--proto', '--weak',
-    '--out-h', '@OUTPUT0@', '--out-c', '@OUTPUT1@', '--prefix', 'vk_common',
-    vulkan_gen_beta_arg,
-  ],
-  depend_files : vk_entrypoints_gen_depend_files,
-)
+if with_vk_sparse_entrypoints
+  vk_common_entrypoints = custom_target(
+    'vk_common_entrypoints',
+    input : [vk_entrypoints_gen, vk_api_xml],
+    output : ['vk_common_entrypoints.h'],
+    command : [
+      prog_python, '@INPUT0@', '--xml', '@INPUT1@', '--proto',
+      '--out-h', '@OUTPUT0@', '--prefix', 'vk_common',
+      vulkan_gen_beta_arg,
+    ],
+    depend_files : vk_entrypoints_gen_depend_files,
+  )
+else
+  vk_common_entrypoints = custom_target(
+    'vk_common_entrypoints',
+    input : [vk_entrypoints_gen, vk_api_xml],
+    output : ['vk_common_entrypoints.h', 'vk_common_entrypoints.c'],
+    command : [
+      prog_python, '@INPUT0@', '--xml', '@INPUT1@', '--proto', '--weak',
+      '--out-h', '@OUTPUT0@', '--out-c', '@OUTPUT1@', '--prefix', 'vk_common',
+      vulkan_gen_beta_arg,
+    ],
+    depend_files : vk_entrypoints_gen_depend_files,
+  )
+endif
 
 vk_cmd_queue = custom_target(
   'vk_cmd_queue',
@@ -94,18 +108,33 @@ vk_cmd_queue = custom_target(
   depend_files : vk_cmd_queue_gen_depend_files,
 )
 
-vk_cmd_enqueue_entrypoints = custom_target(
-  'vk_cmd_enqueue_entrypoints',
-  input : [vk_entrypoints_gen, vk_api_xml],
-  output : ['vk_cmd_enqueue_entrypoints.h', 'vk_cmd_enqueue_entrypoints.c'],
-  command : [
-    prog_python, '@INPUT0@', '--xml', '@INPUT1@', '--proto', '--weak',
-    '--out-h', '@OUTPUT0@', '--out-c', '@OUTPUT1@',
-    '--prefix', 'vk_cmd_enqueue', '--prefix', 'vk_cmd_enqueue_unless_primary',
-    vulkan_gen_beta_arg,
-  ],
-  depend_files : vk_entrypoints_gen_depend_files,
-)
+if with_vk_sparse_entrypoints
+  vk_cmd_enqueue_entrypoints = custom_target(
+    'vk_cmd_enqueue_entrypoints',
+    input : [vk_entrypoints_gen, vk_api_xml],
+    output : ['vk_cmd_enqueue_entrypoints.h'],
+    command : [
+      prog_python, '@INPUT0@', '--xml', '@INPUT1@', '--proto',
+      '--out-h', '@OUTPUT0@',
+      '--prefix', 'vk_cmd_enqueue', '--prefix', 'vk_cmd_enqueue_unless_primary',
+      vulkan_gen_beta_arg,
+    ],
+    depend_files : vk_entrypoints_gen_depend_files,
+  )
+else
+  vk_cmd_enqueue_entrypoints = custom_target(
+    'vk_cmd_enqueue_entrypoints',
+    input : [vk_entrypoints_gen, vk_api_xml],
+    output : ['vk_cmd_enqueue_entrypoints.h', 'vk_cmd_enqueue_entrypoints.c'],
+    command : [
+      prog_python, '@INPUT0@', '--xml', '@INPUT1@', '--proto', '--weak',
+      '--out-h', '@OUTPUT0@', '--out-c', '@OUTPUT1@',
+      '--prefix', 'vk_cmd_enqueue', '--prefix', 'vk_cmd_enqueue_unless_primary',
+      vulkan_gen_beta_arg,
+    ],
+    depend_files : vk_entrypoints_gen_depend_files,
+  )
+endif
 
 vk_dispatch_trampolines = custom_target(
   'vk_dispatch_trampolines',
@@ -239,16 +268,66 @@ idep_vulkan_lite_runtime_headers = declare_dependency(
 # This is likely a bug in the Meson VS backend, as MSVC with ninja works fine.
 # See this discussion here:
 # https://gitlab.freedesktop.org/mesa/mesa/-/merge_requests/10506
+vulkan_lite_runtime_libs = [libvulkan_lite_runtime, libvulkan_lite_instance]
+if with_vk_sparse_entrypoints
+  vk_cmd_enqueue_entrypoints_c = custom_target(
+    'vk_cmd_enqueue_entrypoints.c',
+    input : [vk_entrypoints_gen, vk_api_xml, libvulkan_lite_runtime],
+    output : ['vk_cmd_enqueue_entrypoints.c'],
+    command : [
+      prog_python, '@INPUT0@', '--xml', '@INPUT1@',
+      '--out-c', '@OUTPUT0@', '--header', 'vk_cmd_enqueue_entrypoints.h',
+      '--prefix', 'vk_cmd_enqueue', '--prefix', 'vk_cmd_enqueue_unless_primary',
+      '--nm', prog_nm, '--symbol-prefix', vk_entrypoints_symbol_prefix,
+      '--defined-from', '@INPUT2@',
+      vulkan_gen_beta_arg,
+    ],
+    depend_files : vk_entrypoints_gen_depend_files,
+  )
+  libvulkan_cmd_enqueue_entrypoints = static_library(
+    'vulkan_cmd_enqueue_entrypoints',
+    [vk_cmd_enqueue_entrypoints[0], vk_cmd_enqueue_entrypoints_c],
+    include_directories : [inc_include, inc_src],
+    dependencies : vulkan_lite_runtime_deps,
+    c_args : [c_msvc_compat_args, soong_compat_c_args],
+    gnu_symbol_visibility : 'hidden',
+    build_by_default : false,
+  )
+  vk_common_entrypoints_lite_c = custom_target(
+    'vk_common_entrypoints_lite.c',
+    input : [vk_entrypoints_gen, vk_api_xml, libvulkan_lite_runtime, libvulkan_lite_instance],
+    output : ['vk_common_entrypoints_lite.c'],
+    command : [
+      prog_python, '@INPUT0@', '--xml', '@INPUT1@',
+      '--out-c', '@OUTPUT0@', '--header', 'vk_common_entrypoints.h',
+      '--prefix', 'vk_common',
+      '--nm', prog_nm, '--symbol-prefix', vk_entrypoints_symbol_prefix,
+      '--defined-from', '@INPUT2@', '--defined-from', '@INPUT3@',
+      vulkan_gen_beta_arg,
+    ],
+    depend_files : vk_entrypoints_gen_depend_files,
+  )
+  libvulkan_lite_common_entrypoints = static_library(
+    'vulkan_lite_common_entrypoints',
+    [vk_common_entrypoints[0], vk_common_entrypoints_lite_c],
+    include_directories : [inc_include, inc_src],
+    dependencies : vulkan_lite_runtime_deps,
+    c_args : [c_msvc_compat_args, soong_compat_c_args],
+    gnu_symbol_visibility : 'hidden',
+    build_by_default : false,
+  )
+  vulkan_lite_runtime_libs += [libvulkan_lite_common_entrypoints, libvulkan_cmd_enqueue_entrypoints]
+endif
 if get_option('backend').startswith('vs')
   idep_vulkan_lite_runtime = declare_dependency(
-    link_with : [libvulkan_lite_runtime, libvulkan_lite_instance],
+    link_with : vulkan_lite_runtime_libs,
     dependencies : [idep_vulkan_lite_runtime_headers, vulkan_lite_runtime_deps]
   )
 else
   idep_vulkan_lite_runtime = declare_dependency(
     # Instruct users of this library to link with --whole-archive.  Otherwise,
     # our weak function overloads may not resolve properly.
-    link_whole : [libvulkan_lite_runtime, libvulkan_lite_instance],
+    link_whole : vulkan_lite_runtime_libs,
     dependencies : [idep_vulkan_lite_runtime_headers, vulkan_lite_runtime_deps]
   )
 endif
@@ -314,14 +393,41 @@ libvulkan_instance = static_library(
   build_by_default : false,
 )
 
+vulkan_runtime_libs = [libvulkan_lite_runtime, libvulkan_runtime, libvulkan_instance]
+if with_vk_sparse_entrypoints
+  vk_common_entrypoints_c = custom_target(
+    'vk_common_entrypoints.c',
+    input : [vk_entrypoints_gen, vk_api_xml, libvulkan_lite_runtime, libvulkan_runtime, libvulkan_instance],
+    output : ['vk_common_entrypoints.c'],
+    command : [
+      prog_python, '@INPUT0@', '--xml', '@INPUT1@',
+      '--out-c', '@OUTPUT0@', '--header', 'vk_common_entrypoints.h',
+      '--prefix', 'vk_common',
+      '--nm', prog_nm, '--symbol-prefix', vk_entrypoints_symbol_prefix,
+      '--defined-from', '@INPUT2@', '--defined-from', '@INPUT3@', '--defined-from', '@INPUT4@',
+      vulkan_gen_beta_arg,
+    ],
+    depend_files : vk_entrypoints_gen_depend_files,
+  )
+  libvulkan_common_entrypoints = static_library(
+    'vulkan_common_entrypoints',
+    [vk_common_entrypoints[0], vk_common_entrypoints_c],
+    include_directories : [inc_include, inc_src],
+    dependencies : vulkan_runtime_deps,
+    c_args : [c_msvc_compat_args, soong_compat_c_args],
+    gnu_symbol_visibility : 'hidden',
+    build_by_default : false,
+  )
+  vulkan_runtime_libs += [libvulkan_common_entrypoints, libvulkan_cmd_enqueue_entrypoints]
+endif
 if get_option('backend').startswith('vs')
   idep_vulkan_runtime_body = declare_dependency(
-    link_with : [libvulkan_lite_runtime, libvulkan_runtime, libvulkan_instance],
+    link_with : vulkan_runtime_libs,
     dependencies : vulkan_runtime_deps,
   )
 else
   idep_vulkan_runtime_body = declare_dependency(
-    link_whole : [libvulkan_lite_runtime, libvulkan_runtime, libvulkan_instance],
+    link_whole : vulkan_runtime_libs,
     dependencies : vulkan_runtime_deps,
   )
 endif

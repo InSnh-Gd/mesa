@@ -471,6 +471,13 @@ if host_machine.system() == 'darwin'
   #macOS seems to need beta extensions to build for now:
   with_vulkan_beta = true
 endif
+with_vk_sparse_entrypoints = get_option('vulkan-sparse-entrypoints').disable_auto_if(
+  host_machine.system() != 'darwin'
+).allowed()
+if with_vk_sparse_entrypoints
+  prog_nm = find_program('nm', 'llvm-nm', required : true)
+  vk_entrypoints_symbol_prefix = host_machine.system() == 'darwin' ? '_' : ''
+endif
 vulkan_gen_beta_arg = []
 if with_vulkan_beta
   pre_args += '-DVK_ENABLE_BETA_EXTENSIONS'

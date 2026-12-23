@@ -42,17 +42,31 @@ if with_platform_display
   files_vulkan_wsi += files('wsi_common_display.c')
 endif
 
-wsi_entrypoints = custom_target(
-  'wsi_entrypoints',
-  input : [vk_entrypoints_gen, vk_api_xml],
-  output : ['wsi_common_entrypoints.h', 'wsi_common_entrypoints.c'],
-  command : [
-    prog_python, '@INPUT0@', '--xml', '@INPUT1@', '--proto', '--weak',
-    '--out-h', '@OUTPUT0@', '--out-c', '@OUTPUT1@', '--prefix', 'wsi',
-    vulkan_gen_beta_arg,
-  ],
-  depend_files : vk_entrypoints_gen_depend_files,
-)
+if with_vk_sparse_entrypoints
+  wsi_entrypoints = custom_target(
+    'wsi_entrypoints',
+    input : [vk_entrypoints_gen, vk_api_xml],
+    output : ['wsi_common_entrypoints.h'],
+    command : [
+      prog_python, '@INPUT0@', '--xml', '@INPUT1@', '--proto',
+      '--out-h', '@OUTPUT0@', '--prefix', 'wsi',
+      vulkan_gen_beta_arg,
+    ],
+    depend_files : vk_entrypoints_gen_depend_files,
+  )
+else
+  wsi_entrypoints = custom_target(
+    'wsi_entrypoints',
+    input : [vk_entrypoints_gen, vk_api_xml],
+    output : ['wsi_common_entrypoints.h', 'wsi_common_entrypoints.c'],
+    command : [
+      prog_python, '@INPUT0@', '--xml', '@INPUT1@', '--proto', '--weak',
+      '--out-h', '@OUTPUT0@', '--out-c', '@OUTPUT1@', '--prefix', 'wsi',
+      vulkan_gen_beta_arg,
+    ],
+    depend_files : vk_entrypoints_gen_depend_files,
+  )
+endif
 
 libvulkan_wsi = static_library(
   'vulkan_wsi',
@@ -68,6 +82,35 @@ libvulkan_wsi = static_library(
   build_by_default : false,
 )
 
+vulkan_wsi_libs = [libvulkan_wsi]
+if with_vk_sparse_entrypoints
+  wsi_entrypoints_c = custom_target(
+    'wsi_common_entrypoints.c',
+    input : [vk_entrypoints_gen, vk_api_xml, libvulkan_wsi],
+    output : ['wsi_common_entrypoints.c'],
+    command : [
+      prog_python, '@INPUT0@', '--xml', '@INPUT1@',
+      '--out-c', '@OUTPUT0@', '--header', 'wsi_common_entrypoints.h',
+      '--prefix', 'wsi',
+      '--nm', prog_nm, '--symbol-prefix', vk_entrypoints_symbol_prefix,
+      '--defined-from', '@INPUT2@',
+      vulkan_gen_beta_arg,
+    ],
+    depend_files : vk_entrypoints_gen_depend_files,
+  )
+  libvulkan_wsi_entrypoints = static_library(
+    'vulkan_wsi_entrypoints',
+    [wsi_entrypoints[0], wsi_entrypoints_c],
+    include_directories : [inc_include, inc_src],
+    dependencies : [
+      vulkan_wsi_deps, idep_vulkan_util_headers, idep_vulkan_runtime_headers,
+    ],
+    gnu_symbol_visibility : 'hidden',
+    build_by_default : false,
+  )
+  vulkan_wsi_libs += libvulkan_wsi_entrypoints
+endif
+
 idep_vulkan_wsi_headers = declare_dependency(
   sources : wsi_entrypoints[0],
   dependencies : idep_vulkan_wsi_defines,
@@ -79,14 +122,14 @@ idep_vulkan_wsi_headers = declare_dependency(
 # https://gitlab.freedesktop.org/mesa/mesa/-/merge_requests/10506
 if get_option('backend').startswith('vs')
   idep_vulkan_wsi = declare_dependency(
-    link_with : libvulkan_wsi,
+    link_with : vulkan_wsi_libs,
     dependencies : idep_vulkan_wsi_headers
   )
 else
   idep_vulkan_wsi = declare_dependency(
     # Instruct users of this library to link with --whole-archive.  Otherwise,
     # our weak function overloads may not resolve properly.
-    link_whole : libvulkan_wsi,
+    link_whole : vulkan_wsi_libs,
     dependencies : [
       idep_vulkan_wsi_headers, dep_libudev
     ]
