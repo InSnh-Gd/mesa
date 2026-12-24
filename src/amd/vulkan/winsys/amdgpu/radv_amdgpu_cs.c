@@ -6,9 +6,11 @@
  */
 
 #include <assert.h>
+#include <errno.h>
 #include <libsync.h>
 #include <pthread.h>
 #include <stdlib.h>
+#include <string.h>
 #include "drm-uapi/amdgpu_drm.h"
 
 #include "util/detect_os.h"
@@ -1310,14 +1312,14 @@ radv_amdgpu_cs_submit_zero(struct radv_amdgpu_ctx *ctx, enum amd_ip_type ip_type
                                    DRM_SYNCOBJ_WAIT_FLAGS_WAIT_ALL |
                                    DRM_SYNCOBJ_WAIT_FLAGS_WAIT_FOR_SUBMIT, NULL);
       if (ret < 0)
-         return VK_ERROR_DEVICE_LOST;
+         goto fail;
       if (sem_info->wait.syncobj_count) {
          ret = ac_drm_cs_syncobj_wait(ctx->ws->dev, sem_info->wait.syncobj,
                                       sem_info->wait.syncobj_count, INT64_MAX,
                                       DRM_SYNCOBJ_WAIT_FLAGS_WAIT_ALL |
                                       DRM_SYNCOBJ_WAIT_FLAGS_WAIT_FOR_SUBMIT, NULL);
          if (ret < 0)
-            return VK_ERROR_DEVICE_LOST;
+            goto fail;
       }
       if (sem_info->wait.timeline_syncobj_count) {
          ret = ac_drm_cs_syncobj_timeline_wait(
@@ -1325,27 +1327,27 @@ radv_amdgpu_cs_submit_zero(struct radv_amdgpu_ctx *ctx, enum amd_ip_type ip_type
             sem_info->wait.points, sem_info->wait.timeline_syncobj_count, INT64_MAX,
             DRM_SYNCOBJ_WAIT_FLAGS_WAIT_ALL | DRM_SYNCOBJ_WAIT_FLAGS_WAIT_FOR_SUBMIT, NULL);
          if (ret < 0)
-            return VK_ERROR_DEVICE_LOST;
+            goto fail;
       }
 #else
       int fd;
       ret = ac_drm_cs_syncobj_export_sync_file(ctx->ws->dev, queue_syncobj, &fd);
       if (ret < 0)
-         return VK_ERROR_DEVICE_LOST;
+         goto fail_export_queue;
 
       for (unsigned i = 0; i < sem_info->wait.syncobj_count; ++i) {
          int fd2;
          ret = ac_drm_cs_syncobj_export_sync_file(ctx->ws->dev, sem_info->wait.syncobj[i], &fd2);
          if (ret < 0) {
             close(fd);
-            return VK_ERROR_DEVICE_LOST;
+            goto fail_export_wait;
          }
 
          ret = sync_accumulate("radv", &fd, fd2);
          close(fd2);
          if (ret < 0) {
             close(fd);
-            return VK_ERROR_DEVICE_LOST;
+            goto fail_accumulate;
          }
       }
       for (unsigned i = 0; i < sem_info->wait.timeline_syncobj_count; ++i) {
@@ -1364,20 +1366,20 @@ radv_amdgpu_cs_submit_zero(struct radv_amdgpu_ctx *ctx, enum amd_ip_type ip_type
                continue;
 
             close(fd);
-            return VK_ERROR_DEVICE_LOST;
+            goto fail_export_wait_timeline;
          }
 
          ret = sync_accumulate("radv", &fd, fd2);
          close(fd2);
          if (ret < 0) {
             close(fd);
-            return VK_ERROR_DEVICE_LOST;
+            goto fail_accumulate;
          }
       }
       ret = ac_drm_cs_syncobj_import_sync_file(ctx->ws->dev, queue_syncobj, fd);
       close(fd);
       if (ret < 0)
-         return VK_ERROR_DEVICE_LOST;
+         goto fail_import_queue;
 
       ctx->queue_syncobj_wait[hw_ip][queue_idx] = true;
 #endif
@@ -1390,26 +1392,57 @@ radv_amdgpu_cs_submit_zero(struct radv_amdgpu_ctx *ctx, enum amd_ip_type ip_type
       if (ctx->ws->info.has_timeline_syncobj) {
          ret = ac_drm_cs_syncobj_transfer(ctx->ws->dev, dst_handle, 0, src_handle, 0, 0);
          if (ret < 0)
-            return VK_ERROR_DEVICE_LOST;
+            goto fail_signal;
       } else {
          int fd;
          ret = ac_drm_cs_syncobj_export_sync_file(ctx->ws->dev, src_handle, &fd);
          if (ret < 0)
-            return VK_ERROR_DEVICE_LOST;
+            goto fail_signal;
 
          ret = ac_drm_cs_syncobj_import_sync_file(ctx->ws->dev, dst_handle, fd);
          close(fd);
          if (ret < 0)
-            return VK_ERROR_DEVICE_LOST;
+            goto fail_signal;
       }
    }
    for (unsigned i = 0; i < sem_info->signal.timeline_syncobj_count; ++i) {
       ret = ac_drm_cs_syncobj_transfer(ctx->ws->dev, sem_info->signal.syncobj[i + sem_info->signal.syncobj_count],
                                        sem_info->signal.points[i], queue_syncobj, 0, 0);
       if (ret < 0)
-         return VK_ERROR_DEVICE_LOST;
+         goto fail_signal_timeline;
    }
    return VK_SUCCESS;
+
+#if defined(__APPLE__)
+fail:
+   /* Report the real reason (device hang = -ECANCELED/-ETIME, emulation gap = -ENOSYS) instead of
+    * latching the queue lost with no breadcrumb. */
+   fprintf(stderr, "radv/amdgpu: zero-CS submit syncobj wait failed: %s (errno=%d)\n", strerror(errno),
+           errno);
+   return VK_ERROR_DEVICE_LOST;
+#else
+fail_export_queue:
+   fprintf(stderr, "radv/amdgpu: zero-CS submit queue syncobj export failed: %s\n", strerror(errno));
+   return VK_ERROR_DEVICE_LOST;
+fail_export_wait:
+   fprintf(stderr, "radv/amdgpu: zero-CS submit wait syncobj export failed: %s\n", strerror(errno));
+   return VK_ERROR_DEVICE_LOST;
+fail_export_wait_timeline:
+   fprintf(stderr, "radv/amdgpu: zero-CS submit wait timeline syncobj export failed: %s\n", strerror(errno));
+   return VK_ERROR_DEVICE_LOST;
+fail_accumulate:
+   fprintf(stderr, "radv/amdgpu: zero-CS submit sync_file accumulation failed\n");
+   return VK_ERROR_DEVICE_LOST;
+fail_import_queue:
+   fprintf(stderr, "radv/amdgpu: zero-CS submit queue syncobj import failed: %s\n", strerror(errno));
+   return VK_ERROR_DEVICE_LOST;
+#endif
+fail_signal:
+   fprintf(stderr, "radv/amdgpu: zero-CS submit signal syncobj transfer failed: %s\n", strerror(errno));
+   return VK_ERROR_DEVICE_LOST;
+fail_signal_timeline:
+   fprintf(stderr, "radv/amdgpu: zero-CS submit signal timeline syncobj transfer failed: %s\n", strerror(errno));
+   return VK_ERROR_DEVICE_LOST;
 }
 
 static VkResult

@@ -428,6 +428,7 @@ wait_generic(struct acd_sync *s, uint32_t *handles, const uint64_t *points, unsi
              unsigned flags, uint32_t *first_signaled)
 {
    const bool infinite = timeout_nsec == INT64_MAX;
+   const bool wait_avail = (flags & DRM_SYNCOBJ_WAIT_FLAGS_WAIT_AVAILABLE) != 0;
    const uint64_t deadline = infinite ? UINT64_MAX : timeout_nsec < 0 ? 0 : (uint64_t)timeout_nsec;
    bool final_poll = false;
    uint32_t rr = 0;
@@ -451,7 +452,16 @@ wait_generic(struct acd_sync *s, uint32_t *handles, const uint64_t *points, unsi
          const uint64_t pt = points ? points[i] : 0;
          if (o->khandle && pt > 0) {
             fold(s, o);
-            if (o->point >= pt) {
+            bool avail_local = false;
+            if (wait_avail && o->point < pt) {
+               for (uint32_t j = 0; j < o->tl_n; j++) {
+                  if (o->tl[j].point >= pt && pending_mask(o->tl[j].seq)) {
+                     avail_local = true;
+                     break;
+                  }
+               }
+            }
+            if (o->point >= pt || avail_local) {
                done++;
                if (first < 0)
                   first = i;
@@ -467,7 +477,7 @@ wait_generic(struct acd_sync *s, uint32_t *handles, const uint64_t *points, unsi
          }
          uint64_t seq[ACD_NUM_RINGS];
          enum pstate st = point_state(s, o, pt, seq);
-         if (st == P_DONE) {
+         if (st == P_DONE || (wait_avail && st == P_PENDING)) {
             done++;
             if (first < 0)
                first = i;
@@ -864,7 +874,52 @@ sync_transfer(struct util_sync_provider *p, uint32_t dst_handle, uint64_t dst_po
       return SYNC_FAIL(EINVAL);
    }
    const uint32_t src_done_mask = src_point ? src->last_tl_ring_mask : src->last_ring_mask;
-   if (dst_point) {
+   /* A kernel-backed timeline destination is observed directly by cross-process consumers via the
+    * kernel timeline value. If the source payload is still GPU-pending, wait for every pending
+    * ring seqno to retire BEFORE signalling the kernel timeline so consumers never observe an
+    * in-flight frame early. */
+   const uint32_t khandle = dst->khandle;
+   const bool kernel_dst = khandle && dst_point && s->be.tl_signal;
+   if (kernel_dst) {
+      dst->last_tl_ring_mask = src_done_mask;
+      if (dst_point <= dst->point) {
+         /* Already at (or past) this point; nothing to advance. */
+         pthread_cond_broadcast(&s->cond);
+         pthread_mutex_unlock(&s->mtx);
+         return 0;
+      }
+      pthread_mutex_unlock(&s->mtx);
+      if (st == P_PENDING && s->be.wait_seq) {
+         for (uint32_t ring = 0; ring < ACD_NUM_RINGS; ring++) {
+            if (!seq[ring])
+               continue;
+            for (;;) {
+               uint64_t done_sdma = 0;
+               int wr = backend_wait(s, seq[ring], RDNA4N_WAIT_CAP_NS, &done_sdma);
+               if (wr)
+                  return SYNC_FAIL(-wr);
+               if (done_sdma) {
+                  pthread_mutex_lock(&s->mtx);
+                  mark_sdma_seq_done_locked(s, done_sdma);
+                  pthread_mutex_unlock(&s->mtx);
+                  break;
+               }
+               if (seq_is_retired(s, seq[ring]))
+                  break;
+            }
+         }
+      }
+      int r = s->be.tl_signal(s->be.ctx, khandle, dst_point);
+      if (r)
+         return SYNC_FAIL(-r);
+      pthread_mutex_lock(&s->mtx);
+      dst = lookup(s, dst_handle);
+      if (dst && dst->khandle == khandle && dst_point > dst->point)
+         dst->point = dst_point;
+      pthread_cond_broadcast(&s->cond);
+      pthread_mutex_unlock(&s->mtx);
+      return 0;
+   } else if (dst_point) {
       if (st == P_DONE) {
          if (dst_point >= dst->point) {
             dst->point = dst_point;

@@ -171,12 +171,8 @@ can_signal_many(struct vk_device *device,
    if (signals[0].sync->type->signal_many == NULL)
       return false;
 
-   /* If we only have one sync type, there's no need to check everything */
-   if (device->physical->supported_sync_types[1] == NULL) {
-      assert(signals[0].sync->type == device->physical->supported_sync_types[0]);
-      return true;
-   }
-
+   /* Do not skip the type check when supported_sync_types[1] == NULL: WSI can
+    * synthesize vk_sync_dummy_type payloads alongside the driver's sync type. */
    for (uint32_t i = 1; i < signal_count; i++) {
       if (signals[i].sync->type != signals[0].sync->type)
          return false;
@@ -241,11 +237,6 @@ can_reset_many(struct vk_device *device,
 {
    if (syncs[0]->type->reset_many == NULL)
       return false;
-
-   if (device->physical->supported_sync_types[1] == NULL) {
-      assert(syncs[0]->type == device->physical->supported_sync_types[0]);
-      return true;
-   }
 
    for (uint32_t i = 1; i < sync_count; i++) {
       if (syncs[i]->type != syncs[0]->type)
@@ -376,12 +367,9 @@ can_wait_many(struct vk_device *device,
        !(waits[0].sync->type->features & VK_SYNC_FEATURE_WAIT_ANY))
       return false;
 
-   /* If we only have one sync type, there's no need to check everything */
-   if (device->physical->supported_sync_types[1] == NULL) {
-      assert(waits[0].sync->type == device->physical->supported_sync_types[0]);
-      return true;
-   }
-
+   /* Always check every wait's sync type even when supported_sync_types has
+    * only one entry: WSI (e.g. Metal WSI acquire) injects vk_sync_dummy_type
+    * semaphores that must not be passed to another sync type's wait_many. */
    for (uint32_t i = 0; i < wait_count; i++) {
       assert_valid_wait(waits[i].sync, waits[i].wait_value, wait_flags);
       if (waits[i].sync->type != waits[0].sync->type)
