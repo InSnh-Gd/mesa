@@ -57,6 +57,9 @@ _Static_assert(ACD_SEL_UMQ_CREATE == RDNA4N_SEL_UMQ_CREATE && ACD_SEL_UMQ_DESTRO
                "ABI 2.0/2.1/2.2 UMQ, trace, and IOAccelResource2 selector numbers");
 _Static_assert(RDNA4N_CAP_MES_UMQ == (1u << 21) && RDNA4N_MEM_UMQ_DOORBELL_PAGE == 0x80000003u,
                "ABI 2.0 MES UMQ capability and doorbell handle");
+_Static_assert(RDNA4N_CAP_SDMA_TIMELINE == (1u << 24) &&
+               RDNA4N_INFO_F_SDMA_TIMELINE == RDNA4N_CAP_SDMA_TIMELINE,
+               "SDMA timeline capability bit");
 _Static_assert(sizeof(struct rdna4n_video_info) == 64 && ACD_SEL_QUERY_VIDEO == RDNA4N_SEL_QUERY_VIDEO, "video info ABI");
 
 /* my selector enum must equal the header's */
@@ -120,6 +123,7 @@ struct acd_kext {
    atomic_int buffer_support;
    atomic_int vm_prt_support;
    atomic_int timestamp_support;
+   atomic_int sdma_timeline_support;
    _Atomic uint64_t retired_seqno[ACD_KEXT_NUM_RINGS];
    _Atomic(const struct rdna4n_session_seqno_page *) seqno_page;
    size_t seqno_page_size;
@@ -213,6 +217,7 @@ acd_kext_create(const struct acd_kext_ops *ops, void *ctx)
    atomic_init(&k->buffer_support, 0);
    atomic_init(&k->vm_prt_support, 0);
    atomic_init(&k->timestamp_support, 0);
+   atomic_init(&k->sdma_timeline_support, 0);
    for (uint32_t i = 0; i < ACD_KEXT_NUM_RINGS; i++)
       atomic_init(&k->retired_seqno[i], 0ull);
    atomic_init(&k->seqno_page, NULL);
@@ -590,6 +595,7 @@ acd_kext_query_info(struct acd_kext *k, struct rdna4n_info *info)
       atomic_store(&k->abi_minor, info->reserved[2]);
    atomic_store(&k->vm_prt_support, (info->flags & RDNA4N_CAP_VM_PRT) ? 1 : -1);
    atomic_store(&k->timestamp_support, (info->flags & RDNA4N_CAP_TIMESTAMP) ? 1 : -1);
+   atomic_store(&k->sdma_timeline_support, (info->flags & RDNA4N_CAP_SDMA_TIMELINE) ? 1 : -1);
    if ((info->flags & RDNA4N_CAP_SEQNO_RO_PAGE) != 0u)
       seqno_page_try_attach(k);
    return 0;
@@ -1139,6 +1145,31 @@ acd_kext_submit_timeline(struct acd_kext *k, uint32_t ctx_id, const struct rdna4
    memset(out, 0, sizeof(*out));
    if (atomic_load(&k->submit_lost))
       return -ECANCELED;
+
+   bool has_sdma = false;
+   for (uint32_t i = 0; i < n_ibs; i++) {
+      if (ibs[i].ip_type == AMDGPU_HW_IP_DMA || ibs[i].ip_type == RDNA4N_HW_IP_SDMA) {
+         has_sdma = true;
+         break;
+      }
+   }
+   if (has_sdma && n_waits == 0u && n_signals == 0u) {
+      struct acd_cs_plan plan = {
+         .ctx_id = ctx_id,
+         .ibs = (struct rdna4n_cs_ib *)ibs,
+         .n_ibs = n_ibs,
+         .has_fence = has_fence,
+         .fence_handle = fence_handle,
+         .fence_offset = fence_offset,
+      };
+      uint64_t seq = 0ull;
+      int r = acd_kext_sdma_submit(k, &plan, NULL, 0u, RDNA4N_SDMA_SLOT_ANY, &seq);
+      if (r == 0)
+         out->seqno = seq;
+      return r;
+   }
+   if (has_sdma && !acd_kext_has_sdma_timeline(k))
+      return -ENOTSUP;
    if (!acd_kext_abi_at_least(k, 2u, 0u))
       return -ENOSYS;
 
@@ -1174,6 +1205,8 @@ acd_kext_submit_timeline(struct acd_kext *k, uint32_t ctx_id, const struct rdna4
       struct rdna4n_cs_ib ib = ibs[i];
       if (ib.ip_type == AMDGPU_HW_IP_VCN_ENC)
          ib.ip_type = RDNA4N_HW_IP_VCN_UNIFIED;
+      else if (ib.ip_type == AMDGPU_HW_IP_DMA)
+         ib.ip_type = RDNA4N_HW_IP_SDMA;
       memcpy(buf + off, &ib, sizeof(ib));
       off += sizeof(ib);
    }
@@ -1211,6 +1244,21 @@ acd_kext_has_vm_prt(struct acd_kext *k)
       if (acd_kext_query_info(k, &info) != 0)
          return false;
       support = atomic_load(&k->vm_prt_support);
+   }
+   return support > 0;
+}
+
+bool
+acd_kext_has_sdma_timeline(struct acd_kext *k)
+{
+   if (!k)
+      return false;
+   int support = atomic_load(&k->sdma_timeline_support);
+   if (!support) {
+      struct rdna4n_info info;
+      if (acd_kext_query_info(k, &info) != 0)
+         return false;
+      support = atomic_load(&k->sdma_timeline_support);
    }
    return support > 0;
 }

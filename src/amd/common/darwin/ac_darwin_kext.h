@@ -18,6 +18,16 @@
 #include "drm-uapi/amdgpu_drm.h"
 #include "rdna4_native_abi.h"
 
+/* Capability bit 24: kernel supports selector 54 timeline waits/signals for SDMA batches.
+ * Older kexts leave this bit cleared; defined here so Mesa does not depend on the shared
+ * wire header carrying the new bit. */
+#ifndef RDNA4N_CAP_SDMA_TIMELINE
+#define RDNA4N_CAP_SDMA_TIMELINE (1u << 24)
+#endif
+#ifndef RDNA4N_INFO_F_SDMA_TIMELINE
+#define RDNA4N_INFO_F_SDMA_TIMELINE RDNA4N_CAP_SDMA_TIMELINE
+#endif
+
 #ifdef __cplusplus
 extern "C" {
 #endif
@@ -237,6 +247,8 @@ int acd_kext_translate_gem_va(const struct drm_amdgpu_gem_va *va, bool has_vm_pr
                               struct rdna4n_gem_va *out);
 /* True when the kernel advertised RDNA4N_CAP_VM_PRT in QueryInfo.flags (cached per connection). */
 bool acd_kext_has_vm_prt(struct acd_kext *k);
+/* True when the kernel advertised RDNA4N_CAP_SDMA_TIMELINE in QueryInfo.flags (cached per connection). */
+bool acd_kext_has_sdma_timeline(struct acd_kext *k);
 /* Marshals a drm_amdgpu_gem_va (timeline/syncobj fields are zeroed on the wire). */
 int acd_kext_gem_va(struct acd_kext *k, const struct drm_amdgpu_gem_va *va);
 int acd_kext_ctx(struct acd_kext *k, const struct rdna4n_ctx *in, struct rdna4n_ctx *out);

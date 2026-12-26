@@ -1769,6 +1769,20 @@ acd_device_has_timestamp(acd_device_handle dev)
    return dev && !dev->host_bo && dev->core && dev->core->kext && dev->core->has_timestamp;
 }
 
+/* SDMA batches with GPU timeline waits/signals require QueryInfo RDNA4N_CAP_SDMA_TIMELINE. */
+bool
+acd_has_sdma_timeline(acd_device_handle dev)
+{
+   return dev && !dev->host_bo && dev->core && dev->core->kext &&
+          (dev->core->info_flags & RDNA4N_CAP_SDMA_TIMELINE) != 0u;
+}
+
+bool
+acd_device_has_sdma_timeline(acd_device_handle dev)
+{
+   return acd_has_sdma_timeline(dev);
+}
+
 int
 acd_create_bo_from_user_mem(acd_device_handle dev, void *cpu, uint64_t size, amdgpu_bo_handle *bo)
 {
@@ -1876,26 +1890,67 @@ acd_submit_pm4_timeline(acd_device_handle dev, const struct acd_cs_plan *plan,
        (num_waits > 0u && !waits) || (num_signals > 0u && !signals))
       return -EINVAL;
 
-   uint32_t n_gfx = 0u, n_comp = 0u;
+   uint32_t n_gfx = 0u, n_comp = 0u, n_sdma = 0u;
    for (uint32_t i = 0u; i < plan->n_ibs; i++) {
       if (plan->ibs[i].ip_type == AMDGPU_HW_IP_GFX)
          n_gfx++;
       else if (plan->ibs[i].ip_type == AMDGPU_HW_IP_COMPUTE)
          n_comp++;
+      else if (plan->ibs[i].ip_type == AMDGPU_HW_IP_DMA ||
+               plan->ibs[i].ip_type == RDNA4N_HW_IP_SDMA)
+         n_sdma++;
       else
          return -EINVAL;
    }
-   if ((n_gfx > 0u && n_comp > 0u) || (n_gfx == 0u && n_comp == 0u))
+   const bool is_sdma = n_sdma > 0u;
+   if (is_sdma && (n_gfx > 0u || n_comp > 0u || n_sdma != plan->n_ibs))
+      return -EINVAL;
+   if (!is_sdma && ((n_gfx > 0u && n_comp > 0u) || (n_gfx == 0u && n_comp == 0u)))
       return -EINVAL;
 
-   const bool is_comp = n_comp > 0u;
-   const uint32_t expected_mask = is_comp ? (1u << ACD_RING_COMPUTE) : (1u << ACD_RING_GFX);
+   const bool is_comp = !is_sdma && n_comp > 0u;
+   const uint32_t expected_mask = is_sdma ? (1u << ACD_RING_SDMA)
+                                          : (is_comp ? (1u << ACD_RING_COMPUTE) : (1u << ACD_RING_GFX));
    if (plan->ring_mask != 0u && plan->ring_mask != expected_mask)
       return -EINVAL;
+
+   const bool has_deps = (num_waits > 0u || num_signals > 0u);
+   if (is_sdma && has_deps && !acd_has_sdma_timeline(dev))
+      return -ENOTSUP;
 
    const uint32_t qtype = is_comp ? RDNA4N_UMQ_TYPE_COMPUTE : RDNA4N_UMQ_TYPE_GFX;
 
    pthread_mutex_lock(&core->pm4_lock);
+
+   /* SDMA batches never share UMQ or the CP timeline queue: zero-dep submits keep the
+    * legacy ring path, and timeline-bearing ones use selector 54 when advertised. */
+   if (is_sdma) {
+      int r;
+      if (has_deps) {
+         r = acd_kext_submit_timeline(core->kext, plan->ctx_id, plan->ibs, plan->n_ibs,
+                                      plan->has_fence, plan->fence_handle, plan->fence_offset,
+                                      waits, num_waits, signals, num_signals, timeout_ns, out);
+      } else {
+         uint64_t seq = 0ull;
+         r = acd_kext_sdma_submit(core->kext, plan, NULL, 0u, RDNA4N_SDMA_SLOT_ANY, &seq);
+         if (r == 0) {
+            out->seqno = seq;
+            out->flags = 0u;
+         }
+      }
+      if (r == 0)
+         acd_umq_mark_gl2_dirty(&core->umq);
+      if (r == 0 && out->seqno != 0ull && out->seqno != RDNA4N_SEQ_LAST &&
+          (out->seqno & RDNA4N_SEQ_RING_SDMA) != 0ull) {
+         uint64_t cur = __atomic_load_n(&core->last_sdma_seq, __ATOMIC_RELAXED);
+         while ((out->seqno & ~RDNA4N_SEQ_RING_SDMA) > (cur & ~RDNA4N_SEQ_RING_SDMA) &&
+                !__atomic_compare_exchange_n(&core->last_sdma_seq, &cur, out->seqno, false,
+                                             __ATOMIC_RELEASE, __ATOMIC_RELAXED))
+            ;
+      }
+      pthread_mutex_unlock(&core->pm4_lock);
+      return r;
+   }
 
    /* Route eligible 0-wait / 0-signal PM4 submissions through Same-VMID UMQ. */
    if (num_waits == 0u && num_signals == 0u && !plan->has_fence && core->umq.enabled) {

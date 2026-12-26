@@ -443,6 +443,8 @@ bool ac_drm_darwin_has_userptr(ac_drm_device *dev);
 bool ac_drm_darwin_has_vm_prt(ac_drm_device *dev);
 /* Darwin only: the kernel advertised RDNA4N_CAP_TIMESTAMP (native ABI >= 1.16) and AMDGPU_INFO_TIMESTAMP works. */
 bool ac_drm_darwin_has_timestamp(ac_drm_device *dev);
+/* Darwin only: the kernel advertised RDNA4N_CAP_SDMA_TIMELINE (bit 24), so SDMA timeline submit works. */
+bool ac_drm_darwin_has_sdma_timeline(ac_drm_device *dev);
 /* Darwin only (ABI 2.2): wrap an already-allocated 'GRNT' session VRAM BO handle into Mesa's BO table. */
 int ac_drm_darwin_bo_import_handle(ac_drm_device *dev, uint32_t bo_handle, uint64_t bo_size, ac_drm_bo *bo);
 /* Darwin only: unified PM4 Compute/GFX submit (routes eligible 0-dep submits through UMQ) and seqno wait. */

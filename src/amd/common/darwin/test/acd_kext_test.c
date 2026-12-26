@@ -192,6 +192,17 @@ fake_call(void *ctx, uint32_t sel, const uint64_t *sin, uint32_t nsin, const voi
       *stoutsz = sizeof(out);
       break;
    }
+   case ACD_SEL_SDMA_SUBMIT: {
+      const struct rdna4n_sdma_submit_in *in = stin;
+      struct rdna4n_sdma_submit_out out = {
+         .seqno = (++f->seq) | RDNA4N_SEQ_RING_SDMA,
+         .slot_index = 0u,
+         .flags = in && in->num_waits ? RDNA4N_SDMA_SUBMIT_OUT_GPU_WAIT : 0u,
+      };
+      memcpy(stout, &out, sizeof(out));
+      *stoutsz = sizeof(out);
+      break;
+   }
    case ACD_SEL_QUERY_TIMESTAMP:
       if (nsin != 0 || stinsz != 0 || !sout || !nsout || *nsout != 1 || stout || stoutsz)
          return (int)ACD_KR_BAD_ARGUMENT;
@@ -1148,6 +1159,14 @@ test_timeline_marshallers(void)
    CHECK(acd_kext_hello(k, &h) == 0);
    CHECK(acd_kext_timeline_create(k, 0, RDNA4N_TIMELINE_CREATE_F_SHARED, &kh) == -ENOSYS);
    CHECK(acd_kext_timeline_import(k, 0x1234ull, &kh, &val) == -ENOSYS);
+   {
+      struct rdna4n_cs_ib ib = {.va_start = 0x200000ull, .ib_bytes = 32u, .ip_type = AMDGPU_HW_IP_GFX};
+      struct rdna4n_cs_ib sdma = {.va_start = 0x200000ull, .ib_bytes = 32u, .ip_type = AMDGPU_HW_IP_DMA};
+      struct rdna4n_timeline_dep w = {.handle = 77u, .flags = 0u, .value = 1ull};
+      struct rdna4n_cs_timeline_out out = {0};
+      CHECK(acd_kext_submit_timeline(k, 1u, &ib, 1u, false, 0u, 0u, &w, 1u, NULL, 0u, 0ull, &out) == -ENOSYS);
+      CHECK(acd_kext_submit_timeline(k, 1u, &sdma, 1u, false, 0u, 0u, &w, 1u, NULL, 0u, 0ull, &out) == -ENOTSUP);
+   }
 
    /* ABI 2.2 succeeds across create/import/query/signal/wait/submit/destroy. */
    f.abi_major = 2u;
@@ -1192,6 +1211,52 @@ test_timeline_marshallers(void)
    CHECK(hdr.abi == RDNA4N_ABI_VERSION && hdr.num_ibs == 1u && hdr.num_waits == 1u && hdr.num_signals == 1u);
 
    CHECK(acd_kext_timeline_destroy(k, 88u) == 0);
+   acd_kext_destroy(k);
+}
+
+static void
+test_sdma_timeline_capability(void)
+{
+   CHECK(RDNA4N_CAP_SDMA_TIMELINE == (1u << 24));
+   CHECK(RDNA4N_INFO_F_SDMA_TIMELINE == RDNA4N_CAP_SDMA_TIMELINE);
+
+   struct rdna4n_cs_ib sdma_ib = {.va_start = 0x200000ull, .ib_bytes = 32u, .ip_type = AMDGPU_HW_IP_DMA};
+   struct rdna4n_timeline_dep w = {.handle = 88u, .flags = 0u, .value = 19ull};
+   struct rdna4n_timeline_dep s = {.handle = 77u, .flags = 0u, .value = 6ull};
+   struct rdna4n_cs_timeline_out tl_out = {0};
+
+   /* Older kext without RDNA4N_CAP_SDMA_TIMELINE: timeline-bearing SDMA fails closed with
+    * -ENOTSUP, while zero-wait/zero-signal SDMA still routes through selector 42. */
+   struct fake f;
+   struct acd_kext *k = mk(&f);
+   f.abi_major = 2u;
+   f.abi_minor = 2u;
+   f.info_flags = RDNA4N_CAP_ASYNC_SDMA | RDNA4N_CAP_TIMELINE_SYNCOBJ;
+   CHECK(!acd_kext_has_sdma_timeline(k));
+   CHECK(acd_kext_submit_timeline(k, 1u, &sdma_ib, 1u, false, 0u, 0u, &w, 1u, &s, 1u, 0ull, &tl_out) == -ENOTSUP);
+   CHECK(acd_kext_submit_timeline(k, 1u, &sdma_ib, 1u, false, 0u, 0u, &w, 1u, NULL, 0u, 0ull, &tl_out) == -ENOTSUP);
+   CHECK(acd_kext_submit_timeline(k, 1u, &sdma_ib, 1u, false, 0u, 0u, NULL, 0u, &s, 1u, 0ull, &tl_out) == -ENOTSUP);
+
+   f.ncalls = 0;
+   CHECK(acd_kext_submit_timeline(k, 1u, &sdma_ib, 1u, false, 0u, 0u, NULL, 0u, NULL, 0u, 0ull, &tl_out) == 0);
+   CHECK(f.calls[0].sel == ACD_SEL_SDMA_SUBMIT && (tl_out.seqno & RDNA4N_SEQ_RING_SDMA) != 0ull);
+   acd_kext_destroy(k);
+
+   /* Newer kext advertising RDNA4N_CAP_SDMA_TIMELINE: SDMA deps route through selector 54
+    * with AMDGPU_HW_IP_DMA translated to RDNA4N_HW_IP_SDMA on the wire. */
+   k = mk(&f);
+   f.abi_major = 2u;
+   f.abi_minor = 2u;
+   f.info_flags = RDNA4N_CAP_ASYNC_SDMA | RDNA4N_CAP_TIMELINE_SYNCOBJ | RDNA4N_CAP_SDMA_TIMELINE;
+   CHECK(acd_kext_has_sdma_timeline(k));
+   f.ncalls = 0;
+   CHECK(acd_kext_submit_timeline(k, 1u, &sdma_ib, 1u, false, 0u, 0u, &w, 1u, &s, 1u, 0ull, &tl_out) == 0);
+   CHECK(f.calls[0].sel == ACD_SEL_SUBMIT_TIMELINE);
+   const size_t ib_off = sizeof(struct rdna4n_cs_timeline_in) +
+                         sizeof(struct rdna4n_timeline_dep) + sizeof(struct rdna4n_timeline_dep);
+   struct rdna4n_cs_ib wire_ib;
+   memcpy(&wire_ib, f.calls[0].stin + ib_off, sizeof(wire_ib));
+   CHECK(wire_ib.ip_type == RDNA4N_HW_IP_SDMA);
    acd_kext_destroy(k);
 }
 
@@ -1325,6 +1390,7 @@ main(void)
    test_dynamic_max_bos();
    test_query_timestamp();
    test_timeline_marshallers();
+   test_sdma_timeline_capability();
    test_seqno_ro_page();
    printf("acd_kext_test: %d checks, %d failures\n", checks, failures);
    return failures != 0;

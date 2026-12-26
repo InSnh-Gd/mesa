@@ -31,6 +31,14 @@
 #define ACD_RING_SDMA        5u
 #define ACD_NUM_RINGS        6u
 
+/* Capability bit 24: kernel supports selector 54 timeline waits/signals for SDMA batches. */
+#ifndef RDNA4N_CAP_SDMA_TIMELINE
+#define RDNA4N_CAP_SDMA_TIMELINE (1u << 24)
+#endif
+#ifndef RDNA4N_INFO_F_SDMA_TIMELINE
+#define RDNA4N_INFO_F_SDMA_TIMELINE RDNA4N_CAP_SDMA_TIMELINE
+#endif
+
 #ifdef __cplusplus
 extern "C" {
 #endif
@@ -80,8 +88,14 @@ bool acd_device_has_userptr(acd_device_handle dev);
 bool acd_device_has_vm_prt(acd_device_handle dev);
 /* True when the native kernel advertised RDNA4N_CAP_TIMESTAMP (ABI >= 1.16) and timestamp query succeeded. */
 bool acd_device_has_timestamp(acd_device_handle dev);
+/* True when the native kernel advertised RDNA4N_CAP_SDMA_TIMELINE (SDMA batches accept
+ * GPU timeline waits/signals through selector 54). */
+bool acd_has_sdma_timeline(acd_device_handle dev);
+bool acd_device_has_sdma_timeline(acd_device_handle dev);
 
-/* Unified PM4 Compute/GFX submit (routes eligible 0-dep submits through Same-VMID UMQ) and seqno wait. */
+/* Unified PM4 Compute/GFX/SDMA submit (routes eligible 0-dep submits through Same-VMID UMQ).
+ * SDMA batches with timeline waits/signals require RDNA4N_CAP_SDMA_TIMELINE (-ENOTSUP otherwise);
+ * zero-wait/zero-signal SDMA submits keep using the legacy SDMA ring path. */
 struct acd_cs_plan;
 struct rdna4n_timeline_dep;
 struct rdna4n_cs_timeline_out;

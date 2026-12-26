@@ -71,6 +71,10 @@ struct pm4_fake {
    uint64_t comp_seq;
    uint32_t submit_calls;
    uint32_t submit_tl_calls;
+   uint32_t sdma_submit_calls;
+   uint32_t sdma_submit_ips[8];
+   uint32_t sdma_waits[8];
+   uint64_t sdma_seq;
    uint32_t wait_calls;
    uint32_t last_tl_waits;
    uint32_t last_tl_signals;
@@ -273,6 +277,8 @@ fake_call(void *ctx, uint32_t sel, const uint64_t *sin, uint32_t nsin,
       if (stinsz != ib_off + (size_t)hdr->num_ibs * sizeof(struct rdna4n_cs_ib))
          return ACD_KR_BAD_ARGUMENT;
       const struct rdna4n_cs_ib *ib0 = (const struct rdna4n_cs_ib *)((const uint8_t *)stin + ib_off);
+      if (ib0->ip_type == RDNA4N_HW_IP_SDMA && !(f->info_flags & RDNA4N_CAP_SDMA_TIMELINE))
+         return ACD_KR_UNSUPPORTED;
       f->submit_tl_calls++;
       f->last_tl_waits = hdr->num_waits;
       f->last_tl_signals = hdr->num_signals;
@@ -300,12 +306,33 @@ fake_call(void *ctx, uint32_t sel, const uint64_t *sin, uint32_t nsin,
          out.seqno = 0ull;
          out.flags = RDNA4N_CS_TL_OUT_DEFERRED;
       } else {
-         out.seqno = (ib0->ip_type == RDNA4N_HW_IP_COMPUTE)
-                        ? ((++f->comp_seq) | RDNA4N_SEQ_RING_COMPUTE)
-                        : (++f->gfx_seq);
+         if (ib0->ip_type == RDNA4N_HW_IP_SDMA)
+            out.seqno = (++f->sdma_seq) | RDNA4N_SEQ_RING_SDMA;
+         else if (ib0->ip_type == RDNA4N_HW_IP_COMPUTE)
+            out.seqno = (++f->comp_seq) | RDNA4N_SEQ_RING_COMPUTE;
+         else
+            out.seqno = ++f->gfx_seq;
          out.flags = (hdr->num_waits ? RDNA4N_CS_TL_OUT_GPU_WAIT : 0u) |
                      (hdr->num_signals ? RDNA4N_CS_TL_OUT_GPU_SIGNAL : 0u);
       }
+      memcpy(stout, &out, sizeof(out));
+      *stoutsz = sizeof(out);
+      return ACD_KR_SUCCESS;
+   }
+   case ACD_SEL_SDMA_SUBMIT: {
+      const struct rdna4n_sdma_submit_in *hdr = (const struct rdna4n_sdma_submit_in *)stin;
+      if (stinsz != sizeof(*hdr) + (size_t)hdr->num_ibs * sizeof(struct rdna4n_cs_ib))
+         return ACD_KR_BAD_ARGUMENT;
+      const struct rdna4n_cs_ib *ib0 = (const struct rdna4n_cs_ib *)((const uint8_t *)stin + sizeof(*hdr));
+      f->sdma_submit_calls++;
+      if (f->sdma_submit_calls <= 8u) {
+         f->sdma_submit_ips[f->sdma_submit_calls - 1u] = ib0->ip_type;
+         f->sdma_waits[f->sdma_submit_calls - 1u] = hdr->num_waits;
+      }
+      struct rdna4n_sdma_submit_out out = {
+         .seqno = (++f->sdma_seq) | RDNA4N_SEQ_RING_SDMA,
+         .slot_index = 0u,
+      };
       memcpy(stout, &out, sizeof(out));
       *stoutsz = sizeof(out);
       return ACD_KR_SUCCESS;
@@ -1157,6 +1184,112 @@ test_peek_retired_seqno(void)
    acd_device_deinitialize(dev);
 }
 
+static void
+test_sdma_timeline_capability_and_routing(void)
+{
+   CHECK(RDNA4N_CAP_SDMA_TIMELINE == (1u << 24));
+   CHECK(RDNA4N_INFO_F_SDMA_TIMELINE == RDNA4N_CAP_SDMA_TIMELINE);
+
+   struct rdna4n_cs_ib sdma_ib = {
+      .va_start = 0x1000000ull,
+      .ib_bytes = 64u,
+      .ip_type = AMDGPU_HW_IP_DMA,
+   };
+   struct acd_cs_plan sdma_plan = {
+      .ctx_id = 1u,
+      .ibs = &sdma_ib,
+      .n_ibs = 1u,
+      .ring_mask = 1u << ACD_RING_SDMA,
+   };
+   struct rdna4n_timeline_dep w = {.handle = 5u, .flags = 0u, .value = 7ull};
+   struct rdna4n_timeline_dep s = {.handle = 6u, .flags = 0u, .value = 9ull};
+   struct rdna4n_cs_timeline_out out = {0};
+   uint32_t maj = 0, min = 0;
+   acd_device_handle dev = NULL;
+
+   /* 1. Older 30202 kext without RDNA4N_CAP_SDMA_TIMELINE: non-empty SDMA deps fail closed
+    *    with -ENOTSUP before touching the selector, while zero-dep submits still use selector 42. */
+   memset(&g_fake, 0, sizeof(g_fake));
+   g_fake.abi_major = RDNA4N_ABI_VERSION;
+   g_fake.abi_minor = 2u;
+   g_fake.info_flags = RDNA4N_INFO_S1B_POSITIVE | RDNA4N_INFO_NATIVE_BOOT |
+                       RDNA4N_CAP_ASYNC_SDMA | RDNA4N_CAP_TIMELINE_SYNCOBJ;
+   unsetenv("RADV_DARWIN_MOCK");
+   unsetenv("RADV_DARWIN_HOST_BO");
+   unsetenv("GARNET_NO_UMQ");
+   unsetenv("GARNET_UMQ");
+   CHECK(acd_device_initialize(&maj, &min, &dev) == 0 && dev != NULL);
+   CHECK(!acd_has_sdma_timeline(dev));
+   CHECK(!acd_device_has_sdma_timeline(dev));
+
+   CHECK(acd_submit_pm4_timeline(dev, &sdma_plan, &w, 1u, NULL, 0u, 0ull, &out) == -ENOTSUP);
+   CHECK(acd_submit_pm4_timeline(dev, &sdma_plan, NULL, 0u, &s, 1u, 0ull, &out) == -ENOTSUP);
+   CHECK(g_fake.sdma_submit_calls == 0u && g_fake.submit_tl_calls == 0u && g_fake.submit_calls == 0u);
+
+   CHECK(acd_submit_pm4_timeline(dev, &sdma_plan, NULL, 0u, NULL, 0u, 0ull, &out) == 0);
+   CHECK(g_fake.sdma_submit_calls == 1u && g_fake.sdma_submit_ips[0] == RDNA4N_HW_IP_SDMA);
+   CHECK(g_fake.sdma_waits[0] == 0u && g_fake.submit_tl_calls == 0u);
+   CHECK(out.seqno == (1ull | RDNA4N_SEQ_RING_SDMA));
+
+   struct util_sync_provider *sync = acd_device_get_sync_provider(dev);
+   sync->finalize(sync);
+   acd_device_deinitialize(dev);
+
+   /* 2. Newer kext advertising RDNA4N_CAP_SDMA_TIMELINE: timeline-bearing SDMA batches route
+    *    through selector 54 with translated RDNA4N_HW_IP_SDMA IBs; zero-dep still uses selector 42. */
+   memset(&g_fake, 0, sizeof(g_fake));
+   g_fake.abi_major = RDNA4N_ABI_VERSION;
+   g_fake.abi_minor = 2u;
+   g_fake.info_flags = RDNA4N_INFO_S1B_POSITIVE | RDNA4N_INFO_NATIVE_BOOT |
+                       RDNA4N_CAP_ASYNC_SDMA | RDNA4N_CAP_TIMELINE_SYNCOBJ |
+                       RDNA4N_CAP_SDMA_TIMELINE;
+   dev = NULL;
+   CHECK(acd_device_initialize(&maj, &min, &dev) == 0 && dev != NULL);
+   CHECK(acd_has_sdma_timeline(dev));
+
+   CHECK(acd_submit_pm4_timeline(dev, &sdma_plan, &w, 1u, &s, 1u, 0ull, &out) == 0);
+   CHECK(g_fake.submit_tl_calls == 1u && g_fake.sdma_submit_calls == 0u && g_fake.submit_calls == 0u);
+   CHECK(g_fake.last_tl_ip == RDNA4N_HW_IP_SDMA && g_fake.last_tl_waits == 1u && g_fake.last_tl_signals == 1u);
+   CHECK(g_fake.tl_wait0[0].handle == w.handle && g_fake.tl_wait0[0].value == w.value);
+   CHECK(g_fake.tl_sig0[0].handle == s.handle && g_fake.tl_sig0[0].value == s.value);
+   CHECK(out.seqno == (1ull | RDNA4N_SEQ_RING_SDMA));
+   CHECK((out.flags & (RDNA4N_CS_TL_OUT_GPU_WAIT | RDNA4N_CS_TL_OUT_GPU_SIGNAL)) ==
+         (RDNA4N_CS_TL_OUT_GPU_WAIT | RDNA4N_CS_TL_OUT_GPU_SIGNAL));
+
+   /* RDNA4N_HW_IP_SDMA input is also accepted uniformly and routed through selector 54. */
+   sdma_ib.ip_type = RDNA4N_HW_IP_SDMA;
+   CHECK(acd_submit_pm4_timeline(dev, &sdma_plan, &w, 1u, NULL, 0u, 0ull, &out) == 0);
+   CHECK(g_fake.submit_tl_calls == 2u && g_fake.last_tl_ip == RDNA4N_HW_IP_SDMA &&
+         g_fake.last_tl_waits == 1u && g_fake.last_tl_signals == 0u);
+   sdma_ib.ip_type = AMDGPU_HW_IP_DMA;
+
+   /* Zero-wait/zero-signal SDMA keeps the legacy selector 42 path on the new kext. */
+   const uint32_t tl_before = g_fake.submit_tl_calls;
+   CHECK(acd_submit_pm4_timeline(dev, &sdma_plan, NULL, 0u, NULL, 0u, 0ull, &out) == 0);
+   CHECK(g_fake.sdma_submit_calls == 1u && g_fake.submit_tl_calls == tl_before);
+   CHECK(out.seqno == (3ull | RDNA4N_SEQ_RING_SDMA));
+
+   /* Mixed SDMA + GFX/Compute and bad ring masks remain rejected fail-closed. */
+   struct rdna4n_cs_ib mixed[2] = {
+      {.va_start = 0x1000000ull, .ib_bytes = 64u, .ip_type = AMDGPU_HW_IP_DMA},
+      {.va_start = 0x1001000ull, .ib_bytes = 64u, .ip_type = AMDGPU_HW_IP_GFX},
+   };
+   struct acd_cs_plan mixed_plan = {.ctx_id = 1u, .ibs = mixed, .n_ibs = 2u};
+   CHECK(acd_submit_pm4_timeline(dev, &mixed_plan, &w, 1u, NULL, 0u, 0ull, &out) == -EINVAL);
+   struct acd_cs_plan bad_mask = sdma_plan;
+   bad_mask.ring_mask = 1u << ACD_RING_GFX;
+   CHECK(acd_submit_pm4_timeline(dev, &bad_mask, &w, 1u, NULL, 0u, 0ull, &out) == -EINVAL);
+
+   /* Direct kext marshaller also fails closed on SDMA deps without the capability bit. */
+   struct acd_kext *k = acd_device_kext(dev, NULL);
+   CHECK(acd_kext_has_sdma_timeline(k));
+   CHECK(acd_kext_submit_timeline(k, 1u, &sdma_ib, 1u, false, 0u, 0u, &w, 1u, &s, 1u, 0ull, &out) == 0);
+   CHECK(g_fake.last_tl_ip == RDNA4N_HW_IP_SDMA);
+   sync = acd_device_get_sync_provider(dev);
+   sync->finalize(sync);
+   acd_device_deinitialize(dev);
+}
+
 int
 main(void)
 {
@@ -1166,6 +1299,7 @@ main(void)
    test_end_to_end_umq_and_timeline_routing();
    test_end_to_end_gang_submit_timeline();
    test_peek_retired_seqno();
+   test_sdma_timeline_capability_and_routing();
    printf("acd_pm4_export_test: %d checks, %d failures\n", g_checks, g_fails);
    return g_fails != 0;
 }

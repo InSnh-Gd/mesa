@@ -90,6 +90,13 @@ bool ac_drm_darwin_has_timestamp(ac_drm_device *dev)
    return dev && dev->is_darwin && acd_device_has_timestamp(dev->ddev);
 }
 
+/* Darwin-only: the kernel advertised RDNA4N_CAP_SDMA_TIMELINE (bit 24), so SDMA timeline submit works. */
+bool ac_drm_darwin_has_sdma_timeline(ac_drm_device *dev);
+bool ac_drm_darwin_has_sdma_timeline(ac_drm_device *dev)
+{
+   return dev && dev->is_darwin && acd_device_has_sdma_timeline(dev->ddev);
+}
+
 /* Darwin-only (ABI 2.2): wrap an already-allocated 'GRNT' session VRAM BO handle into Mesa's BO table. */
 int ac_drm_darwin_bo_import_handle(ac_drm_device *dev, uint32_t bo_handle, uint64_t bo_size, ac_drm_bo *bo)
 {
