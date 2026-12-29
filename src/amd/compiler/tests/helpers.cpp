@@ -391,6 +391,14 @@ finish_form_hard_clause_test()
 }
 
 void
+finish_combine_delay_alu_test()
+{
+   finish_program(program.get());
+   aco::combine_delay_alu(program.get());
+   aco_print_program(program.get(), output);
+}
+
+void
 finish_assembler_test()
 {
    finish_program(program.get());

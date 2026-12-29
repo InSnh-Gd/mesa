@@ -379,6 +379,11 @@ combine_delay_alu(Program* program)
       int prev_delay_alu = -1;
       for (aco_ptr<Instruction>& instr : block.instructions) {
          if (instr->opcode != aco_opcode::s_delay_alu) {
+            /* GFX12 does not always count s_wait_alu as a skipped instruction, and a wrong skip
+             * moves the delay to another instruction. Keep the next s_delay_alu separate.
+             */
+            if (program->gfx_level >= GFX12 && instr->opcode == aco_opcode::s_waitcnt_depctr)
+               prev_delay_alu = -1;
             block.instructions[i++] = std::move(instr);
             continue;
          }
