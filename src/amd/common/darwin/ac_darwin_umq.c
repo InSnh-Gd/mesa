@@ -6,6 +6,8 @@
 
 #include "ac_darwin_umq.h"
 
+#include "ac_darwin_sleep.h"
+
 #include <errno.h>
 #include <sched.h>
 #include <stdio.h>
@@ -337,7 +339,7 @@ umq_drain_queue(struct acd_umq_mgr *m, struct acd_umq_queue *q)
          __atomic_store_n(&q->last_retired, cur, __ATOMIC_RELEASE);
          return;
       }
-      usleep(200);
+      acd_sleep_us(200u);
    }
    __atomic_store_n(&q->last_retired, __atomic_load_n(q->fence_cpu, __ATOMIC_ACQUIRE), __ATOMIC_RELEASE);
 }
@@ -580,7 +582,7 @@ umq_wait_ring_space(struct acd_umq_mgr *m, struct acd_umq_queue *q, uint32_t nee
       if (iter < 64u)
          umq_cpu_pause();
       else
-         usleep(100);
+         acd_sleep_us(100u);
    }
 }
 
@@ -791,11 +793,11 @@ acd_umq_wait_seq(struct acd_umq_mgr *m, uint64_t seq, uint64_t rel_ns, bool *bus
          yield_iters++;
          sched_yield();
       } else if (elapsed < 1000000ull) {
-         usleep(20);
+         acd_sleep_us(20u);
       } else if (elapsed < 5000000ull) {
-         usleep(50);
+         acd_sleep_us(50u);
       } else {
-         usleep(200);
+         acd_sleep_us(200u);
       }
    }
 }

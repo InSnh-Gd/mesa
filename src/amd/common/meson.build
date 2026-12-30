@@ -245,6 +245,7 @@ if with_amdgpu_darwin
     'darwin/ac_darwin_kext.c',
     'darwin/ac_darwin_kext.h',
     'darwin/ac_darwin_mock.c',
+    'darwin/ac_darwin_sleep.h',
     'darwin/ac_darwin_sync.c',
     'darwin/ac_darwin_umq.c',
     'darwin/ac_darwin_umq.h',
